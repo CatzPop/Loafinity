@@ -175,7 +175,7 @@ Asked when the engine is done. Until then the lines below show the suggestion.
 | H1 | Helpers on an Anthropic API key: reviewer, triage of failed checks, recap, second look at a "done", filing, summaries, drafts | Change | 2 | Any agent or key, picked per helper |
 | H2 | Monthly spending cap, reserved before each call | Keep | 2 | One cap over all keys |
 | H3 | Chats on API credit instead of the plan | Change | 2 | For each agent that allows it |
-| H4 | Keys never shown, logged or sent to the phone | Keep | 1 | I'd store them with Windows' own encryption instead of a plain file |
+| H4 | Keys never shown, logged or sent to the phone | Keep | 1 | I'd store them with the system's own key store instead of a plain file: Windows' encryption, Mac's Keychain, Linux' Secret Service |
 
 ## I. Window and look
 | No. | Today | New app | When | Note |
@@ -203,12 +203,12 @@ Asked when the engine is done. Until then the lines below show the suggestion.
 ## K. Running and updating
 | No. | Today | New app | When | Note |
 |---|---|---|---|---|
-| K1 | Tray icon, start with Windows, one copy at a time | Keep | 1 | |
+| K1 | Tray icon, start with Windows, one copy at a time | Keep | 1 | On Mac the menu bar and login items. Some Linux desktops show no tray, so nothing may be reachable only there |
 | K2 | A new build is picked up on restart; a bad one is rolled back | Keep | 2 | |
 | K3 | Starts again by itself after a crash | Keep | 2 | |
 | K4 | Screenshots and self-tests without a window or tokens | Keep | 1 | How the look gets checked while building |
 | K5 | Old "ClaudeDashboard" names inside Windows | Drop | | New names, so the old and new app can run side by side |
-| K6 | Windows only | Keep | 1 | The engine should not make other systems impossible, but nothing is built for them |
+| K6 | Windows only | Change | 1 | Windows, Mac and Linux (your choice of 2026-12-27). Windows is built first, then the engine on the other two |
 | K7 | New: closing the window changes nothing. "Quit" ends the app and phone access, running chats go on. "Quit and stop all chats" ends them too | New | 1 | |
 
 ## What the first version adds up to

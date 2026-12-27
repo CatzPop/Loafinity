@@ -92,7 +92,8 @@ OpenCode). With "send now" the user can choose to break into the turn where the 
   After a lost connection: "I have up to 5120, and watch these chats"; the picture comes again, and of those chats only the missing events.
 - A picture for the agent is handed over first and gets a name; the message then carries the name.
 - A line has a largest length. The keeper cuts a longer one of an agent and marks it, so the engine can always read on.
-- **On the PC:** a named pipe that only this Windows user can open; whoever connects also checks that this user made it. No port, nothing on the network.
+- **On the PC:** a named pipe that only this user can open; whoever connects also checks that this user made it. On Mac and Linux a Unix
+  socket in a folder only this user can enter. No port, nothing on the network.
 - **Phone, later:** the same language over a web connection, off until switched on, only home network or Tailscale, with pairing. It gets
   fewer commands: it can't add agents or change start commands, because those run programs on the PC.
 - A slow screen never holds up the engine: it is dropped and catches up when it connects again.
@@ -109,8 +110,9 @@ OpenCode). With "send now" the user can choose to break into the turn where the 
    every number once. Also end it in the middle of a text block and with an approval open.
 2. **Never sent twice.** End the engine, the keeper or the agent by force at every step of sending. The fake agent counts what it got:
    never two, and every "unclear" shows up as a question.
-3. **Keepers on Windows.** Start the engine from a terminal, from another app and at login, then close that. The keeper must live, and no
-   window may flash up. Known trap: Windows ends a program's children with it when they share a "job".
+3. **Keepers on each system.** Start the engine from a terminal, from another app and at login, then close that. The keeper must live, and no
+   window may flash up. Known trap: Windows ends a program's children with it when they share a "job". On Linux a systemd service does the
+   same to all it started. Mac and Linux have no "job" that ends the agent when the keeper is killed: that needs its own answer (board step 2.4).
 4. **One set of commands for two different agents.** Feed the recordings of the live chats of 2026-12-26 to both plug-ins: the same story
    must give the same events.
 5. **Really any agent.** A third ACP agent runs with only a name and a start command.
@@ -124,6 +126,6 @@ OpenCode). With "send now" the user can choose to break into the turn where the 
   user can open), `keeper`, `store`, `agent-claude`, `agent-acp`,
   `engine`, `cli`, `fake-agent`, `trial`.
 - SQLite built in, so nobody installs a database.
-- Built for Windows. What is Windows only stays in one place, so other systems aren't ruled out.
+- For Windows, Mac and Linux (the user, 2026-12-27); Windows first. What differs per system stays in small files of its own, in `pipe` and `keeper`.
 - **Claude's suggestion, for the user to confirm:** to save memory, an agent that has been idle for 30 minutes is ended and resumed with the
   next message. Never while it has work running in the background, or when the agent can't tell. Its chat stays as it was.
