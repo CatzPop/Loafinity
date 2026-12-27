@@ -32,12 +32,12 @@ pub fn play_part(part: &str) {
             let own = |c: &mut Command| unsafe { c.pre_exec(|| { libc::setsid(); Ok(()) }); };
             let mut child = play("leaf");
             own(child.stdin(Stdio::null()).stdout(Stdio::null()));
-            let child = child.spawn().unwrap();
+            let mut child = child.spawn().unwrap();
             let mut daemon = play("leaf");
             unsafe { daemon.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).pre_exec(|| { libc::setsid(); if libc::fork() > 0 { libc::_exit(0) } Ok(()) }) };
             daemon.args(["--skip", &var("MARK")]).spawn().unwrap().wait().unwrap();
             say(format!("pid {}", child.id()));
-            std::thread::sleep(Duration::from_secs(600));
+            child.wait().unwrap();
         }
         "terminal" => {
             if env::var_os("IGNORE").is_some() { unsafe { libc::signal(libc::SIGINT, libc::SIG_IGN) }; }
