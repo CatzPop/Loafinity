@@ -48,6 +48,13 @@ pub fn play_part(part: &str) {
             if var("THEN") == "exit" { return; }
             std::thread::sleep(Duration::from_secs(600));
         }
+        // Starts its own search once it is told to, from where its program was.
+        "search" => {
+            std::io::stdin().lines().next();
+            let mut c = Command::new(var("PROGRAM")).args(play("leaf").get_args()).args(["--", "--ant-search-server"]).env("PLAY", "leaf").stdin(Stdio::null()).stdout(Stdio::null()).spawn().unwrap();
+            say(format!("pid {}", c.id()));
+            c.wait().unwrap();
+        }
         // A test program with a keeper.
         "test" => { let r = prepare("tree").start(); fs::write(var("OUT"), format!("{} true", r.keeper().pid)).unwrap(); std::thread::sleep(Duration::from_secs(600)); }
         other => panic!("{other}"),
@@ -169,6 +176,24 @@ async fn lives_on_when_its_service_is_stopped() {
     still_there(&mut line).await;
 }
 
+/// On a PC that is busy systemd can do what it is asked and answer too late.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn is_free_also_when_systemd_does_not_say_so() {
+    if !answer_of("systemctl", &["--user", "show-environment"]) { assert!(env::var_os("CI").is_none(), "no systemd for this user"); eprintln!("not tested: no systemd for this user"); return; }
+    let mut run = prepare("echo");
+    let bin = run.dir.path().join("bin");
+    fs::create_dir(&bin).unwrap();
+    write_script(&bin.join("busctl"), "PATH=${PATH#*:}; busctl \"$@\"; sleep 1; exit 1");
+    let mut c = run.terminal(&Together::new(run.dir.path(), 1 << 30));
+    c.env("PATH", format!("{}:{}", bin.display(), var("PATH"))).env("THEN", "exit");
+    let (vars, words) = as_words(&c);
+    let vars: Vec<_> = vars.into_iter().map(|v| format!("--setenv={v}")).collect();
+    assert!(Command::new("systemd-run").args(["--user", "--quiet", "--collect"]).args(vars).args(words).status().unwrap().success());
+    assert!(run.told_free(), "it is free, and the engine is told that it isn't");
+    still_there(&mut run.connect().await).await;
+}
+
 /// A Mac's login item is a job of launchd too.
 #[cfg(target_os = "macos")]
 #[tokio::test(flavor = "multi_thread")]
@@ -205,6 +230,23 @@ async fn only_what_went_away_for_good_outlives_the_keeper() {
     std::thread::sleep(Duration::from_millis(300));
     assert!(daemon.alive());
     daemon.kill();
+}
+
+/// An update puts another file in the place of the one that the agent runs from.
+#[tokio::test(flavor = "multi_thread")]
+async fn knows_the_agents_search_also_after_an_update() {
+    let mut run = prepare("search");
+    let (program, newer) = (run.dir.path().join("agent"), run.dir.path().join("newer"));
+    for f in [&program, &newer] { fs::copy(env::current_exe().unwrap(), f).unwrap(); }
+    run.spec.launch.program = program.clone();
+    run.spec.launch.env.0.insert("PROGRAM".into(), program.to_str().unwrap().into());
+    let run = run.start();
+    let mut l = run.read().await;
+    l.line("").await;
+    fs::rename(&newer, &program).unwrap();
+    l.deliver("a", "go").await;
+    l.line("pid").await;
+    assert_eq!(left_running(run.spec.run, run.agent().pid, Some(1), Some(1)).unwrap(), None, "it counts as started for the user");
 }
 
 /// Whoever started the engine may have switched Ctrl+C off, as a shell does for what runs in the background.
