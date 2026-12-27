@@ -137,6 +137,7 @@ fn an_agent_that_could_not_sign_in_is_ended_and_the_next_message_starts_a_new_on
         let chat = w.start("hello");
         wait_for("the agent is ended", || !w.line(&chat).running);
         assert_eq!(w.line(&chat).state, ChatState::Stopped);
+        assert_eq!(count(&w.history(&chat), |e| matches!(e, EventBody::Notice { text, .. } if text.contains("still waits"))), 1, "nobody is told that the message waits");
         w.script(json!({ "grok": grok }));
         assert_eq!(w.loaf(&["send", &chat, "again"])["kind"], "accepted");
         wait_for("both are answered", || count(&w.history(&chat), |e| matches!(e, EventBody::MessageMoved { state: MessageState::Answered, .. })) == 2);

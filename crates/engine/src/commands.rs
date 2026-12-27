@@ -1,9 +1,9 @@
 //! What a screen can ask. The answer to a command that changes something is saved together with the change, so the same id twice does it once.
 
-use crate::{heart::{Heart, now}, runs::{Want, busy}, screens::Seen};
+use crate::{heart::{Heart, now}, runs::{Want, busy, next_run, no_answer}, screens::Seen};
 use loaf_core::{command::*, event::*, ids::*, keeper::MAX_LINE, plugin::{Abilities, ImageData, ToAgent}, status::ChatState};
-use loaf_store::{After, NewChat, Writer};
-use std::{path::PathBuf, time::Duration};
+use loaf_store::{After, AskState, NewChat, Writer};
+use std::time::Duration;
 
 /// A longer first line is cut to be a title.
 const TITLE: usize = 200;
@@ -40,16 +40,18 @@ impl Heart {
                 self.start(id, Want { chat: ChatId::new(), agent, folder, resume: None, model, effort, permissions, folders }, message)
             }
             Command::Send { chat, text, attachments, when } => self.send(id, chat, text, attachments, when),
-            command @ (Command::Stop { .. } | Command::Close { .. } | Command::Delete { .. } | Command::Set { .. }) => {
+            command @ (Command::Stop { .. } | Command::Close { .. } | Command::Delete { .. } | Command::Set { .. } | Command::Answer { .. }) => {
                 let done = match command {
                     Command::Stop { chat } => self.stop(id, chat),
                     Command::Close { chat } => self.close(id, chat),
                     Command::Set { chat, setting } => self.set(id, chat, setting),
                     Command::Delete { chat } => self.delete(id, chat),
+                    Command::Answer { chat, ask, answer } => self.answer_ask(id, chat, ask, answer),
                     _ => return,
                 };
                 match done { Ok(true) => Ok(Reply::Ok), Ok(false) => { self.asking.insert(id, vec![screen]); return } Err(e) => Err(e) }
             }
+            Command::Resume { chat } => self.resume(id, chat),
             Command::Rename { chat, title } => self.rename(id, chat, &title),
             Command::File { chat, area } => self.done(id, |w| w.file_chat(chat, area)).map(|()| { self.line_changed(chat); Reply::Ok }),
             Command::AddArea { project, name: typed, parent } => self.add_area(id, project, &typed, parent),
@@ -141,8 +143,7 @@ impl Heart {
             // Never a second agent beside one that may still work.
             None if c.status.running => return Err(failed(UNREACHABLE)),
             None => {
-                let folder = self.folder_of(c.line.project)?;
-                run = Some(self.new_run(Want { chat, agent: c.line.agent, folder, resume: c.session, model: c.line.model, effort: c.line.effort, permissions: c.line.permissions, folders: c.line.folders })?);
+                run = Some(next_run(&self.store, &self.folder, &self.keeper, c.clone())?);
             }
         }
         let mut events: Vec<EventBody> = title(&text).filter(|_| c.line.title.is_empty()).into_iter().collect();
@@ -161,7 +162,37 @@ impl Heart {
         Ok(reply)
     }
 
-    fn folder_of(&self, project: ProjectId) -> Result<PathBuf, Problem> { self.store.projects()?.into_iter().find(|p| p.id == project).map(|p| p.folder).ok_or_else(|| Problem::NotThere { what: "project".into() }) }
+    /// The agent is started again without a new message. What still waits goes to it.
+    fn resume(&mut self, id: CommandId, chat: ChatId) -> Result<Reply, Problem> {
+        let (c, at) = (self.chat(chat)?, now());
+        match self.run_of(chat) {
+            Some(r) if r.ending() || r.given_up => return Err(failed("the agent of this chat is just being ended; try again in a moment")),
+            Some(_) => return self.add(id, chat, vec![]).map(|()| Reply::Ok),
+            None if c.status.running => return Err(failed(UNREACHABLE)),
+            None => {}
+        }
+        let mut events = if c.line.state == ChatState::Closed { vec![EventBody::Reopened] } else { vec![] };
+        let r = next_run(&self.store, &self.folder, &self.keeper, c)?;
+        events.push(EventBody::RunStarted { run: r.spec.run, resumed: r.spec.resume.is_some() });
+        let events = self.store.write(|w| {
+            w.add_run(chat, &r.spec, &r.start.spec.log, &r.start.spec.pipe, at)?;
+            let events = w.add_events(chat, at, events)?;
+            w.command_done(id, at, &Ok(Reply::Ok))?;
+            Ok(events)
+        })?;
+        self.saved(chat, events);
+        self.connect(r, Duration::ZERO);
+        Ok(Reply::Ok)
+    }
+
+    /// `false`: the answer comes when the user's is saved, for which the agent's log must have been read. Only the first one counts.
+    fn answer_ask(&mut self, id: CommandId, chat: ChatId, ask: AskId, answer: Answer) -> Result<bool, Problem> {
+        let c = self.chat(chat)?;
+        let state = self.store.ask(chat, &ask)?.map(|a| a.state);
+        if state != Some(AskState::Open) { return Err(no_answer(state)); }
+        if let Some(r) = self.run_of(chat) { r.order(id, ToAgent::Answer { ask, answer }); return Ok(false); }
+        Err(if c.status.running { failed(UNREACHABLE) } else { Problem::AskGone })
+    }
 
     /// `false`: the answer comes when the agent has it.
     fn stop(&mut self, id: CommandId, chat: ChatId) -> Result<bool, Problem> {

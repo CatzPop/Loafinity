@@ -3,7 +3,7 @@
 //! What agents do is taken from the queue as it comes and saved together, one write per run. Everything else waits for that write, so whatever a
 //! screen asks or is told, the history is as far as the plug-ins are. Commands are in `commands`, what goes to the agents in `runs`.
 
-use crate::{link::Says, runs::Run, screens::{self, Screen, Seen}};
+use crate::{link::Says, runs::{Run, next_run}, screens::{self, Screen, Seen}};
 use loaf_core::{Millis, command::*, event::*, ids::*};
 use loaf_pipe::Listener;
 use loaf_store::{After, SavedAgent, Store};
@@ -141,18 +141,36 @@ impl Heart {
     fn save(&mut self, id: RunId) {
         let Some(run) = self.runs.get_mut(&id) else { return };
         let (chat, agent, ended, closed) = (run.chat, run.agent.clone(), run.ended, run.ended && !run.closing.is_empty());
-        let (new, abilities) = (run.unsaved(), run.abilities.take());
+        let (may_go_on, deleted) = (run.may_go_on(), !run.deleting.is_empty());
+        // Told again each time a log is played.
+        let (new, abilities) = (run.unsaved(), run.abilities.take().filter(|new| !matches!(self.store.agent(&agent), Ok(Some(a)) if a.abilities == *new)));
         // Its end is what those wait for.
         let (answers, left_over) = if ended { (run.answers(), run.left_over()) } else { (vec![], vec![]) };
         let limits = new.records.iter().flat_map(|r| &r.events).any(|e| matches!(e, EventBody::LimitsSeen { .. }));
-        let mut events = vec![];
+        let (mut events, mut next) = (vec![], None);
         let to_save = !new.records.is_empty() || !new.extra.is_empty();
-        if to_save {
+        if to_save || abilities.is_some() {
+            let (folder, keeper) = (&self.folder, &self.keeper);
             let saved = self.store.write(|w| {
                 let mut events = w.add_records(id, new.records)?;
+                // With the records it came from: those are not looked at again after a restart. An agent the user has removed keeps nothing.
+                if let Some(a) = &abilities && let Err(e) = w.set_abilities(&agent, a) && !matches!(e, loaf_store::Error::NotThere(_)) { return Err(e); }
                 let at = now();
                 events.extend(w.add_events(chat, at, new.extra)?);
                 events.extend(w.add_events(chat, at, left_over)?);
+                if ended && !deleted && w.messages(MessageState::Waiting)?.iter().any(|m| m.chat == chat) {
+                    // A message that came just as the agent ended by itself: the next one is saved together with that end, or it would seem
+                    // that nothing more comes. After a crash in the middle of something the user decides.
+                    let go_on = may_go_on && !w.messages(MessageState::Sent)?.iter().any(|m| m.chat == chat);
+                    if go_on && let Some(c) = w.chat(chat)? {
+                        match next_run(w, folder, keeper, c) { Ok(r) => next = Some(r), Err(e) => tracing::error!(%chat, "no new agent for a message that waits: {e}") }
+                    }
+                    let what = match &next {
+                        Some(r) => { w.add_run(chat, &r.spec, &r.start.spec.log, &r.start.spec.pipe, at)?; EventBody::RunStarted { run: r.spec.run, resumed: r.spec.resume.is_some() } }
+                        None => EventBody::Notice { level: NoticeLevel::Warning, text: "A message still waits. It goes to the agent when the chat is resumed, or together with the next message.".into() },
+                    };
+                    events.extend(w.add_events(chat, at, vec![what])?);
+                }
                 if closed { events.extend(w.add_events(chat, at, vec![EventBody::Closed])?); }
                 for (c, result) in &answers { w.command_done(*c, at, result)?; }
                 Ok(events)
@@ -172,8 +190,7 @@ impl Heart {
         if changed { self.line_changed(chat); }
         // They have every event, but came before it was known what is being written.
         if !behind { for screen in self.screens.iter().filter(|(_, s)| matches!(s.watching.get(&chat), Some(Seen::Events))).map(|(id, _)| *id).collect::<Vec<_>>() { self.unfinished(screen, chat); } }
-        let told = abilities.is_some_and(|new| self.can_do(&agent, &new));
-        if limits && !told { self.agent_changed(&agent); }
+        if limits || abilities.is_some() { self.agent_changed(&agent); }
         if ended {
             let deleting = self.runs.remove(&id).map(|r| r.deleting).unwrap_or_default();
             for (c, result) in answers { self.answer(c, result); }
@@ -181,6 +198,7 @@ impl Heart {
                 let result = self.remove(chat, &deleting);
                 for c in deleting { self.answer(c, result.clone()); }
             }
+            if let Some(r) = next { self.connect(r, Duration::ZERO); }
         }
     }
 
@@ -261,16 +279,6 @@ impl Heart {
             Err(e) => tracing::error!("the agents can't be read: {e}"),
         }
     }
-    /// `true`: the screens were told of the agent.
-    fn can_do(&mut self, agent: &AgentId, new: &loaf_core::plugin::Abilities) -> bool {
-        // Told again each time a log is played.
-        if self.agents().is_ok_and(|all| all.iter().any(|a| a.id == *agent && a.abilities == *new)) { return false; }
-        match self.store.write(|w| w.set_abilities(agent, new)) {
-            Ok(()) => { self.agent_changed(agent); true }
-            Err(e) => { tracing::warn!(%agent, "what the agent can do isn't kept: {e}"); false }
-        }
-    }
-
     pub(crate) fn looks_for_the_first_time(&self) -> bool { self.looking && self.found.is_none() }
     /// Answers when it is known which are there. When that takes too long it says so: "not looked yet" is not "not there".
     pub(crate) fn agents_later(&mut self, screen: u64, id: CommandId) {

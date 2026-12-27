@@ -9,8 +9,8 @@ use crate::{heart::{Heart, Msg, now}, link::{self, Says, Start}};
 use loaf_agent_acp::Acp;
 use loaf_agent_claude::Claude;
 use loaf_core::{command::*, event::*, ids::*, keeper::*, plugin::*, status::Status};
-use loaf_store::FromRecord;
-use std::{collections::{HashSet, VecDeque}, env, path::PathBuf, time::Duration};
+use loaf_store::{AskState, FromRecord, SavedChat, Store};
+use std::{collections::{HashSet, VecDeque}, env, path::{Path, PathBuf}, time::Duration};
 use tokio::sync::mpsc::UnboundedSender;
 
 /// A full disk, or a keeper that can't take a line now.
@@ -47,13 +47,14 @@ pub(crate) struct Run {
     undelivered: Vec<SendLine>,
     /// All that is in the log as given to the agent.
     passed_on: HashSet<LineId>,
-    /// The line of a message that hasn't come back in the log. Until then the plug-in doesn't know of it, and would let a second one go.
-    message_out: Option<LineId>,
+    /// The line of a message or a stop that hasn't come back in the log. Until then the plug-in doesn't know of it, and would let a second
+    /// message go, or an answer to a question that is being stopped.
+    line_out: Option<LineId>,
     /// Messages the agent was given and hasn't taken up. One for after the turn waits for them: they may be a turn that is about to begin.
     on_way: HashSet<MessageId>,
     /// After a restart: what was sent, but maybe never got to the keeper. `None`: not looked up yet.
     again: Option<VecDeque<MessageId>>,
-    /// A `Stop` or a `Set`, with the line that does it once it could be made.
+    /// A `Stop`, a `Set` or an `Answer`, with the line that does it once it could be made. An answer is done when it is saved, and has none.
     orders: Vec<(CommandId, ToAgent, Option<LineId>)>,
     /// These commands closed it.
     pub closing: Vec<CommandId>,
@@ -74,6 +75,8 @@ pub(crate) struct Run {
     pub unfinished: Vec<Live>,
     /// Running tools.
     tools: HashSet<ToolId>,
+    /// Whether the last turn of this run left something undone: it is still going, was cut off, or waits for work in the background. `None`: there was none.
+    undone: Option<bool>,
     pub ended: bool,
     pub abilities: Option<Abilities>,
     /// Something changed that may let a line go out.
@@ -98,8 +101,8 @@ impl Run {
         let file = log.with_extension("spec");
         let start = Start { program, spec: KeeperSpec { run: spec.run, chat, launch: plugin.launch(), log, pipe }, file, fresh: saved == 0 };
         Self {
-            chat, agent, talk, spec, start, plugin, link: 0, to: None, goal: None, open: false, lost: 0, at: 0, saved, shown: saved, ready: Readiness::No, was_ready: false, given_up: false, undelivered: vec![], passed_on: HashSet::new(), message_out: None, on_way: HashSet::new(),
-            again: None, orders: vec![], closing: vec![], deleting: vec![], restarting: vec![], unanswered: vec![], had: vec![], records: vec![], extra: vec![], order: vec![], unfinished: vec![], tools: HashSet::new(), ended: false, abilities: None, stir: false, timer: false,
+            chat, agent, talk, spec, start, plugin, link: 0, to: None, goal: None, open: false, lost: 0, at: 0, saved, shown: saved, ready: Readiness::No, was_ready: false, given_up: false, undelivered: vec![], passed_on: HashSet::new(), line_out: None, on_way: HashSet::new(),
+            again: None, orders: vec![], closing: vec![], deleting: vec![], restarting: vec![], unanswered: vec![], had: vec![], records: vec![], extra: vec![], order: vec![], unfinished: vec![], tools: HashSet::new(), undone: None, ended: false, abilities: None, stir: false, timer: false,
         }
     }
 
@@ -176,7 +179,7 @@ impl Run {
             Said::Out { id, .. } => {
                 self.passed_on.insert(id.clone());
                 self.arrived(id);
-                if self.message_out.as_ref() == Some(id) { (self.message_out, self.stir) = (None, true); }
+                if self.line_out.as_ref() == Some(id) { (self.line_out, self.stir) = (None, true); }
             }
             // Its answer carries the id of the line, a yes or a no.
             Said::In { line, .. } => self.unanswered.retain(|(id, _)| !line.contains(&id.0)),
@@ -241,6 +244,11 @@ impl Run {
             _ => {}
         }
         match e {
+            EventBody::TurnStarted => self.undone = Some(true),
+            EventBody::TurnEnded { end, need } => self.undone = Some(*end == TurnEnd::CutOff || matches!(need, Some(Need::Waiting(_)))),
+            _ => {}
+        }
+        match e {
             EventBody::Text { block: of, .. } | EventBody::Thinking { block: of, .. } => self.unfinished.retain(|u| !matches!(u, Live::Text { block, .. } | Live::Thinking { block, .. } if block == of)),
             EventBody::ToolStarted { tool: of, .. } | EventBody::ToolEnded { tool: of, .. } => self.unfinished.retain(|u| !matches!(u, Live::Tool { tool, .. } if tool == of)),
             // Some thinking never becomes a finished block, and what a tool was to be given may be cut off by a stop. Tools in the background go on.
@@ -264,9 +272,12 @@ impl Run {
     pub fn had(&mut self) -> Vec<(CommandId, Result<Reply, Problem>)> { std::mem::take(&mut self.had) }
     /// What its end answers. A `deleting` one isn't among them: it waits for more than that.
     pub fn answers(&self) -> Vec<(CommandId, Result<Reply, Problem>)> {
-        let done = self.closing.iter().chain(self.orders.iter().map(|o| &o.0)).chain(self.restarting.iter().map(|r| &r.0));
-        done.map(|c| (*c, Ok(Reply::Ok))).chain(self.had.iter().cloned()).collect()
+        let orders = self.orders.iter().map(|(c, what, _)| (*c, if matches!(what, ToAgent::Answer { .. }) { Err(Problem::AskGone) } else { Ok(Reply::Ok) }));
+        self.closing.iter().chain(self.restarting.iter().map(|r| &r.0)).map(|c| (*c, Ok(Reply::Ok))).chain(orders).chain(self.had.iter().cloned()).collect()
     }
+    /// It ended by itself while it had nothing to do, so a message that still waits may start the next one. Not if it never worked on anything:
+    /// the next one might end the same way, and so on for good.
+    pub fn may_go_on(&self) -> bool { self.undone == Some(false) && self.closing.is_empty() && self.deleting.is_empty() && !self.given_up }
     /// Settings it never got or never answered, for the next one. In the order they were given: a restart begins only when nothing is on its way.
     pub fn left_over(&self) -> Vec<EventBody> {
         let orders = self.orders.iter().filter_map(|o| match &o.1 { ToAgent::Set { setting, .. } => Some(setting), _ => None });
@@ -333,20 +344,7 @@ impl Heart {
         Ok(())
     }
 
-    /// A run that isn't saved yet, and not started.
-    pub(crate) fn new_run(&self, w: Want) -> Result<Run, Problem> {
-        let setup = self.store.agent(&w.agent)?.ok_or_else(|| Problem::NotThere { what: "agent".into() })?.setup;
-        let mut agent = setup.launch(w.folder);
-        // The agent gets the engine's own environment, but its plug-in sees only this one, and must know where Claude keeps its history.
-        const FOLDER: &str = "CLAUDE_CONFIG_DIR";
-        if setup.talk == Talk::Claude && !agent.env.0.keys().any(|k| k.eq_ignore_ascii_case(FOLDER)) && let Some(d) = env::var(FOLDER).ok().filter(|d| !d.is_empty()) { agent.env.0.insert(FOLDER.into(), d); }
-        let run = RunId::new();
-        let spec = RunSpec {
-            run, agent, resume: w.resume, new_session: SessionId(uuid::Uuid::new_v4().to_string()), folders: w.folders, model: w.model, effort: w.effort, permissions: w.permissions, note: None,
-            home: dirs::home_dir().ok_or_else(|| Problem::Failed { text: "Windows names no folder of the user".into() })?,
-        };
-        Ok(Run::new(w.chat, (setup.id, setup.talk), spec, self.folder.join(format!("{run}.log")), format!("loaf-keeper-{run}"), self.keeper.clone(), 0).nothing_sent())
-    }
+    pub(crate) fn new_run(&self, w: Want) -> Result<Run, Problem> { new_run(&self.store, &self.folder, &self.keeper, w) }
 
     /// Starts its keeper if there was none, or connects to it, and reads on.
     pub(crate) fn connect(&mut self, mut run: Run, wait: Duration) {
@@ -410,11 +408,16 @@ impl Heart {
             let Some(run) = self.runs.get_mut(&id) else { return Ok(()) };
             run.stir = false;
             let chat = run.chat;
-            if !run.open || run.ending() || run.given_up || run.message_out.is_some() { return Ok(()); }
+            if !run.open || run.ending() || run.given_up || run.line_out.is_some() { return Ok(()); }
             // Before the stops: one may be meant for such a message, and must come behind it.
             if run.again.is_none() {
                 let sent = sent_in(&self.store, chat, id)?;
                 if let Some(run) = self.runs.get_mut(&id) { run.on_way = sent.iter().copied().collect(); run.again = Some(sent); }
+                // The engine may have died between saving an answer and handing it over.
+                for (_, ask, answer) in self.store.answers_given()?.into_iter().filter(|a| a.0 == chat) {
+                    let Some(run) = self.runs.get_mut(&id) else { return Ok(()) };
+                    match run.plugin.compose(&ToAgent::Answer { ask, answer }) { Ok(lines) => for l in lines { run.deliver(l); }, Err(e) => tracing::warn!(run = %id, "an answer isn't given again: {e}") }
+                }
                 continue;
             }
             let mut at_work = false;
@@ -428,20 +431,40 @@ impl Heart {
                 };
                 if let Some(lines) = lines {
                     run.again.as_mut().map(VecDeque::pop_front);
-                    for l in lines.into_iter().filter(|l| !run.passed_on.contains(&l.id)).collect::<Vec<_>>() { run.message_out = Some(l.id.clone()); run.deliver(l); }
+                    for l in lines.into_iter().filter(|l| !run.passed_on.contains(&l.id)).collect::<Vec<_>>() { run.line_out = Some(l.id.clone()); run.deliver(l); }
                     continue;
                 }
+            }
+
+            // One at a time, so that the second answer to a question finds the first one. Not past a stop: that may take the question away.
+            if let Some(i) = run.orders.iter().take_while(|o| !matches!(o.1, ToAgent::Stop { .. })).position(|o| matches!(o.1, ToAgent::Answer { .. })) {
+                let (command, what, _) = run.orders[i].clone();
+                let ToAgent::Answer { ask, answer } = &what else { continue };
+                let lines = match self.store.ask(chat, ask)?.map(|a| a.state) {
+                    Some(AskState::Open) => run.plugin.compose(&what).map_err(|e| match e { Refused::CannotDo => Problem::CannotDo, Refused::NotNow(text) => Problem::Failed { text }, Refused::NoSuchAsk(_) => Problem::AskGone }),
+                    state => Err(no_answer(state)),
+                };
+                // First saved: an engine that dies now hands it over again, and nobody else can answer meanwhile.
+                if lines.is_ok() { self.store.write(|w| { w.give_answer(chat, ask, answer)?; w.command_done(command, now(), &Ok(Reply::Ok)) })?; }
+                run.orders.remove(i);
+                match lines {
+                    Ok(lines) => { for l in lines { run.deliver(l); } self.answer(command, Ok(Reply::Ok)); }
+                    Err(e) => self.finish(command, Err(e)),
+                }
+                continue;
             }
 
             let mut not_now = vec![];
             for i in 0..run.orders.len() {
                 let (command, what, None) = run.orders[i].clone() else { continue };
+                // Behind a stop, and looked at again when that is in the log.
+                if matches!(what, ToAgent::Answer { .. }) { continue; }
                 let setting = matches!(what, ToAgent::Set { .. });
                 if setting && !run.was_ready { continue; }
                 match run.plugin.compose(&what) {
                     Ok(lines) => for l in lines {
                         // It was on its way before a restart.
-                        if run.passed_on.contains(&l.id) { run.had.push((command, Ok(Reply::Ok))); } else { run.orders[i].2 = Some(l.id.clone()); run.deliver(l); }
+                        if run.passed_on.contains(&l.id) { run.had.push((command, Ok(Reply::Ok))); } else { run.orders[i].2 = Some(l.id.clone()); if !setting { run.line_out = Some(l.id.clone()); } run.deliver(l); }
                     },
                     Err(Refused::CannotDo) if setting => run.had.push((command, Err(Problem::CannotDo))),
                     Err(_) if setting => if let ToAgent::Set { setting, .. } = what { not_now.push((command, setting)); },
@@ -459,7 +482,9 @@ impl Heart {
                 }
                 continue;
             }
-            if at_work { return Ok(()); }
+            if at_work || run.line_out.is_some() { return Ok(()); }
+            // The stop had nothing to stop.
+            if run.orders.iter().any(|o| matches!(o.1, ToAgent::Answer { .. })) { continue; }
 
             let ready = run.ready;
             if ready == Readiness::No { return Ok(()); }
@@ -480,9 +505,31 @@ impl Heart {
             self.saved(chat, events);
             let Some(run) = self.runs.get_mut(&id) else { return Ok(()) };
             if !lines.is_empty() { run.on_way.insert(m.id); }
-            for l in lines { run.message_out = Some(l.id.clone()); run.deliver(l); }
+            for l in lines { run.line_out = Some(l.id.clone()); run.deliver(l); }
         }
     }
+}
+
+/// A run that isn't saved yet, and not started. `logs`: their folder.
+pub(crate) fn new_run(store: &Store, logs: &Path, keeper: &Result<PathBuf, String>, w: Want) -> Result<Run, Problem> {
+    let setup = store.agent(&w.agent)?.ok_or_else(|| Problem::NotThere { what: "agent".into() })?.setup;
+    let mut agent = setup.launch(w.folder);
+    // The agent gets the engine's own environment, but its plug-in sees only this one, and must know where Claude keeps its history.
+    const FOLDER: &str = "CLAUDE_CONFIG_DIR";
+    if setup.talk == Talk::Claude && !agent.env.0.keys().any(|k| k.eq_ignore_ascii_case(FOLDER)) && let Some(d) = env::var(FOLDER).ok().filter(|d| !d.is_empty()) { agent.env.0.insert(FOLDER.into(), d); }
+    let run = RunId::new();
+    let spec = RunSpec {
+        run, agent, resume: w.resume, new_session: SessionId(uuid::Uuid::new_v4().to_string()), folders: w.folders, model: w.model, effort: w.effort, permissions: w.permissions, note: None,
+        home: dirs::home_dir().ok_or_else(|| Problem::Failed { text: "Windows names no folder of the user".into() })?,
+    };
+    Ok(Run::new(w.chat, (setup.id, setup.talk), spec, logs.join(format!("{run}.log")), format!("loaf-keeper-{run}"), keeper.clone(), 0).nothing_sent())
+}
+
+/// The agent of a chat started again, to go on with it.
+pub(crate) fn next_run(store: &Store, logs: &Path, keeper: &Result<PathBuf, String>, c: SavedChat) -> Result<Run, Problem> {
+    let l = c.line;
+    let folder = store.projects()?.into_iter().find(|p| p.id == l.project).map(|p| p.folder).ok_or_else(|| Problem::NotThere { what: "project".into() })?;
+    new_run(store, logs, keeper, Want { chat: l.id, agent: l.agent, folder, resume: c.session, model: l.model, effort: l.effort, permissions: l.permissions, folders: l.folders })
 }
 
 /// The messages that were sent to this run and nothing more is known of. Those of an earlier run are not simply sent again: nobody knows whether
@@ -499,6 +546,11 @@ fn sent_in(store: &loaf_store::Store, chat: ChatId, run: RunId) -> loaf_store::R
     }
     sent.retain(|m| here.contains(m));
     Ok(sent)
+}
+
+/// Why a question that isn't open takes no answer.
+pub(crate) fn no_answer(state: Option<AskState>) -> Problem {
+    match state { None => Problem::NotThere { what: "question".into() }, Some(AskState::Gone) => Problem::AskGone, Some(_) => Problem::AlreadyAnswered }
 }
 
 /// Whether a stop has anything to stop.

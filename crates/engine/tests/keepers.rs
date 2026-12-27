@@ -28,10 +28,12 @@ async fn connect(w: &World, watch: Vec<ChatId>) -> (loaf_pipe::Reader, loaf_pipe
 fn record(pos: u64, what: Said) -> FromKeeper { FromKeeper::Record { record: Record { pos, at: 1, what } } }
 fn says(pos: u64, line: serde_json::Value) -> FromKeeper { record(pos, Said::In { line: line.to_string(), cut: false }) }
 /// Claude is ready after three records.
-async fn begins(to: &mut loaf_pipe::Writer, run: RunId, chat: ChatId) {
+async fn begins(to: &mut loaf_pipe::Writer, run: RunId, chat: ChatId) { begins_with(to, run, chat, 3).await }
+/// `last`: how far the log goes already. The rest comes from the test.
+async fn begins_with(to: &mut loaf_pipe::Writer, run: RunId, chat: ChatId, last: u64) {
     let init = json!({ "type": "control_request", "request_id": "init", "request": { "subtype": "initialize" } }).to_string();
     let ready = json!({ "type": "control_response", "response": { "subtype": "success", "request_id": "init", "response": { "models": [] } } });
-    to.send(&FromKeeper::Hello { protocol: keeper::PROTOCOL, run, chat, last: 3, running: true }).await.unwrap();
+    to.send(&FromKeeper::Hello { protocol: keeper::PROTOCOL, run, chat, last, running: true }).await.unwrap();
     for m in [record(1, Said::Started { pid: 1 }), record(2, Said::Out { id: "init".into(), line: init }), says(3, ready)] { to.send(&m).await.unwrap(); }
 }
 
@@ -94,6 +96,70 @@ async fn a_stop_after_a_restart_comes_behind_its_message_and_outlives_a_lost_con
     to.send(&record(6, Said::Ended { code: Some(0), asked: false })).await.unwrap();
     let chat = chat.to_string();
     wait_for("the end is saved", || !w.line(&chat).running);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_for_an_idle_agent_that_turns_out_dead_starts_the_next_one() {
+    let mut w = World::asleep(Talk::Claude, json!({}));
+    let (chat, run, first) = w.half_started(&w.setup(), "one", false);
+    let mut l = loaf_pipe::Listener::bind(&format!("loaf-keeper-{run}")).unwrap();
+    w.start_engine();
+    let (mut r, mut to, _) = engine(&mut l).await;
+    begins(&mut to, run, chat).await;
+    let (id, line) = deliver(&mut r).await;
+    let moved = |state: &str| json!({ "type": "command_lifecycle", "command_uuid": first, "state": state });
+    for m in [record(4, Said::Out { id, line }), says(5, moved("started")), says(6, json!({ "type": "result", "subtype": "success" })), says(7, moved("completed"))] { to.send(&m).await.unwrap(); }
+    let name = chat.to_string();
+    wait_for("it is answered", || w.history(&name).iter().any(|e| matches!(e.body, EventBody::MessageMoved { state: MessageState::Answered, .. })));
+    // As after a restart of the PC: the message comes before the engine has read that the agent is dead.
+    w.kill_engine();
+    drop((r, to));
+    w.start_engine();
+    let (_r, mut to, _) = engine(&mut l).await;
+    assert_eq!(w.loaf(&["send", &name, "two"])["kind"], "accepted");
+    begins_with(&mut to, run, chat, 8).await;
+    let line = json!({ "type": "user", "uuid": first }).to_string();
+    for m in [record(4, Said::Out { id: format!("message:{first}").as_str().into(), line }), says(5, moved("started")), says(6, json!({ "type": "result", "subtype": "success" })), says(7, moved("completed")), record(8, Said::Ended { code: Some(0), asked: false })] { to.send(&m).await.unwrap(); }
+    wait_for("the next one answers", || text(&w.history(&name)) == "You said: two");
+    let all = w.history(&name);
+    let end = all.iter().position(|e| matches!(e.body, EventBody::RunEnded { .. })).unwrap();
+    assert!(matches!(all[end + 1].body, EventBody::RunStarted { .. }), "{all:#?}");
+    w.loaf(&["close", &name]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_the_keeper_did_not_get_is_given_again() {
+    let mut w = World::asleep(Talk::Claude, json!({}));
+    let (chat, run, _) = w.half_started(&w.setup(), "one", true);
+    let mut l = loaf_pipe::Listener::bind(&format!("loaf-keeper-{run}")).unwrap();
+    w.start_engine();
+    let ask = json!({ "type": "control_request", "request_id": "q1", "request": { "subtype": "can_use_tool", "tool_name": "Bash", "input": { "command": "echo hi" }, "tool_use_id": "t1" } });
+    let asked: AskId = format!("{run}:q1").as_str().into();
+    let choice = |id: &str| Command::Answer { chat, ask: asked.clone(), answer: Answer::Choice { id: id.into(), reason: None } };
+    let mut lines = vec![];
+    for round in 0..2 {
+        let (mut r, mut to, _) = engine(&mut l).await;
+        begins_with(&mut to, run, chat, if round == 0 { 3 } else { 5 }).await;
+        let (id, line) = if round == 0 { deliver(&mut r).await } else { lines.remove(0) };
+        for m in [record(4, Said::Out { id: id.clone(), line: line.clone() }), says(5, ask.clone())] { to.send(&m).await.unwrap(); }
+        if round == 0 {
+            lines.push((id, line));
+            wait_for("it asks", || !w.line(&chat.to_string()).asks.is_empty());
+            let mut s = Screen::new(&w, vec![]).await;
+            assert_eq!(s.ask(choice("no such choice")).await, Err(Problem::CannotDo), "a wrong answer uses the question up");
+            assert_eq!(s.ask(choice("allow")).await, Ok(Reply::Ok));
+            assert_eq!(s.ask(choice("deny")).await, Err(Problem::AlreadyAnswered));
+            lines.push(deliver(&mut r).await);
+            w.kill_engine();
+            w.start_engine();
+        } else {
+            assert_eq!(deliver(&mut r).await, lines[0], "another answer than the user gave");
+            to.send(&record(6, Said::Ended { code: Some(0), asked: false })).await.unwrap();
+            wait_for("the end is saved", || !w.line(&chat.to_string()).running);
+        }
+    }
+    let mut s = Screen::new(&w, vec![]).await;
+    assert_eq!(s.ask(choice("allow")).await, Err(Problem::AskGone));
 }
 
 #[tokio::test(flavor = "multi_thread")]
