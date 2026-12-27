@@ -1,16 +1,47 @@
-//! A Windows "job" holds the agent and all it starts, so they end together, and also when this keeper ends in whatever way.
+//! Windows "jobs". One holds the agent and all it starts, so they end together, and also when this keeper ends in whatever way. Another one holds the
+//! agents of all keepers of an engine: together they get no more than so much memory, and what the user does goes first.
+//!
+//! The keeper itself is in neither. Under the limit it would end with its chat as soon as the agents have used up everything.
 
-use std::{ffi::c_void, io, mem::{size_of, zeroed}, os::windows::io::AsRawHandle, process::Child, ptr::{null, null_mut}, sync::Once};
+use crate::spawn::{Agent, Lines, Program};
+use std::{fs, io, mem::{size_of, zeroed}, path::Path, ptr::{null, null_mut}, sync::Once};
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, HANDLE},
-    System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-        IsProcessInJob, OpenJobObjectW, SetInformationJobObject, TerminateJobObject,
+    Foundation::{CloseHandle, ERROR_ACCESS_DENIED, ERROR_COMMITMENT_LIMIT, HANDLE},
+    System::{
+        JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JOB_OBJECT_LIMIT, JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_JOB_MEMORY, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            JOB_OBJECT_LIMIT_PRIORITY_CLASS, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation, SetInformationJobObject, TerminateJobObject,
+        },
+        SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX},
+        Threading::{BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess},
     },
-    System::Threading::GetCurrentProcess,
 };
 
-pub struct Job(HANDLE);
+/// What all agents of an engine share, also after it was started again: the job goes on as long as one of its keepers does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Together { pub name: String, /** In bytes, all of them together. The newest keeper's counts. */ pub memory: u64 }
+
+impl Together {
+    /// For the engine that keeps its history in `data`. Another folder, another job.
+    pub fn new(data: &Path, memory: u64) -> Self {
+        // However it is written. The sum is written out here, because another version of the engine must come to the same name: Rust's own may change.
+        let data = fs::canonicalize(data).unwrap_or_else(|_| data.into()).to_string_lossy().to_lowercase();
+        let sum = data.bytes().fold(0xcbf2_9ce4_8422_2325, |h: u64, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3));
+        Self { name: format!("loaf-agents-{sum:016x}"), memory }
+    }
+    /// The job's name. `held`: the keeper is in a job itself. The first one of these puts the shared job inside of that, for good, and whoever joins it
+    /// would end with that job. So the free ones stay among themselves.
+    pub fn job(&self, held: bool) -> String { format!("{}{}", self.name, if held { "-held" } else { "" }) }
+}
+
+/// Three quarters of the PC's memory, and at least 4 GB.
+pub fn usual_memory() -> u64 {
+    let mut m = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+    let all = if unsafe { GlobalMemoryStatusEx(&mut m) } == 0 { 0 } else { m.ullTotalPhys };
+    (all / 4 * 3).max(4 << 30)
+}
+
+pub(crate) struct Job(HANDLE);
 // The handle is only ever passed to Windows, which takes it from any thread.
 unsafe impl Send for Job {}
 unsafe impl Sync for Job {}
@@ -18,66 +49,102 @@ impl Drop for Job {
     fn drop(&mut self) { unsafe { CloseHandle(self.0) }; }
 }
 
-/// `JOB_OBJECT_QUERY`: only to see that it is there.
-const QUERY: u32 = 4;
-fn wide(s: &str) -> Vec<u16> { s.encode_utf16().chain([0]).collect() }
-fn own_name(pid: u32) -> String { format!("loaf-keeper-{pid}-was-free") }
-/// Whether the only job of this keeper is the one it made for itself.
-pub(crate) fn only_its_own(pid: u32) -> bool {
-    let job = unsafe { OpenJobObjectW(QUERY, 0, wide(&own_name(pid)).as_ptr()) };
-    !job.is_null() && { unsafe { CloseHandle(job) }; true }
+impl Job {
+    /// With a name: the one that is there, if there is one.
+    fn new(name: Option<&str>) -> io::Result<Self> {
+        let name: Option<Vec<u16>> = name.map(|n| n.encode_utf16().chain([0]).collect());
+        let job = unsafe { CreateJobObjectW(null(), name.as_ref().map_or(null(), |n| n.as_ptr())) };
+        if job.is_null() { Err(io::Error::last_os_error()) } else { Ok(Self(job)) }
+    }
+    fn set(self, flags: JOB_OBJECT_LIMIT, memory: Option<u64>) -> io::Result<Self> { self.change(flags, memory).map(|()| self) }
+    fn change(&self, flags: JOB_OBJECT_LIMIT, memory: Option<u64>) -> io::Result<()> {
+        unsafe {
+            let mut i: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = zeroed();
+            i.BasicLimitInformation.LimitFlags = flags;
+            if let Some(m) = memory {
+                i.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_JOB_MEMORY | JOB_OBJECT_LIMIT_PRIORITY_CLASS;
+                i.BasicLimitInformation.PriorityClass = BELOW_NORMAL_PRIORITY_CLASS;
+                i.JobMemoryLimit = usize::try_from(m).unwrap_or(usize::MAX);
+            }
+            ok(SetInformationJobObject(self.0, JobObjectExtendedLimitInformation, (&raw const i).cast(), size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32))
+        }
+    }
 }
 
-impl Job {
-    // Leaving is allowed for who asks for it. Else an engine or an app that an agent starts for the user would end with this chat.
-    pub fn new() -> io::Result<Self> { Self::make(None, JOB_OBJECT_LIMIT_BREAKAWAY_OK) }
-    fn make(name: Option<&str>, more: u32) -> io::Result<Self> {
-        let name = name.map(wide);
-        unsafe {
-            let job = CreateJobObjectW(null(), name.as_ref().map_or(null(), |n| n.as_ptr()));
-            if job.is_null() { return Err(io::Error::last_os_error()); }
-            let job = Self(job);
-            let mut i: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = zeroed();
-            i.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | more;
-            ok(SetInformationJobObject(job.0, JobObjectExtendedLimitInformation, (&raw const i).cast(), size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32))?;
-            Ok(job)
+// Leaving is allowed for who asks for it. Else an engine or an app that an agent starts for the user would end with this chat.
+const OWN: JOB_OBJECT_LIMIT = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+
+/// The jobs an agent is born in.
+pub(crate) struct Jobs { own: Job, /** Held as long as this keeper lives: with its last holder its name goes too. */ shared: Option<Job>, memory: Option<u64> }
+
+impl Jobs {
+    pub fn new(together: Option<&Together>) -> io::Result<Self> {
+        let memory = together.map(|t| t.memory);
+        // Never ends what is in it: other chats are.
+        let shared = together.and_then(|t| Job::new(Some(&t.job(in_a_job()))).and_then(|j| j.set(JOB_OBJECT_LIMIT_BREAKAWAY_OK, memory)).ok());
+        let jobs = Self { own: Job::new(None)?.set(OWN, None)?, shared, memory };
+        if jobs.shared.is_none() { jobs.limit_own(); }
+        Ok(jobs)
+    }
+
+    /// The agent is in them from its very beginning. So it ends with this keeper, also when that is ended before the agent's first step.
+    pub fn start(&self, p: &Program) -> io::Result<(Agent, Lines)> {
+        if let Some(shared) = &self.shared {
+            // From the outside in.
+            match p.start(&[shared.0, self.own.0]) {
+                // The shared one lies in another job than this keeper, or the program itself may not be started: that is found out here again.
+                Err(e) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => self.limit_own(),
+                r => return r,
+            }
+        }
+        p.start(&[self.own.0])
+    }
+
+    /// Who can't be in the shared one gets the same limits for itself alone. A chat without them is better than none.
+    fn limit_own(&self) { if self.memory.is_some() { self.own.change(OWN, self.memory).ok(); } }
+
+    /// For people. Windows itself would talk of its paging file.
+    pub fn why_not(&self, e: &io::Error) -> String {
+        match self.memory {
+            Some(m) if e.raw_os_error() == Some(ERROR_COMMITMENT_LIMIT as i32) => format!("there is no memory left for another agent (all of them together may take {} MB)", m >> 20),
+            _ => e.to_string(),
         }
     }
 
-    /// Puts this program itself in one, for as long as it runs. A child is in it from its very beginning, so it ends with this program also when that
-    /// is ended before `take`: else the child would wait for its first step for good.
-    pub fn hold_this_program() -> io::Result<()> {
-        // Whoever started it may only now come to ask whether it is in a job. The name says that this one is its only one.
-        let mut in_job = 0;
-        let free = unsafe { IsProcessInJob(GetCurrentProcess(), null_mut(), &mut in_job) } != 0 && in_job == 0;
-        Self::make(free.then(|| own_name(std::process::id())).as_deref(), JOB_OBJECT_LIMIT_BREAKAWAY_OK)?.hold_me()
-    }
-    fn hold_me(self) -> io::Result<()> {
-        ok(unsafe { AssignProcessToJobObject(self.0, GetCurrentProcess()) })?;
-        // Closing it would end this program.
-        std::mem::forget(self);
-        Ok(())
-    }
+    pub fn end_all(&self) { unsafe { TerminateJobObject(self.own.0, 1) }; }
+}
 
-    /// For a child made with `CREATE_SUSPENDED`: puts it in the job and only then lets it run, so nothing it starts escapes.
-    pub fn take(&self, child: &Child) -> io::Result<()> {
-        #[link(name = "ntdll", kind = "raw-dylib")]
-        unsafe extern "system" {
-            fn NtResumeProcess(process: *mut c_void) -> i32;
-        }
-        unsafe {
-            ok(AssignProcessToJobObject(self.0, child.as_raw_handle()))?;
-            match NtResumeProcess(child.as_raw_handle()) { s if s < 0 => Err(io::Error::other(format!("it doesn't run (0x{s:x})"))), _ => Ok(()) }
-        }
-    }
-
-    pub fn end_all(&self) { unsafe { TerminateJobObject(self.0, 1) }; }
+fn in_a_job() -> bool {
+    let mut held = 0;
+    unsafe { IsProcessInJob(GetCurrentProcess(), null_mut(), &mut held) == 0 || held != 0 }
 }
 
 /// For tests and trials: all this program starts from now on, keepers and their agents too, ends with it, however it ends. No keeper can go free then.
 pub fn hold_all_for_a_test() {
     static ONCE: Once = Once::new();
-    ONCE.call_once(|| Job::make(None, 0).and_then(Job::hold_me).expect("a job for what this test starts"));
+    ONCE.call_once(|| {
+        let job = Job::new(None).and_then(|j| j.set(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, None)).expect("a job for what this test starts");
+        ok(unsafe { AssignProcessToJobObject(job.0, GetCurrentProcess()) }).expect("this test is in it");
+        // Closing it would end this program.
+        std::mem::forget(job);
+    });
 }
 
-fn ok(answer: i32) -> io::Result<()> { if answer == 0 { Err(io::Error::last_os_error()) } else { Ok(()) } }
+pub(crate) fn ok(answer: i32) -> io::Result<()> { if answer == 0 { Err(io::Error::last_os_error()) } else { Ok(()) } }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_name_per_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = |p: &str| Together::new(p.as_ref(), 1).name;
+        let path = dir.path().to_str().unwrap();
+        assert_eq!(name(path), name(&path.to_uppercase()));
+        assert_eq!(name(path), name(&format!("{path}\\.\\")));
+        assert_ne!(name(path), name(&format!("{path}\\other")));
+        // Never changes: an engine of another version must find the job of the one before.
+        assert_eq!(name(r"no:such\Folder"), "loaf-agents-44cf37cccf04d401");
+    }
+}

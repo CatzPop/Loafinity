@@ -1,12 +1,14 @@
 //! A good guest on the PC: a newer engine takes over from an older one, quitting with and without the chats, old logs go, and an engine that
-//! can't run says why.
+//! can't run says why. All agents share one memory limit, and what the user does goes first.
 
 mod world;
 
 use loaf_core::{command::*, event::*, ids::*, keeper::{self, FromKeeper, Record, Said, ToKeeper}, plugin::Env, status::ChatState};
 use loaf_fake_agent::tally::What;
 use serde_json::{Value, json};
+use loaf_keeper::Together;
 use std::{path::PathBuf, time::Duration};
+use windows_sys::Win32::{Foundation::CloseHandle, System::{JobObjects::*, Threading::{BELOW_NORMAL_PRIORITY_CLASS, GetPriorityClass, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION}}};
 use world::*;
 
 const BOTH: [Talk; 2] = [Talk::Claude, Talk::Acp];
@@ -52,6 +54,50 @@ fn a_newer_engine_takes_over_while_chats_run_in_old_keepers() {
         for c in [&chat, &other] { assert_eq!(w.loaf(&["close", c]), ok()); }
         // Nobody runs from the old copy any more.
         wait_for("the old copy goes", || { w.kill_engine(); w.start_engine_with(&newer); w.loaf(&["list"]); let c = copies(&w); c.len() == 1 && c != old });
+    }
+}
+
+/// The agents of all runs, from their keepers' logs.
+fn agents(w: &World) -> Vec<u32> {
+    logs(w).iter().filter(|l| l.ends_with(".log")).map(|l| {
+        let mut log = loaf_keeper::log::Reader::open(&w.runs().join(l), 1).unwrap();
+        match log.next().unwrap() { Some(Record { what: Said::Started { pid }, .. }) => pid, other => panic!("{other:?}") }
+    }).collect()
+}
+
+#[test]
+fn agents_from_before_and_after_a_restart_share_one_limit() {
+    for talk in BOTH {
+        let mut w = World::asleep(talk, json!({}));
+        w.env.push(("LOAF_MEMORY".into(), "4000".into()));
+        w.start_engine();
+        let first = w.start("hello");
+        w.at_rest(&first);
+        w.kill_engine();
+        w.start_engine();
+        let second = w.start("hello");
+        w.at_rest(&second);
+        let pids = agents(&w);
+        assert_eq!(pids.len(), 2);
+        // The size isn't part of the name. A test holds its keepers in a job.
+        let name: Vec<u16> = Together::new(&w.dir.path().join("data"), 0).job(true).encode_utf16().chain([0]).collect();
+        unsafe {
+            let job = OpenJobObjectW(4, 0, name.as_ptr());
+            assert!(!job.is_null(), "there is no such job");
+            for pid in pids {
+                let agent = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+                let mut is_in = 0;
+                assert!(!agent.is_null() && IsProcessInJob(agent, job, &mut is_in) != 0);
+                assert_eq!((is_in, GetPriorityClass(agent)), (1, BELOW_NORMAL_PRIORITY_CLASS));
+                CloseHandle(agent);
+            }
+            let mut is: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            assert!(QueryInformationJobObject(job, JobObjectExtendedLimitInformation, (&raw mut is).cast(), size_of_val(&is) as u32, std::ptr::null_mut()) != 0);
+            assert_eq!((is.JobMemoryLimit, is.BasicLimitInformation.LimitFlags & JOB_OBJECT_LIMIT_JOB_MEMORY), (4000 << 20, JOB_OBJECT_LIMIT_JOB_MEMORY));
+            assert_eq!(is.BasicLimitInformation.LimitFlags & (JOB_OBJECT_LIMIT_PRIORITY_CLASS | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE), JOB_OBJECT_LIMIT_PRIORITY_CLASS);
+            CloseHandle(job);
+        }
+        for c in [&first, &second] { assert_eq!(w.loaf(&["close", c]), ok()); }
     }
 }
 

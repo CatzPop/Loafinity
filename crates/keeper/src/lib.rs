@@ -6,6 +6,8 @@
 //! With a full disk the first record can come late: until then there is no `Started`, and what is to be delivered is refused. Whoever has read
 //! `Started` can send.
 //!
+//! What the agents of an engine share, so that together they leave enough of the PC to the user, is in [`Together`].
+//!
 //! After its agent has ended, a keeper stays a few seconds for an engine that is reading, and then goes. So when nobody answers
 //! on its pipe, everything there is to know is in the log. A log without [`Said::Ended`](loaf_core::keeper::Said) at the end means that
 //! the keeper itself was ended.
@@ -13,8 +15,9 @@
 mod job;
 pub mod log;
 mod run;
+mod spawn;
 mod start;
 
-pub use job::hold_all_for_a_test;
+pub use job::{Together, hold_all_for_a_test, usual_memory};
 pub use run::run;
-pub use start::{Started, place, start, why_not_started};
+pub use start::{Program, Started, place, start, why_not_started};

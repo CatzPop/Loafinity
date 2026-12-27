@@ -10,6 +10,7 @@ use loaf_agent_acp::Acp;
 use loaf_agent_claude::Claude;
 use loaf_core::{Millis, command::*, event::*, ids::*, keeper::*, plugin::*, status::Status};
 use loaf_store::{AskState, FromRecord, SavedAsk, SavedChat, Store, Writer};
+use loaf_keeper::Program;
 use std::{collections::{BTreeMap, HashSet, VecDeque}, env, path::{Path, PathBuf}, time::Duration};
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -125,7 +126,7 @@ pub(crate) struct Want { pub chat: ChatId, pub agent: AgentId, pub folder: PathB
 
 impl Run {
     /// `saved`: up to there its log is in the history already.
-    pub fn new(chat: ChatId, (agent, talk): (AgentId, Talk), spec: RunSpec, log: PathBuf, pipe: String, program: Result<PathBuf, String>, saved: u64) -> Self {
+    pub fn new(chat: ChatId, (agent, talk): (AgentId, Talk), spec: RunSpec, log: PathBuf, pipe: String, program: Result<Program, String>, saved: u64) -> Self {
         let plugin = plugin_for(talk, spec.clone());
         let file = log.with_extension("spec");
         let start = Start { program, spec: KeeperSpec { run: spec.run, chat, launch: plugin.launch(), log, pipe }, file, fresh: saved == 0 };
@@ -743,7 +744,7 @@ pub(crate) fn trusted(store: &Store, folder: &Path) -> Result<(), Problem> {
 }
 
 /// A run that isn't saved yet, and not started. `logs`: their folder.
-pub(crate) fn new_run(store: &Store, logs: &Path, keeper: &Result<PathBuf, String>, w: Want) -> Result<Run, Problem> {
+pub(crate) fn new_run(store: &Store, logs: &Path, keeper: &Result<Program, String>, w: Want) -> Result<Run, Problem> {
     let setup = store.agent(&w.agent)?.ok_or_else(|| Problem::NotThere { what: "agent".into() })?.setup;
     trusted(store, &w.folder)?;
     let mut agent = setup.launch(w.folder);
@@ -759,7 +760,7 @@ pub(crate) fn new_run(store: &Store, logs: &Path, keeper: &Result<PathBuf, Strin
 }
 
 /// The agent of a chat started again, to go on with it.
-pub(crate) fn next_run(store: &Store, logs: &Path, keeper: &Result<PathBuf, String>, c: SavedChat) -> Result<Run, Problem> {
+pub(crate) fn next_run(store: &Store, logs: &Path, keeper: &Result<Program, String>, c: SavedChat) -> Result<Run, Problem> {
     let l = c.line;
     let folder = store.projects()?.into_iter().find(|p| p.id == l.project).map(|p| p.folder).ok_or_else(|| Problem::NotThere { what: "project".into() })?;
     new_run(store, logs, keeper, Want { chat: l.id, agent: l.agent, folder, resume: c.session, model: l.model, effort: l.effort, permissions: l.permissions, folders: l.folders })

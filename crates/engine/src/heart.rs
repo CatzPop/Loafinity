@@ -7,6 +7,7 @@ use crate::{Options, agents::{Asked, Told}, before, link::Says, logs, quit::Quit
 use loaf_core::{Millis, command::*, event::*, ids::*};
 use loaf_pipe::Listener;
 use loaf_store::{After, SavedAgent, Store, Writer};
+use loaf_keeper::Program;
 use std::{collections::HashMap, env, path::{Path, PathBuf}, time::{Duration, SystemTime, UNIX_EPOCH}};
 use tokio::sync::{mpsc::{Sender, channel}, watch};
 
@@ -52,8 +53,8 @@ pub(crate) struct Heart {
     pub tx: Sender<Msg>,
     /// Of the logs.
     pub folder: PathBuf,
-    /// The keeper's program.
-    pub keeper: Result<PathBuf, String>,
+    /// The keeper's program, and what its agents share.
+    pub keeper: Result<Program, String>,
     pub screens: HashMap<u64, Screen>,
     pub runs: HashMap<RunId, Run>,
     /// Commands that are answered later, and who wants to know.
@@ -84,7 +85,7 @@ pub(crate) struct Heart {
 
 pub(crate) fn now() -> Millis { SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as Millis) }
 
-pub(crate) async fn run(store: Store, Options { data, idle, keep_logs, stop_within, version, .. }: Options, keeper: Result<PathBuf, String>, listener: Listener) -> loaf_store::Result<()> {
+pub(crate) async fn run(store: Store, Options { data, idle, keep_logs, stop_within, version, .. }: Options, keeper: Result<Program, String>, listener: Listener) -> loaf_store::Result<()> {
     let (tx, mut rx) = channel(256);
     let mut h = Heart { store, tx: tx.clone(), folder: data.join("runs"), keeper, screens: HashMap::new(), runs: HashMap::new(), asking: HashMap::new(), lines: HashMap::new(), found: HashMap::new(), looked: false, looking: false, want_agents: vec![], idle, links: 0, quitting: None, stop_within, asked: HashMap::new(), stop_asking: watch::Sender::new(false), version };
     h.take_over()?;

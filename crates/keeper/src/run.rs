@@ -2,15 +2,15 @@
 //!
 //! An engine is served from the log file, never from memory: so a slow engine costs nothing, and what it gets is written down for sure.
 
-use crate::{job::Job, log::{Log, Reader}, start::failed_file};
+use crate::{job::{Jobs, Together}, log::{Log, Reader}, spawn::{Agent, Program, is_script}, start::failed_file};
 use loaf_core::{ids::LineId, keeper::*};
 use loaf_pipe::{Listener, ReadError};
 use std::{
-    collections::HashSet, env, ffi::OsString, io::{self, BufRead, BufReader, Read, Write}, os::windows::process::CommandExt, path::{Path, PathBuf}, process::{Child, Command, Stdio},
+    collections::HashSet, env, ffi::OsString, io::{self, BufRead, BufReader, Read, Write}, path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard, atomic::{AtomicUsize, Ordering::SeqCst}, mpsc}, thread, time::{Duration, Instant},
 };
 use tokio::sync::{mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel}, watch};
-use windows_sys::Win32::System::{Console::SetConsoleCtrlHandler, Diagnostics::Debug::{SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SetErrorMode}, Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED}};
+use windows_sys::Win32::System::{Console::SetConsoleCtrlHandler, Diagnostics::Debug::{SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SetErrorMode}};
 
 /// The first word of an engine must come within this time.
 const HELLO_WITHIN: Duration = Duration::from_secs(5);
@@ -36,7 +36,7 @@ struct Keeper {
     connected: AtomicUsize,
     /// How many records wait until the log can be written.
     waiting: AtomicUsize,
-    job: Job,
+    jobs: Jobs,
 }
 
 struct State {
@@ -52,8 +52,8 @@ struct State {
     complete: bool,
 }
 
-/// Returns when the agent has ended and nobody needs this keeper any more.
-pub fn run(spec: &Path) -> io::Result<()> {
+/// Returns when the agent has ended and nobody needs this keeper any more. `together`: what its agent shares with those of other keepers.
+pub fn run(spec: &Path, together: Option<&Together>) -> io::Result<()> {
     // Windows would show a message when an agent crashes. The agent inherits this.
     unsafe { SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX) };
     // Whoever started us may have switched Ctrl+C off. The agent would inherit that too, and couldn't stop what it runs that way.
@@ -66,11 +66,10 @@ pub fn run(spec: &Path) -> io::Result<()> {
         // The pipe first: it fails when a keeper of the same name is there already.
         let listener = { let _in = runtime.enter(); Listener::bind(&s.pipe)? };
         let log = Log::create(&s.log)?;
-        Job::hold_this_program()?;
-        Ok::<_, io::Error>((s, runtime, listener, log, Job::new()?))
+        Ok::<_, io::Error>((s, runtime, listener, log, Jobs::new(together)?))
     };
-    let (s, runtime, listener, log, job) = begin().inspect_err(|e| { std::fs::write(failed_file(spec), e.to_string()).ok(); })?;
-    let k = Keeper::new(s, log, job);
+    let (s, runtime, listener, log, jobs) = begin().inspect_err(|e| { std::fs::write(failed_file(spec), e.to_string()).ok(); })?;
+    let k = Keeper::new(s, log, jobs);
     // Beside it: with a full disk the first record has to wait, and an engine must get an answer all the same.
     let k1 = k.clone();
     thread::spawn(move || start_agent(&k1));
@@ -86,18 +85,16 @@ fn start_agent(k: &Arc<Keeper>) {
         None => return could_not(format!("there is no program {}", l.program.display())),
     };
     if !l.cwd.is_dir() { return could_not(format!("there is no folder {}", l.cwd.display())); }
-    let mut command = Command::new(&program);
+    let mut env = l.env.0.clone();
     // A `.cmd` starts others by their bare names, and Windows would look for those in the project folder first.
-    if program.extension().is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat")) { command.env("NoDefaultCurrentDirectoryInExePath", "1"); }
-    // Waits before its first step, until it is in the job and its first record is written.
-    let child = command.args(&l.args).envs(&l.env.0).current_dir(&l.cwd).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED).spawn();
-    let mut child = match child { Ok(c) => c, Err(e) => return could_not(e.to_string()) };
-    let (Some(mut stdin), Some(stdout), Some(stderr)) = (child.stdin.take(), child.stdout.take(), child.stderr.take()) else { unreachable!("all three are pipes") };
+    if is_script(&program) { env.entry("NoDefaultCurrentDirectoryInExePath".into()).or_insert_with(|| "1".into()); }
+    let (agent, (mut stdin, stdout, stderr)) = match k.jobs.start(&Program { file: &program, args: &l.args, env, cwd: &l.cwd }) { Ok(a) => a, Err(e) => return could_not(k.jobs.why_not(&e)) };
     let (tx, rx) = mpsc::channel::<String>();
     // In one step: whoever has read this record can send.
-    k.write_and(Said::Started { pid: child.id() }, |s| if !s.asked_to_end { s.to_agent = Some(tx) });
-    if let Err(e) = k.job.take(&child) {
-        child.kill().ok();
+    k.write_and(Said::Started { pid: agent.pid }, |s| if !s.asked_to_end { s.to_agent = Some(tx) });
+    // It waited for its first record.
+    if let Err(e) = agent.go() {
+        agent.kill();
         k.write(Said::Err { line: format!("loaf-keeper: {e}") });
     }
     // Its own thread: an agent that is busy may not read for a while. Ends with the sender, and that closes the agent's input.
@@ -108,7 +105,7 @@ fn start_agent(k: &Arc<Keeper>) {
     let k1 = k.clone();
     thread::spawn(move || { pump(stderr, MAX_ERR_LINE, |line, _| k1.write(Said::Err { line })); drop(done) });
     let k1 = k.clone();
-    thread::spawn(move || k1.see_it_end(child, all_read));
+    thread::spawn(move || k1.see_it_end(&agent, all_read));
 }
 
 /// Where the program is. A bare name is looked up like in a terminal, but never in the project folder: a project may not decide what runs.
@@ -174,9 +171,9 @@ fn fitting(text: &str, max: usize) -> usize {
 impl Keeper {
     fn state(&self) -> MutexGuard<'_, State> { self.state.lock().unwrap_or_else(|e| e.into_inner()) }
 
-    fn new(spec: KeeperSpec, log: Log, job: Job) -> Arc<Self> {
+    fn new(spec: KeeperSpec, log: Log, jobs: Jobs) -> Arc<Self> {
         let state = State { log, passed_on: HashSet::new(), to_agent: None, running: true, asked_to_end: false, complete: false };
-        Arc::new(Self { spec, state: Mutex::new(state), last: watch::channel(0).0, engine: watch::channel(0).0, connected: AtomicUsize::new(0), waiting: AtomicUsize::new(0), job })
+        Arc::new(Self { spec, state: Mutex::new(state), last: watch::channel(0).0, engine: watch::channel(0).0, connected: AtomicUsize::new(0), waiting: AtomicUsize::new(0), jobs })
     }
 
     fn write(&self, what: Said) { self.write_and(what, |_| {}) }
@@ -203,15 +200,15 @@ impl Keeper {
         }
     }
 
-    fn see_it_end(&self, mut child: Child, all_read: mpsc::Receiver<()>) {
-        let code = child.wait().ok().and_then(|s| s.code());
+    fn see_it_end(&self, agent: &Agent, all_read: mpsc::Receiver<()>) {
+        let code = agent.wait();
         let asked = {
             let mut s = self.state();
             (s.running, s.to_agent) = (false, None);
             s.asked_to_end
         };
         // What it started and left behind goes too; it would keep the output open as well.
-        self.job.end_all();
+        self.jobs.end_all();
         // Not given up while something waits for a full disk, nor right after that: more may come behind it.
         let mut full = false;
         while let Err(mpsc::RecvTimeoutError::Timeout) = all_read.recv_timeout(LAST_OUTPUT) {
@@ -252,7 +249,7 @@ impl Keeper {
         tokio::spawn(async move {
             tokio::time::sleep(wait).await;
             // Again and again, because it may only just be starting.
-            while !k.state().complete { k.job.end_all(); tokio::time::sleep(Duration::from_millis(200)).await; }
+            while !k.state().complete { k.jobs.end_all(); tokio::time::sleep(Duration::from_millis(200)).await; }
         });
     }
 }
@@ -359,7 +356,7 @@ mod tests {
         let launch = Launch { program: "findstr".into(), args: vec!["^".into()], cwd: dir.path().into(), ..Default::default() };
         let spec = KeeperSpec { run: RunId::new(), chat: ChatId::new(), launch, log: dir.path().join("log"), pipe: format!("loaf-test-{}", uuid::Uuid::new_v4()) };
         let listener = Listener::bind(&spec.pipe).unwrap();
-        let k = Keeper::new(spec, Log::create(&dir.path().join("log")).unwrap(), Job::new().unwrap());
+        let k = Keeper::new(spec, Log::create(&dir.path().join("log")).unwrap(), Jobs::new(None).unwrap());
         let full = |n| k.state().log.fail_after = n;
         full(Some(9));
         let k1 = k.clone();

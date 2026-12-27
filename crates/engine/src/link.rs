@@ -2,7 +2,7 @@
 
 use crate::heart::Msg;
 use loaf_core::{ids::RunId, keeper::*};
-use loaf_keeper::log::{LogError, Reader};
+use loaf_keeper::{Program, log::{LogError, Reader}};
 use loaf_pipe::ReadError;
 use std::{io, path::PathBuf, time::Duration};
 use tokio::{sync::mpsc::{Sender, UnboundedSender, unbounded_channel}, time::{Instant, sleep}};
@@ -22,7 +22,7 @@ pub(crate) enum Says {
 
 /// How a keeper is started. `file`: where its `spec` is put for it. `fresh`: nothing was ever read of its log, so there may be none yet.
 #[derive(Clone)]
-pub(crate) struct Start { pub program: Result<PathBuf, String>, pub spec: KeeperSpec, pub file: PathBuf, pub fresh: bool }
+pub(crate) struct Start { pub program: Result<Program, String>, pub spec: KeeperSpec, pub file: PathBuf, pub fresh: bool }
 
 /// `link` comes back in every message, so the heart can tell an old line from a new one.
 pub(crate) async fn follow(start: Start, from: u64, link: u64, wait: Duration, tx: Sender<Msg>) {
@@ -89,7 +89,7 @@ fn launch(s: &Start) -> Result<(), String> {
     // What an earlier try left behind would be taken for the end of this one (`loaf_keeper::why_not_started`).
     if let Err(e) = std::fs::remove_file(s.file.with_extension("failed")) && e.kind() != io::ErrorKind::NotFound { return Err(e.to_string()); }
     std::fs::write(&s.file, serde_json::to_vec(&s.spec).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-    let started = loaf_keeper::start(&program, &s.file).map_err(|e| { std::fs::remove_file(&s.file).ok(); format!("{}: {e}", program.display()) })?;
+    let started = program.start(&s.file).map_err(|e| { std::fs::remove_file(&s.file).ok(); format!("{}: {e}", program.path.display()) })?;
     if !started.free { tracing::warn!(run = %s.spec.run, "Windows may end this chat together with the program that started the engine"); }
     Ok(())
 }
@@ -117,7 +117,7 @@ mod tests {
         // Any program that ends by itself: whether it is a keeper is not asked here.
         let program = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32/where.exe");
         let spec = KeeperSpec { run, chat: ChatId::new(), launch: Default::default(), log: dir.path().join("run.log"), pipe: "none".into() };
-        launch(&Start { program: Ok(program), spec, file: file.clone(), fresh: true }).unwrap();
+        launch(&Start { program: Ok(Program { path: program, together: None }), spec, file: file.clone(), fresh: true }).unwrap();
         assert_eq!(loaf_keeper::why_not_started(&file), None);
     }
 }

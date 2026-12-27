@@ -5,6 +5,7 @@
 
 use crate::{commands::{STOPPING, failed, name}, heart::{Heart, Msg, now}, link::{self, Says, Start}, public, runs::plugin_for};
 use loaf_core::{command::*, event::*, ids::*, keeper::*, plugin::*};
+use loaf_keeper::Program;
 use std::{collections::HashSet, io, path::{Path, PathBuf}, time::Duration};
 use tokio::{sync::{mpsc::channel, watch}, time::timeout};
 
@@ -155,7 +156,7 @@ fn log_of(folder: &Path, run: RunId) -> PathBuf { folder.join(format!("{run}.log
 fn pipe_of(run: RunId) -> String { format!("loaf-keeper-{run}") }
 
 /// Starts it and goes on until it is ready for a message, or `stop` says true.
-async fn ask(folder: &Path, run: RunId, program: Result<PathBuf, String>, setup: &AgentSetup, mut stop: watch::Receiver<bool>) -> Result<Told, String> {
+async fn ask(folder: &Path, run: RunId, program: Result<Program, String>, setup: &AgentSetup, mut stop: watch::Receiver<bool>) -> Result<Told, String> {
     let cwd = folder.join("empty");
     std::fs::create_dir_all(&cwd).map_err(|e| format!("{} can't be made: {e}", cwd.display()))?;
     let spec = RunSpec {

@@ -1,7 +1,7 @@
 //! Real keepers with real agents. The agents, engines and terminals are this test program itself, started again with `PLAY` set.
 
 use loaf_core::{ids::*, keeper::*, plugin::{Env, Launch}};
-use loaf_keeper::{log::Reader as LogReader, place, start, why_not_started};
+use loaf_keeper::{Program, Together, log::Reader as LogReader, place, start, why_not_started};
 use std::{collections::BTreeMap, env, fs, io::{BufRead, Write}, os::windows::{io::AsRawHandle, process::CommandExt}, path::{Path, PathBuf}, process::{Child, Command, Stdio}, sync::{Arc, atomic::{AtomicBool, Ordering::SeqCst}}, time::{Duration, Instant}};
 use windows_sys::Win32::{Foundation::*, System::{Console::*, JobObjects::*, Threading::*}, UI::WindowsAndMessaging::*};
 
@@ -47,6 +47,28 @@ fn played_part() {
         // Starts something that starts something, and never ends by itself.
         "tree" => { let mut c = play("leaf").stdin(Stdio::null()).spawn().unwrap(); say(format!("pid {}", c.id())); c.wait().unwrap(); }
         "leaf" => std::thread::sleep(Duration::from_secs(600)),
+        // Takes so many megabytes in pieces and keeps them, or as many as it gets.
+        "eat" => {
+            let mut all: Vec<Vec<u8>> = vec![];
+            say("ready");
+            for l in lines() {
+                let Some(n) = l.strip_prefix("eat ") else { say(format!("got {l}")); continue };
+                let (n, mut got) = (n.parse::<usize>().unwrap(), 0);
+                while got < n {
+                    let mut piece = Vec::new();
+                    if piece.try_reserve_exact(4 << 20).is_err() { break; }
+                    all.push(piece);
+                    got += 4;
+                }
+                say(format!("ate {got}"));
+            }
+        }
+        // Says what it was started with.
+        "args" => {
+            for a in env::args().skip_while(|a| a != "--").skip(1) { say(format!("arg {a:?}")); }
+            say(format!("env {:?} {:?}", var("LOAF_TEST"), var("USERDOMAIN")));
+            say(format!("in {}", env::current_dir().unwrap().display()));
+        }
         // Ends itself, but leaves something behind that holds its output open.
         "leaves" => { let c = play("leaf").spawn().unwrap(); say(format!("pid {}", c.id())); std::process::exit(0); }
         // Stops what it runs with Ctrl+C, and isn't stopped by it itself.
@@ -69,7 +91,8 @@ fn played_part() {
             // Not before the test has put it where it belongs.
             lines().next();
             let _inner = env::var("JOBS").is_ok().then(|| { let j = Job::new(JOB_OBJECT_LIMIT_BREAKAWAY_OK); assert!(unsafe { AssignProcessToJobObject(j.0, GetCurrentProcess()) } != 0); j });
-            let s = start(var("KEEPER").as_ref(), var("SPEC").as_ref()).unwrap();
+            let together = Together { name: var("TOGETHER"), memory: 1 << 30 };
+            let s = Program { path: var("KEEPER").into(), together: Some(together) }.start(var("SPEC").as_ref()).unwrap();
             fs::write(var("OUT"), format!("{} {}", s.pid, s.free)).unwrap();
             match var("THEN").as_str() {
                 "ctrl-c" => unsafe { GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0); GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, 0); },
@@ -133,6 +156,30 @@ fn keeper() -> &'static Path { env!("CARGO_BIN_EXE_loaf-keeper").as_ref() }
 impl Run {
     fn file(&self) -> PathBuf { let f = self.dir.path().join("spec.json"); fs::write(&f, serde_json::to_vec(&self.spec).unwrap()).unwrap(); f }
     fn start(mut self) -> Self { self.keeper = Proc::open(start(keeper(), &self.file()).unwrap().pid); self }
+    fn start_with(mut self, t: &Together) -> Self {
+        let p = Program { path: keeper().into(), together: Some(t.clone()) };
+        self.keeper = Proc::open(p.start(&self.file()).unwrap().pid);
+        self
+    }
+    /// A terminal that starts it, and waits for a line before that.
+    fn terminal(&self, t: &Together) -> Command {
+        let mut c = play("terminal");
+        c.env("KEEPER", keeper()).env("SPEC", self.file()).env("OUT", self.told()).env("THEN", "wait").env("TOGETHER", &t.name).stdin(Stdio::piped());
+        c
+    }
+    fn told(&self) -> PathBuf { self.dir.path().join("pid") }
+    /// Lets the terminal begin. `true`: it says that the keeper is free.
+    fn go(&mut self, terminal: &mut Child) -> bool {
+        terminal.stdin.take();
+        let mut text = String::new();
+        assert!(wait(|| { text = fs::read_to_string(self.told()).unwrap_or_default(); text.contains(' ') }), "no keeper was started");
+        let (pid, free) = text.split_once(' ').unwrap();
+        self.keeper = Proc::open(pid.parse().unwrap());
+        free == "true"
+    }
+    /// From the first record on.
+    async fn read(&self) -> Line { let mut l = self.connect().await; l.send(ToKeeper::ReadFrom { pos: 1 }).await; l }
+    fn agent(&self) -> Proc { match self.log().first() { Some(Said::Started { pid }) => Proc::open(*pid).expect("the agent is gone"), other => panic!("{other:?}") } }
     fn keeper(&self) -> &Proc { self.keeper.as_ref().expect("the keeper is gone") }
     fn is_gone(&self) -> bool { self.keeper.as_ref().is_none_or(Proc::is_gone) }
     async fn connect(&self) -> Line {
@@ -273,17 +320,12 @@ async fn lives_on_when_what_started_it_is_closed() {
     // A terminal gets Ctrl+C and Ctrl+Break and is closed; another program ends with all it holds in a job; and the one that logs in just ends.
     for (then, in_job, flags) in [("ctrl-c", false, CREATE_NO_WINDOW), ("wait", true, CREATE_NO_WINDOW), ("exit", false, DETACHED_PROCESS)] {
         let mut run = prepare("echo");
-        let out = run.dir.path().join("pid");
+        let t = Together::new(run.dir.path(), 1 << 30);
         let job = Job::new(JOB_OBJECT_LIMIT_BREAKAWAY_OK);
         // Its output is a pipe: it must close with the terminal, and not stay open in the keeper's hands.
-        let mut terminal = play("terminal").env("KEEPER", keeper()).env("SPEC", run.file()).env("OUT", &out).env("THEN", then).creation_flags(flags | CREATE_NEW_PROCESS_GROUP).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        let mut terminal = run.terminal(&t).env("THEN", then).creation_flags(flags | CREATE_NEW_PROCESS_GROUP).stdout(Stdio::piped()).spawn().unwrap();
         if in_job { job.take(&terminal); }
-        terminal.stdin.take();
-        let mut text = String::new();
-        assert!(wait(|| { text = fs::read_to_string(&out).unwrap_or_default(); text.contains(' ') }), "{then}: no keeper was started");
-        let (pid, free) = text.split_once(' ').unwrap();
-        run.keeper = Proc::open(pid.parse().unwrap());
-        assert_eq!(free, "true", "{then}: the place where this test runs lets no program go free");
+        assert!(run.go(&mut terminal), "{then}: the place where this test runs lets no program go free");
         let mut line = run.connect().await;
         drop(job);
         if !in_job { terminal.kill().ok(); }
@@ -335,18 +377,131 @@ fn again_outside_of_cargo(test: &str) -> bool {
 async fn tells_when_it_is_not_free() {
     if again_outside_of_cargo("tells_when_it_is_not_free") { return; }
     let mut run = prepare("echo");
-    let (out, outer) = (run.dir.path().join("pid"), Job::new(0));
-    let mut terminal = play("terminal").env("KEEPER", keeper()).env("SPEC", run.file()).env("OUT", &out).env("THEN", "wait").env("JOBS", "1").stdin(Stdio::piped()).spawn().unwrap();
+    let (t, outer) = (Together::new(run.dir.path(), 1 << 30), Job::new(0));
+    let mut terminal = run.terminal(&t).env("JOBS", "1").spawn().unwrap();
     outer.take(&terminal);
-    terminal.stdin.take();
-    let mut text = String::new();
-    assert!(wait(|| { text = fs::read_to_string(&out).unwrap_or_default(); text.contains(' ') }));
-    let (pid, free) = text.split_once(' ').unwrap();
-    run.keeper = Proc::open(pid.parse().unwrap());
-    assert_eq!(free, "false");
+    assert!(!run.go(&mut terminal));
     drop(outer);
     assert!(run.is_gone(), "it was free after all");
     terminal.wait().unwrap();
+}
+
+/// Whoever makes a shared job in a job of its own puts it in there for good.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_free_chat_does_not_end_with_one_that_is_not() {
+    if again_outside_of_cargo("a_free_chat_does_not_end_with_one_that_is_not") { return; }
+    let (mut held, mut free, mut second) = (prepare("echo"), prepare("echo"), prepare("echo"));
+    let (t, outer) = (Together::new(held.dir.path(), 1 << 30), Job::new(0));
+    let mut terminal = held.terminal(&t).spawn().unwrap();
+    outer.take(&terminal);
+    assert!(!held.go(&mut terminal));
+    held.read().await.line("").await;
+    for r in [&mut free, &mut second] {
+        let mut terminal = r.terminal(&t).env("THEN", "exit").spawn().unwrap();
+        assert!(r.go(&mut terminal), "the place where this test runs lets no program go free");
+        terminal.wait().unwrap();
+        r.read().await.line("").await;
+        assert!(is_in(&r.agent(), &t.job(false)) && !is_in(r.keeper(), &t.job(false)));
+    }
+    assert!(is_in(&held.agent(), &t.job(true)));
+    let agent = held.agent();
+    drop(outer);
+    assert!(held.is_gone() && agent.is_gone());
+    terminal.wait().unwrap();
+    // The end of a free one is none of the other's business either.
+    free.keeper().kill();
+    assert!(free.is_gone());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut line = second.read().await;
+    line.deliver("a", "still there").await;
+    assert_eq!(line.line("got").await, "got still there");
+}
+
+/// Whether it is in the job with this name.
+fn is_in(p: &Proc, job: &str) -> bool {
+    let name: Vec<u16> = job.encode_utf16().chain([0]).collect();
+    unsafe {
+        let j = OpenJobObjectW(4, 0, name.as_ptr());
+        assert!(!j.is_null(), "there is no job {job}");
+        let mut is = 0;
+        assert!(IsProcessInJob(p.handle, j, &mut is) != 0);
+        CloseHandle(j);
+        is != 0
+    }
+}
+fn priority(p: &Proc) -> u32 { unsafe { GetPriorityClass(p.handle) } }
+
+/// Together they get no more than the limit. The keepers don't count, and go on when it is reached.
+#[tokio::test(flavor = "multi_thread")]
+async fn agents_share_one_limit() {
+    let place = tempfile::tempdir().unwrap();
+    let t = Together::new(place.path(), 200 << 20);
+    let (a, b) = (prepare("eat").start_with(&t), prepare("eat").start_with(&t));
+    let (mut la, mut lb) = (a.read().await, b.read().await);
+    for l in [&mut la, &mut lb] { l.line("ready").await; }
+    for r in [&a, &b] {
+        assert!(is_in(&r.agent(), &t.job(true)) && !is_in(r.keeper(), &t.job(true)));
+        assert_eq!(priority(&r.agent()), BELOW_NORMAL_PRIORITY_CLASS);
+    }
+    let eat = async |l: &mut Line, id: &str, n: u32| { l.deliver(id, &format!("eat {n}")).await; l.line("ate").await[4..].parse::<u32>().unwrap() };
+    assert_eq!(eat(&mut la, "1", 120).await, 120, "one alone may have so much");
+    let got = eat(&mut lb, "1", 120).await;
+    assert!((20..80).contains(&got), "{got} beside 120 of 200");
+    // They can still be talked with, and stopped: that gives the others room again.
+    la.deliver("2", "hello").await;
+    assert_eq!(la.line("got").await, "got hello");
+    la.send(ToKeeper::End { wait_ms: 0 }).await;
+    la.until_ended().await;
+    assert_eq!(eat(&mut lb, "2", 80).await, 80);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn says_when_there_is_no_room_for_another_agent() {
+    let place = tempfile::tempdir().unwrap();
+    let c = prepare("eat").start_with(&Together::new(place.path(), 64 << 10));
+    let said = c.read().await.next().await;
+    assert!(matches!(&said, Some(FromKeeper::Record { record: Record { pos: 1, what: Said::CouldNotStart { reason }, .. } }) if reason.contains("no memory left")), "{said:?}");
+}
+
+/// Windows doesn't take such a limit.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_limit_that_cannot_be_set_stops_no_chat() {
+    let place = tempfile::tempdir().unwrap();
+    let c = prepare("eat").start_with(&Together::new(place.path(), 1));
+    assert_eq!(c.read().await.line("ready").await, "ready");
+}
+
+/// Nothing in what an agent is started with is taken for something else, also not by a script.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_gets_what_it_is_started_with() {
+    let args = ["", "a b", "tab\tbed", "say \"hi\"", r"C:\a folder\", r"C:\folder\", r#"\\"x\"#, "%PATH%", "100%", "a&echo b", "x|y>z<", "^", "!PATH!", "(a)", "k=v;w,u", "Zoë 日本", "--flag"];
+    for script in [false, true] {
+        let mut run = prepare("args");
+        let l = &mut run.spec.launch;
+        l.args.extend(["--".to_string()].into_iter().chain(args.map(String::from)));
+        // One is there already under another name, and one only this program has.
+        l.env.0.extend([("LOAF_Test".into(), "ä=1 ".into()), ("userDOMAIN".into(), "mine".into())]);
+        l.cwd = run.dir.path().join("Zoë's folder");
+        fs::create_dir(&l.cwd).unwrap();
+        if script {
+            let file = run.dir.path().join("a script & more.cmd");
+            fs::write(&file, format!("@\"{}\" %*", l.program.display())).unwrap();
+            l.program = file;
+        }
+        let cwd = run.spec.launch.cwd.clone();
+        let run = run.start();
+        let mut l = run.read().await;
+        for a in args { assert_eq!(l.line("arg").await, format!("arg {a:?}"), "script: {script}"); }
+        assert_eq!(l.line("env").await, r#"env "ä=1 " "mine""#);
+        assert_eq!(l.line("in").await, format!("in {}", cwd.display()));
+    }
+    // What can't be handed over as it is isn't handed over at all.
+    let mut run = prepare("args");
+    let file = run.dir.path().join("script.cmd");
+    fs::write(&file, "@echo ran").unwrap();
+    run.spec.launch = Launch { program: file, args: vec!["one\ntwo".into()], ..run.spec.launch.clone() };
+    let run = run.start();
+    assert!(matches!(run.read().await.next().await, Some(FromKeeper::Record { record: Record { what: Said::CouldNotStart { reason }, .. } }) if reason.contains("more than one line")));
 }
 
 struct Job(HANDLE);

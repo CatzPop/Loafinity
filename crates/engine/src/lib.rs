@@ -26,6 +26,7 @@
 //! - An agent that did nothing for `Options::idle` is ended, and the next message starts it again. Not when work of its may go on, or when nobody
 //!   can tell (`rest_idle` in `runs`). A message that comes while it ends waits for the next one.
 //! - A setting an agent can't take while it runs ends it between two turns, and the next message starts it again with that.
+//! - All agents together get no more than `Options::memory`, also those started before this engine: `Together` in `crates/keeper/src/job.rs`.
 
 mod agents;
 mod before;
@@ -39,11 +40,12 @@ mod runs;
 mod screens;
 
 use anyhow::{Context, Result};
+use loaf_keeper::{Program, Together};
 use loaf_pipe::Listener;
 use loaf_store::Store;
 use std::{env, path::PathBuf, time::{Duration, Instant}};
 
-pub struct Options { /** History, logs and the keeper's copy. */ pub data: PathBuf, pub pipe: String, /** The keeper's program. */ pub keeper: PathBuf, /** An agent that did nothing for so long is ended. */ pub idle: Duration, /** How long the log of a run stays after its end. */ pub keep_logs: Duration, /** How long all chats get to stop before the engine quits. */ pub stop_within: Duration, /** Of this engine: an older one makes room for it. */ pub version: String }
+pub struct Options { /** History, logs and the keeper's copy. */ pub data: PathBuf, pub pipe: String, /** The keeper's program. */ pub keeper: PathBuf, /** An agent that did nothing for so long is ended. */ pub idle: Duration, /** How long the log of a run stays after its end. */ pub keep_logs: Duration, /** How long all chats get to stop before the engine quits. */ pub stop_within: Duration, /** In bytes, what all agents together may take. */ pub memory: u64, /** Of this engine: an older one makes room for it. */ pub version: String }
 
 const IDLE: Duration = Duration::from_secs(30 * 60);
 const KEEP_LOGS: Duration = Duration::from_secs(7 * 24 * 60 * 60);
@@ -53,14 +55,15 @@ const STOP_WITHIN: Duration = Duration::from_secs(30);
 const TELL: Duration = Duration::from_secs(60);
 
 impl Options {
-    /// `LOAF_DATA`, `LOAF_PIPE`, `LOAF_KEEPER`, `LOAF_IDLE`, `LOAF_KEEP_LOGS` and `LOAF_STOP_WITHIN` (seconds) and `LOAF_VERSION`, for tests; else the usual ones.
+    /// `LOAF_DATA`, `LOAF_PIPE`, `LOAF_KEEPER`, `LOAF_IDLE`, `LOAF_KEEP_LOGS` and `LOAF_STOP_WITHIN` (seconds), `LOAF_MEMORY` (megabytes) and `LOAF_VERSION`, for tests; else the usual ones.
     pub fn from_env() -> Result<Self> {
-        let seconds = |n: &str, usual| var(n).and_then(|s| s.to_str()?.parse().ok()).map_or(usual, Duration::from_secs);
+        let number = |n: &str| var(n).and_then(|s| s.to_str()?.parse::<u64>().ok());
+        let seconds = |n: &str, usual| number(n).map_or(usual, Duration::from_secs);
         let data = match var("LOAF_DATA") { Some(d) => d.into(), None => dirs::data_local_dir().context("Windows names no folder for the data of apps")?.join("Loafinity") };
         let keeper = match var("LOAF_KEEPER") { Some(k) => k.into(), None => env::current_exe()?.with_file_name("loaf-keeper.exe") };
         // The keeper works in another folder, and gets paths in this one.
         let data = std::path::absolute(data)?;
-        Ok(Self { data, pipe: pipe(), keeper, idle: seconds("LOAF_IDLE", IDLE), keep_logs: seconds("LOAF_KEEP_LOGS", KEEP_LOGS), stop_within: seconds("LOAF_STOP_WITHIN", STOP_WITHIN), version: version() })
+        Ok(Self { data, pipe: pipe(), keeper, idle: seconds("LOAF_IDLE", IDLE), keep_logs: seconds("LOAF_KEEP_LOGS", KEEP_LOGS), stop_within: seconds("LOAF_STOP_WITHIN", STOP_WITHIN), memory: number("LOAF_MEMORY").map_or_else(loaf_keeper::usual_memory, |mb| mb.saturating_mul(1 << 20)), version: version() })
     }
 }
 
@@ -116,7 +119,7 @@ pub fn run(o: Options) -> Result<()> {
             Err(_) => { runtime.block_on(before::greet(&o.pipe, &o.version, Duration::ZERO)); std::thread::sleep(Duration::from_millis(20)); }
         }
     };
-    let keeper = loaf_keeper::place(&o.data.join("keeper"), &o.keeper).map_err(|e| format!("the program that holds agents can't be used ({}): {e}", o.keeper.display()));
+    let keeper = loaf_keeper::place(&o.data.join("keeper"), &o.keeper).map(|path| Program { path, together: Some(Together::new(&o.data, o.memory)) }).map_err(|e| format!("the program that holds agents can't be used ({}): {e}", o.keeper.display()));
     if let Err(e) = &keeper { tracing::error!("{e}"); }
     // On this thread, not on one of the runtime's: the database makes it wait.
     runtime.block_on(heart::run(store, o, keeper, listener))?;
