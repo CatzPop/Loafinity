@@ -108,8 +108,33 @@ async fn screens_do_not_wait_until_the_agents_are_looked_for() {
     setup.env = Env([("PATH".into(), std::env::join_paths(path).unwrap().into_string().unwrap())].into());
     w.store().write(|w| w.save_agent(&setup)).unwrap();
     w.start_engine();
-    let (mut screen, _say) = connect(&w, vec![]).await;
+    let (mut screen, mut say) = connect(&w, vec![]).await;
+    say.send(&ToEngine::Do { id: CommandId::new(), command: Command::Agents }).await.unwrap();
     let FromEngine::Hello { picture, .. } = next(&mut screen).await else { panic!("no hello") };
     assert!(!picture.agents[0].found, "it was looked for first");
     loop { if let FromEngine::Agent { agent } = next(&mut screen).await { assert!(agent.found); break; } }
+    // Who asks only once gets no wrong answer.
+    loop { if let FromEngine::Answer { result, .. } = next(&mut screen).await { assert!(matches!(result, Ok(Reply::Agents { agents }) if agents[0].found)); break; } }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_to_an_agent_that_turns_out_to_be_no_use_gets_a_new_one() {
+    let mut w = World::asleep(Talk::Acp, json!({}));
+    let (chat, run, _) = w.half_started(&w.setup(), "hello", false);
+    let mut l = loaf_pipe::Listener::bind(&format!("loaf-keeper-{run}")).unwrap();
+    w.start_engine();
+    let (mut r, mut to, _) = engine(&mut l).await;
+    // Nobody has read yet that it couldn't sign in.
+    let (mut screen, mut say) = connect(&w, vec![]).await;
+    say.send(&ToEngine::Do { id: CommandId::new(), command: Command::Send { chat, text: "again".into(), attachments: vec![], when: When::Soon } }).await.unwrap();
+    loop { if let FromEngine::Answer { result, .. } = next(&mut screen).await { assert!(matches!(result, Ok(Reply::Accepted { .. })), "{result:?}"); break; } }
+    to.send(&FromKeeper::Hello { protocol: keeper::PROTOCOL, run, chat, last: 3, running: true }).await.unwrap();
+    let init = json!({ "jsonrpc": "2.0", "id": "open-start", "method": "initialize", "params": {} }).to_string();
+    for m in [record(1, Said::Started { pid: 1 }), record(2, Said::Out { id: "open-start".into(), line: init }), says(3, json!({ "jsonrpc": "2.0", "id": "open-start", "error": { "code": -32000, "message": "sign in" } }))] { to.send(&m).await.unwrap(); }
+    assert!(matches!(next(&mut r).await, ToKeeper::End { .. }));
+    to.send(&record(4, Said::Ended { code: Some(0), asked: true })).await.unwrap();
+    let chat = chat.to_string();
+    wait_for("both are answered", || count(&w.history(&chat), |e| matches!(e, EventBody::MessageMoved { state: MessageState::Answered, .. })) == 2);
+    assert_eq!(count(&w.history(&chat), |e| matches!(e, EventBody::RunStarted { .. })), 2);
+    w.loaf(&["close", &chat]);
 }

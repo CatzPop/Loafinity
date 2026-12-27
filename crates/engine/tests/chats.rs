@@ -15,7 +15,7 @@ fn no_gaps(all: &[Event]) { assert!(all.iter().enumerate().all(|(i, e)| e.seq ==
 fn starts_streams_sends_stops_and_closes() {
     for talk in BOTH {
         let w = World::new(talk, json!({ "every_ms": 5, "turns": [{ "when": "greet", "do": [{ "text": "a greeting of a few words" }] }, { "when": "hang", "do": [{ "text": "here I stay" }, { "hang": "quiet" }] }] }));
-        wait_for("the agent is found", || matches!(&serde_json::from_value(w.loaf(&["agents"])).unwrap(), Reply::Agents { agents } if agents.len() == 1 && agents[0].found && agents[0].env_names.is_empty()));
+        assert!(matches!(&serde_json::from_value(w.loaf(&["agents"])).unwrap(), Reply::Agents { agents } if agents.len() == 1 && agents[0].found && agents[0].env_names.is_empty()));
         let chat = w.start("greet me\nplease");
         let seen = w.watch(&chat, &["--until-rest"]).all();
         let saved = events(&seen);

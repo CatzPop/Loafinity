@@ -1,6 +1,6 @@
 //! What a screen can ask. The answer to a command that changes something is saved together with the change, so the same id twice does it once.
 
-use crate::{heart::{Heart, now}, runs::{Want, busy}, screens::Seen};
+use crate::{heart::{Heart, now}, runs::{Run, Want, busy}, screens::Seen};
 use loaf_core::{command::*, event::*, ids::*, status::ChatState};
 use loaf_store::{After, NewChat};
 use std::{path::PathBuf, time::Duration};
@@ -41,6 +41,7 @@ impl Heart {
             Command::Send { chat, text, attachments, when } => self.send(id, chat, text, attachments, when),
             Command::Stop { chat } => match self.stop(id, chat) { Ok(true) => Ok(Reply::Ok), Ok(false) => { self.asking.insert(id, vec![screen]); return } Err(e) => Err(e) },
             Command::Close { chat } => match self.close(id, chat) { Ok(true) => Ok(Reply::Ok), Ok(false) => { self.asking.insert(id, vec![screen]); return } Err(e) => Err(e) },
+            Command::Agents if self.looks_for_the_first_time() => { self.want_agents.push((screen, id)); return }
             Command::Watch { chat, after_seq } => match self.chat(chat) {
                 Ok(_) => {
                     if let Some(s) = self.screens.get_mut(&screen) { s.watching.insert(chat, Seen::Older(After::Seq(after_seq))); }
@@ -119,14 +120,10 @@ impl Heart {
         let mut run = None;
         match self.run_of(chat) {
             Some(r) if !r.closing.is_empty() => return Err(failed("this chat is just being closed")),
-            Some(r) if r.given_up => return Err(failed("the agent couldn't begin and is just being ended; send it again in a moment")),
             Some(_) => {}
             // Never a second agent beside one that may still work.
             None if c.status.running => return Err(failed("the agent of this chat can't be reached; the engine's log says why")),
-            None => {
-                let folder = self.folder_of(c.line.project)?;
-                run = Some(self.new_run(Want { chat, agent: c.line.agent, folder, resume: c.session, model: c.line.model, effort: c.line.effort, permissions: c.line.permissions, folders: c.line.folders })?);
-            }
+            None => run = Some(self.next_run(&c)?),
         }
         let mut events: Vec<EventBody> = title(&text).filter(|_| c.line.title.is_empty()).into_iter().collect();
         events.push(EventBody::MessageAdded { message, text, attachments });
@@ -140,8 +137,25 @@ impl Heart {
             Ok(events)
         })?;
         self.saved(chat, events);
-        match run { Some(r) => self.connect(r, Duration::ZERO), None => if let Some(r) = self.run_of(chat) { r.stir = true; } }
+        match run { Some(r) => self.connect(r, Duration::ZERO), None => if let Some(r) = self.run_of(chat) { r.message_came(); } }
         Ok(reply)
+    }
+
+    /// Goes on with the chat as it is set now.
+    fn next_run(&self, c: &loaf_store::SavedChat) -> Result<Run, Problem> {
+        let (folder, l) = (self.folder_of(c.line.project)?, c.line.clone());
+        self.new_run(Want { chat: l.id, agent: l.agent, folder, resume: c.session.clone(), model: l.model, effort: l.effort, permissions: l.permissions, folders: l.folders })
+    }
+    /// For messages that wait.
+    pub(crate) fn start_again(&mut self, chat: ChatId) -> Result<(), Problem> {
+        let r = self.next_run(&self.chat(chat)?)?;
+        let events = self.store.write(|w| {
+            w.add_run(chat, &r.spec, &r.start.spec.log, &r.start.spec.pipe, now())?;
+            w.add_events(chat, now(), vec![EventBody::RunStarted { run: r.spec.run, resumed: r.spec.resume.is_some() }])
+        })?;
+        self.saved(chat, events);
+        self.connect(r, Duration::ZERO);
+        Ok(())
     }
 
     fn folder_of(&self, project: ProjectId) -> Result<PathBuf, Problem> { self.store.projects()?.into_iter().find(|p| p.id == project).map(|p| p.folder).ok_or_else(|| Problem::NotThere { what: "project".into() }) }

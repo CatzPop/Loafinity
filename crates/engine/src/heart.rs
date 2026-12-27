@@ -44,8 +44,11 @@ pub(crate) struct Heart {
     pub asking: HashMap<CommandId, Vec<u64>>,
     /// The chats as the screens know them.
     lines: HashMap<ChatId, ChatLine>,
-    found: HashMap<AgentId, bool>,
+    /// `None`: not looked yet.
+    found: Option<HashMap<AgentId, bool>>,
     looking: bool,
+    /// Who asked for the agents before that. A list that is wrong for a moment would be all that `loaf agents` ever sees.
+    pub want_agents: Vec<(u64, CommandId)>,
     /// Counts the connections to keepers.
     pub links: u64,
 }
@@ -54,7 +57,7 @@ pub(crate) fn now() -> Millis { SystemTime::now().duration_since(UNIX_EPOCH).map
 
 pub(crate) async fn run(store: Store, folder: PathBuf, keeper: Result<PathBuf, String>, listener: Listener) -> loaf_store::Result<()> {
     let (tx, mut rx) = channel(256);
-    let mut h = Heart { store, tx: tx.clone(), folder, keeper, screens: HashMap::new(), runs: HashMap::new(), asking: HashMap::new(), lines: HashMap::new(), found: HashMap::new(), looking: false, links: 0 };
+    let mut h = Heart { store, tx: tx.clone(), folder, keeper, screens: HashMap::new(), runs: HashMap::new(), asking: HashMap::new(), lines: HashMap::new(), found: None, looking: false, want_agents: vec![], links: 0 };
     h.take_over()?;
     h.look_for_agents();
     if let Err(e) = h.store.write(|w| w.tidy(now().saturating_sub(KEEP_ANSWERS))) { tracing::warn!("old answers to commands are still kept: {e}"); }
@@ -103,9 +106,13 @@ impl Heart {
             Msg::Again(run) => self.again(run),
             Msg::Found(found) => {
                 self.looking = false;
-                let changed: Vec<_> = found.iter().filter(|(a, f)| self.found.get(*a) != Some(f)).map(|(a, _)| a.clone()).collect();
-                self.found = found;
+                let changed: Vec<_> = found.iter().filter(|(a, f)| self.found.as_ref().and_then(|old| old.get(*a)) != Some(f)).map(|(a, _)| a.clone()).collect();
+                self.found = Some(found);
                 for a in changed { self.agent_changed(&a); }
+                for (screen, id) in std::mem::take(&mut self.want_agents) {
+                    let result = self.agents().map(|agents| Reply::Agents { agents }).map_err(Problem::from);
+                    self.tell(screen, FromEngine::Answer { id, result });
+                }
             }
         }
         false
@@ -157,8 +164,9 @@ impl Heart {
         if !behind { for screen in self.screens.iter().filter(|(_, s)| matches!(s.watching.get(&chat), Some(Seen::Events))).map(|(id, _)| *id).collect::<Vec<_>>() { self.unfinished(screen, chat); } }
         if let Some(new) = abilities { self.can_do(&agent, &new); } else if limits { self.agent_changed(&agent); }
         if ended {
-            self.runs.remove(&id);
+            let again = self.runs.remove(&id).is_some_and(|r| r.given_up && r.message_since && !closed);
             for c in commands { self.answer(c, Ok(Reply::Ok)); }
+            if again && let Err(e) = self.start_again(chat) { tracing::error!(%chat, "a message waits, its agent can't be started: {e:?}"); }
         }
     }
 
@@ -223,7 +231,7 @@ impl Heart {
 
     pub(crate) fn agents(&self) -> loaf_store::Result<Vec<AgentLine>> {
         Ok(self.store.agents()?.into_iter().map(|SavedAgent { setup: s, tested, abilities, limits }| AgentLine {
-            found: self.found.get(&s.id).copied().unwrap_or(false), id: s.id, name: s.name, talk: s.talk, program: s.program, args: s.args, env_names: s.env.0.into_keys().collect(), tested, abilities, limits,
+            found: self.found.as_ref().and_then(|f| f.get(&s.id)).copied().unwrap_or(false), id: s.id, name: s.name, talk: s.talk, program: s.program, args: s.args, env_names: s.env.0.into_keys().collect(), tested, abilities, limits,
         }).collect())
     }
     fn agent_changed(&mut self, agent: &AgentId) {
@@ -238,12 +246,13 @@ impl Heart {
         match self.store.write(|w| w.set_abilities(agent, new)) { Ok(()) => self.agent_changed(agent), Err(e) => tracing::warn!(%agent, "what the agent can do isn't kept: {e}") }
     }
 
+    pub(crate) fn looks_for_the_first_time(&self) -> bool { self.looking && self.found.is_none() }
     /// Beside the heart: a folder in the search path may be on a sleeping network drive.
     fn look_for_agents(&mut self) {
         if self.looking { return; }
         let Ok(agents) = self.store.agents() else { return };
         self.looking = true;
-        let (tx, before) = (self.tx.clone(), self.found.clone());
+        let (tx, before) = (self.tx.clone(), self.found.clone().unwrap_or_default());
         tokio::spawn(async move { tx.send(Msg::Found(tokio::task::spawn_blocking(move || look_for(&agents)).await.unwrap_or(before))).await.ok(); });
     }
 }
