@@ -55,9 +55,9 @@ pub(crate) fn of_agent(_: RunId, agent: u32) -> io::Result<Vec<Proc>> {
     // Its number is a stranger's by now, unless that one is the first of a session too.
     if !all.iter().any(|p| p.pid == agent && p.session == agent) { return Err(io::Error::new(io::ErrorKind::NotFound, "the agent doesn't run any more")); }
     let found = belong(&all, agent);
-    // Not by name: one may have been started through a link.
-    let same = |a: i32, b: i32| system::file(a).is_some_and(|f| system::file(b) == Some(f));
-    let helper = |p: &Seen| found.iter().any(|up| up.pid == p.parent) && same(p.pid, p.parent) && system::args(p.pid).is_some_and(|a| a.iter().any(|w| w == SEARCH));
+    // By name only if the system doesn't tell the file: one may have been started through a link.
+    let same = |a: &Seen, b: &Seen| match (system::file(a.pid), system::file(b.pid)) { (Some(a), Some(b)) => a == b, _ => !a.name.is_empty() && a.name == b.name };
+    let helper = |p: &Seen| found.iter().any(|up| up.pid == p.parent && same(p, up)) && system::args(p.pid).is_some_and(|a| a.iter().any(|w| w == SEARCH));
     let when = system::clock();
     Ok(found.iter().map(|p| Proc { pid: p.pid.cast_unsigned(), parent: p.parent.cast_unsigned(), started: when(p.started), name: p.name.clone(), helper: helper(p) }).collect())
 }
@@ -82,8 +82,11 @@ mod system {
         Some(Seen { pid, parent: number(1)?, session: number(3)?, started: rest.get(19)?.parse().ok()?, name: name(pid, &text[begin + 1..end]) })
     }
 
-    /// The program's file, links followed.
-    pub fn file(pid: i32) -> Option<PathBuf> { fs::read_link(format!("/proc/{pid}/exe")).ok() }
+    /// The program's file, links followed. After an update the system says of the old one that it is deleted.
+    pub fn file(pid: i32) -> Option<PathBuf> {
+        let file = fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+        Some(file.to_str().and_then(|f| f.strip_suffix(" (deleted)")).map(PathBuf::from).unwrap_or(file))
+    }
 
     /// Linux cuts a name after 15 letters.
     pub fn name(pid: i32, short: &str) -> String {
