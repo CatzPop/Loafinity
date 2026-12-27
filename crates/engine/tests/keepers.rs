@@ -615,6 +615,31 @@ async fn a_message_that_may_go_out_again_is_not_at_rest_and_not_stopped() {
 }
 
 /// The agent is idle and was told to end, and hasn't yet.
+/// Between two turns of the log it looks idle, and what comes later in it isn't known yet.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_setting_that_ends_the_agent_waits_until_the_log_is_read() {
+    let mut w = World::asleep(Talk::Claude, json!({}));
+    let (chat, run, first) = w.half_started(&w.setup(), "one", true);
+    let mut l = loaf_pipe::Listener::bind(&format!("loaf-keeper-{run}")).unwrap();
+    w.start_engine();
+    let (mut r, mut to, _) = engine(&mut l).await;
+    begins_with(&mut to, run, chat, 8).await;
+    play(&mut to, one_turn(first)).await;
+    let name = chat.to_string();
+    wait_for("the turn is read", || is_answered(&w, &name));
+    let (mut screen, mut say) = connect(&w, vec![]).await;
+    let set = tell(&mut say, Command::Set { chat, setting: Setting::Folders(vec!["C:/more".into()]) }).await;
+    assert!(tokio::time::timeout(Duration::from_millis(500), r.next::<ToKeeper>()).await.is_err(), "it is ended before all is known");
+    let always = json!({ "type": "control_response", "response": { "subtype": "success", "request_id": "q1", "response": { "behavior": "allow", "updatedPermissions": [{ "type": "addRules", "destination": "session" }] } } });
+    play(&mut to, [record(8, Said::Out { id: "answer:q1".into(), line: always.to_string() })]).await;
+    assert!(matches!(next(&mut r).await, ToKeeper::End { .. }));
+    play(&mut to, [record(9, Said::Ended { code: Some(0), asked: true })]).await;
+    assert_eq!(answered(&mut screen).await, (set, Ok(Reply::Ok)));
+    // There is no job here to look into for programs.
+    assert_eq!(count(&w.history(&name), |e| matches!(e, EventBody::Notice { text, .. } if text.contains("only for this session") && text.contains("may end too"))), 1);
+    assert_eq!(w.line(&name).folders, [std::path::PathBuf::from("C:/more")]);
+}
+
 /// It had no turn, so its end alone doesn't say that it did what it was started for.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_message_while_an_agent_ends_that_only_opened_its_chat_again_starts_the_next_one() {

@@ -288,18 +288,15 @@ impl Heart {
             let events = if same { vec![] } else { vec![EventBody::SettingChanged { setting }] };
             return self.add(id, chat, events).map(|()| true);
         };
-        // One that is being ended leaves it to the next.
-        if r.ending() || r.given_up || !r.needs_new_start(id, &setting) { r.order(id, ToAgent::Set { command: id, setting }); return Ok(false); }
+        // One that is being ended leaves it to the next. And before its log is read it isn't known what would be lost with it.
+        if r.ending() || r.given_up || !r.is_open() || !r.needs_new_start(id, &setting) { r.order(id, ToAgent::Set { command: id, setting }); return Ok(false); }
         if same { return self.add(id, chat, vec![]).map(|()| true); }
         let idle = r.idle() && !busy(&c.status);
         if !idle || self.waits(chat)? { return Err(failed("the agent is working, and can take this only between two turns")); }
         // It would begin again without knowing what was said.
         if !self.store.agent(&l.agent)?.is_some_and(|a| a.abilities.resume) { return Err(Problem::CannotDo); }
         // The user wants the setting, so it isn't refused. But what ends with the agent is said, and that is saved first.
-        if let Some(text) = self.run_of(chat).and_then(|r| r.lost_with_it()) {
-            let events = self.store.write(|w| w.add_events(chat, now(), vec![EventBody::Notice { level: NoticeLevel::Warning, text }]))?;
-            self.saved(chat, events);
-        }
+        self.tell_lost(chat)?;
         if let Some(r) = self.run_of(chat) { r.restart(id, setting); }
         Ok(false)
     }

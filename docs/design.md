@@ -140,4 +140,5 @@ OpenCode). With "send now" the user can choose to break into the turn where the 
   - Something the user allowed for this session only: the next agent would ask again.
   - Something it planned: a wake-up or a watch for 7 days, a plan that repeats for 31 days, a plan for one time for good.
 - **Decided (step 41):** a setting that needs a new start (folders; in Grok also permissions) ends an idle agent also when one of the last three
-  keeps it, because the user asked for the setting. The chat then shows a warning that names what was lost. Refusing it would leave the user no way.
+  keeps it, because the user asked for the setting. The chat then shows a warning that names what is lost or has to wait. Refusing it would leave the user no way.
+  Not known: whether Grok keeps an "always" when its chat is opened again, so nothing is said of that.

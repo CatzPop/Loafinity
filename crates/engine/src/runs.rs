@@ -440,15 +440,18 @@ impl Run {
         // Without a turn nobody asked it for anything yet: what it started is its own.
         loaf_keeper::left_running(self.spec.run, self.pid, self.first_turn.or_else(|| self.undone.is_none().then(now)), self.first_tool)
     }
-    /// What is lost when it is ended now and its chat goes on with another one, in words for the user.
-    pub fn lost_with_it(&self) -> Option<String> {
-        let program = self.left_running().unwrap_or_else(|e| { tracing::debug!(run = %self.spec.run, "whether a program ends with it can't be told: {e}"); None });
+    /// What is lost when it is ended now and its chat goes on with another one, in words for the user. "Always" is known only of Claude.
+    fn lost_with_it(&self) -> Option<String> {
         let lost: Vec<_> = [
-            program.map(|p| format!("a program it started ({p}) ends too")),
+            match self.left_running() {
+                Ok(p) => p.map(|p| format!("a program it started ({p}) ends too")),
+                Err(e) => { tracing::debug!(run = %self.spec.run, "its programs can't be told: {e}"); Some("a program it started may end too".into()) }
+            },
             (self.allowed_here != (false, false)).then(|| "it asks again for what you allowed only for this session".into()),
             (self.wakes >= now()).then(|| "if it was to wake up by itself soon, it doesn't".into()),
+            (self.planned >= now()).then(|| "what it planned for later waits until the chat goes on".into()),
         ].into_iter().flatten().collect();
-        (!lost.is_empty()).then(|| format!("The agent is started again for a setting: {}.", lost.join("; ")))
+        (!lost.is_empty()).then(|| format!("The agent is ended for a new setting, and started again when the chat goes on: {}.", lost.join("; ")))
     }
     /// Nothing is on its way to it, as far as this run knows.
     pub fn idle(&self) -> bool { self.ready == Readiness::ForTurn && self.on_way.is_empty() && self.taken.is_empty() && self.orders.is_empty() }
@@ -556,22 +559,37 @@ impl Heart {
     /// What the history says of a run that is quiet: nothing is lost with its end, and the next one can go on.
     fn may_rest(&mut self, id: RunId, since: Millis) -> loaf_store::Result<bool> {
         let Some(run) = self.runs.get(&id) else { return Ok(false) };
-        let (chat, resumed, looked) = (run.chat, run.spec.resume.is_some(), run.looked_before);
+        let chat = run.chat;
         // One that doesn't tell of work in the background may have some.
         if !self.store.agent(&run.agent)?.is_some_and(|a| a.abilities.resume && a.abilities.tells_background) { return Ok(false); }
         let Some(c) = self.store.chat(chat)? else { return Ok(false) };
         if c.session.is_none() || busy(&c.status) { return Ok(false); }
         for state in [MessageState::Waiting, MessageState::Sent] { if self.store.messages(state)?.iter().any(|m| m.chat == chat) { return Ok(false); } }
-        // Claude may take up again what an earlier run of the chat planned. Looked at once per run.
-        let planned = if resumed && !looked { self.store.uses_of(chat, PLANS)?.iter().map(|(at, input)| planned_until(input, *at)).max() } else { None };
-        let Some(run) = self.runs.get_mut(&id) else { return Ok(false) };
-        (run.planned, run.looked_before) = (run.planned.max(planned.unwrap_or(0)), true);
-        if run.planned >= since { return Ok(false); }
+        self.look_before(id)?;
+        let Some(run) = self.runs.get(&id).filter(|r| r.planned < since) else { return Ok(false) };
         // Last, because it asks Windows. One that isn't known of may be there: then the agent stays.
         match run.left_running() {
             Ok(left) => Ok(left.inspect(|p| tracing::debug!(run = %id, "not ended, {p} still runs")).is_none()),
             Err(e) => { tracing::debug!(run = %id, "not ended, its programs can't be told: {e}"); Ok(false) }
         }
+    }
+
+    /// Claude may take up again what an earlier run of the chat planned. Looked at once per run.
+    fn look_before(&mut self, id: RunId) -> loaf_store::Result<()> {
+        let Some(run) = self.runs.get_mut(&id).filter(|r| r.spec.resume.is_some() && !r.looked_before) else { return Ok(()) };
+        let planned = self.store.uses_of(run.chat, PLANS)?.iter().map(|(at, input)| planned_until(input, *at)).max();
+        (run.planned, run.looked_before) = (run.planned.max(planned.unwrap_or(0)), true);
+        Ok(())
+    }
+
+    /// Before an agent is ended for a setting: its chat shows what is lost with it.
+    pub(crate) fn tell_lost(&mut self, chat: ChatId) -> loaf_store::Result<()> {
+        let Some(id) = self.run_of(chat).map(|r| r.spec.run) else { return Ok(()) };
+        self.look_before(id)?;
+        let Some(text) = self.runs.get(&id).and_then(Run::lost_with_it) else { return Ok(()) };
+        let events = self.store.write(|w| w.add_events(chat, now(), vec![EventBody::Notice { level: NoticeLevel::Warning, text }]))?;
+        self.saved(chat, events);
+        Ok(())
     }
 
     pub(crate) fn new_run(&self, w: Want) -> Result<Run, Problem> { new_run(&self.store, &self.folder, &self.keeper, w) }
@@ -723,7 +741,9 @@ impl Heart {
                 if matches!(what, ToAgent::Answer { .. }) { continue; }
                 let setting = matches!(what, ToAgent::Set { .. });
                 if setting && !run.was_ready { continue; }
-                match run.plugin.compose(&what) {
+                // Given while the log was read.
+                let composed = if matches!(what, ToAgent::Set { setting: Setting::Folders(_), .. }) { Err(Refused::NotNow("folders".into())) } else { run.plugin.compose(&what) };
+                match composed {
                     Ok(lines) => for l in lines {
                         // It was on its way before a restart.
                         if run.passed_on.contains(&l.id) { run.had.push((command, Ok(Reply::Ok))); continue; }
