@@ -9,7 +9,7 @@ pub struct Options { pub after: u64, /** Skip what is there already. */ pub only
 
 /// Whether anything more is to be expected without the user.
 #[derive(Default)]
-struct Rest { status: Status, /** Held by the engine, not given to the agent yet. */ held: HashSet<MessageId>, /** The agent ended while something is held. What comes of that is told right behind: the next agent, or a notice. */ ended: bool, /** Nothing goes out before the chat is resumed. */ paused: bool, /** The agent took a message up, and its turn has not started yet. */ starting: bool, unclear: HashSet<MessageId> }
+struct Rest { status: Status, /** Held by the engine, not given to the agent yet. */ held: HashSet<MessageId>, /** The agent ended while something is held. What comes of that is told right behind: the next agent, or a notice. */ ended: bool, /** Nothing goes out before the chat is resumed. */ paused: bool, /** Taken up by the agent, and the turn has not started yet. */ starting: HashSet<MessageId>, unclear: HashSet<MessageId> }
 
 impl Rest {
     fn apply(&mut self, e: &EventBody) {
@@ -20,10 +20,10 @@ impl Rest {
                 self.unclear.remove(message);
                 if *state == MessageState::Waiting { self.held.insert(*message); } else { self.held.remove(message); }
                 if *state == MessageState::Unclear { self.unclear.insert(*message); }
-                self.starting = *state == MessageState::TakenUp && !self.status.in_turn() || self.starting && *state != MessageState::Answered;
+                if *state == MessageState::TakenUp && !self.status.in_turn() { self.starting.insert(*message); } else { self.starting.remove(message); }
             }
-            EventBody::TurnStarted | EventBody::TurnEnded { .. } => self.starting = false,
-            EventBody::RunEnded { .. } => (self.ended, self.paused, self.starting) = (!self.held.is_empty(), false, false),
+            EventBody::TurnStarted | EventBody::TurnEnded { .. } => self.starting.clear(),
+            EventBody::RunEnded { .. } => { (self.ended, self.paused) = (!self.held.is_empty(), false); self.starting.clear(); }
             EventBody::RunStarted { .. } => (self.ended, self.paused) = (false, false),
             EventBody::Notice { .. } if self.ended => (self.ended, self.paused) = (false, true),
             _ => {}
@@ -35,7 +35,7 @@ impl Rest {
             ChatState::Closed => true,
             // Waiting: work of its own goes on in the background, and then so does the chat.
             ChatState::Working | ChatState::Waiting => false,
-            _ => !self.starting && !self.ended && (self.held.is_empty() || self.paused),
+            _ => self.starting.is_empty() && !self.ended && (self.held.is_empty() || self.paused),
         }
     }
 }
@@ -127,6 +127,8 @@ mod tests {
         assert!(!at_rest(&[done.clone(), added.clone(), moved(MessageState::Sent), moved(MessageState::TakenUp), E::TurnStarted]));
         assert!(at_rest(&[added.clone(), moved(MessageState::Sent), moved(MessageState::TakenUp), E::TurnStarted, done]));
         assert!(at_rest(&[added.clone(), moved(MessageState::Unclear)]));
+        // The agent gave it back after it took it up, and then the user did.
+        assert!(at_rest(&[added.clone(), moved(MessageState::Sent), moved(MessageState::TakenUp), moved(MessageState::Unclear), moved(MessageState::TakenBack)]));
         // At no point between sending and the end of the turn, whichever of the two the plug-in says first.
         let (sent, taken) = (moved(MessageState::Sent), moved(MessageState::TakenUp));
         for way in [[added.clone(), sent.clone(), taken.clone(), E::TurnStarted], [added.clone(), sent, E::TurnStarted, taken]] {

@@ -33,6 +33,10 @@ pub struct Status {
     unclear: BTreeSet<MessageId>,
     /// On their way to the agent, not taken up yet.
     under_way: BTreeSet<MessageId>,
+    /// Held by the engine.
+    waiting: BTreeSet<MessageId>,
+    /// The last agent's program is over, and no next one was started.
+    ended: bool,
     last_end: Option<(TurnEnd, Option<Need>)>,
     could_not_start: bool,
 }
@@ -47,13 +51,13 @@ impl Status {
     pub fn apply(&mut self, e: &EventBody) {
         use EventBody as E;
         match e {
-            E::RunStarted { .. } => (self.running, self.could_not_start) = (true, false),
+            E::RunStarted { .. } => (self.running, self.ended, self.could_not_start) = (true, false, false),
             E::RunEnded { end, .. } => {
                 // Cut off: a turn, a message on its way, or a wait that nobody may be left to end. We only end an idle agent when
                 // nothing of its own runs, so then the wait is for something outside, and goes on.
                 let waited = *end != RunEnd::Asked && matches!(self.last_end, Some((_, Some(Need::Waiting(_)))));
                 if self.in_turn || !self.under_way.is_empty() || waited { self.last_end = Some((TurnEnd::CutOff, None)); }
-                (self.running, self.in_turn) = (false, false);
+                (self.running, self.in_turn, self.ended) = (false, false, true);
                 self.could_not_start = matches!(end, RunEnd::CouldNotStart { .. });
                 self.asks.clear();
                 self.under_way.clear();
@@ -64,13 +68,16 @@ impl Status {
                 // Open questions stay: a helper in the background may still wait. The plug-in says when one is gone.
                 self.last_end = Some((end.clone(), need.clone()));
             }
-            E::MessageAdded { .. } | E::Reopened => self.closed = false,
+            E::MessageAdded { message, .. } => { self.waiting.insert(*message); self.closed = false; }
+            E::Reopened => self.closed = false,
             E::MessageMoved { message, state } => {
                 self.unclear.remove(message);
                 self.under_way.remove(message);
+                self.waiting.remove(message);
                 match state {
                     MessageState::Unclear => { self.unclear.insert(*message); }
                     MessageState::Sent => { self.under_way.insert(*message); }
+                    MessageState::Waiting => { self.waiting.insert(*message); }
                     _ => {}
                 }
             }
@@ -86,7 +93,8 @@ impl Status {
         if !self.asks.is_empty() || !self.unclear.is_empty() { return ChatState::YourTurn; }
         if self.closed { return ChatState::Closed; }
         if self.in_turn || !self.under_way.is_empty() { return ChatState::Working; }
-        if self.could_not_start { return ChatState::Stopped; }
+        // A message that waits goes nowhere without an agent, so the chat is not done.
+        if self.could_not_start || self.ended && !self.waiting.is_empty() { return ChatState::Stopped; }
         match &self.last_end {
             None => ChatState::New,
             Some((TurnEnd::Finished, need)) => match need {
@@ -168,7 +176,24 @@ mod tests {
             assert_eq!(after(&[EventBody::TurnStarted, end(TurnEnd::Finished, need), asked()]), state);
         }
         let in_line = EventBody::MessageMoved { message: MessageId::new(), state: MessageState::Waiting };
-        assert_eq!(after(&[EventBody::TurnStarted, end(TurnEnd::Finished, None), in_line, asked()]), ChatState::Done);
+        assert_eq!(after(&[EventBody::TurnStarted, end(TurnEnd::Finished, None), in_line, asked()]), ChatState::Stopped, "it goes nowhere before the user does something");
+    }
+
+    #[test]
+    fn a_message_that_waits_without_an_agent_is_not_done() {
+        let (m, run) = (MessageId::new(), RunId::new());
+        let (added, died) = (EventBody::MessageAdded { message: m, text: "hi".into(), attachments: vec![] }, EventBody::RunEnded { run, end: RunEnd::Died { code: None } });
+        let moved = |state| EventBody::MessageMoved { message: m, state };
+        let turn = [EventBody::TurnStarted, end(TurnEnd::Finished, None)];
+        for before in [&[][..], &turn[..]] {
+            let all = |more: &[EventBody]| after(&[before, &[added.clone(), died.clone()], more].concat());
+            let quiet = if before.is_empty() { ChatState::New } else { ChatState::Done };
+            assert_eq!(all(&[]), ChatState::Stopped);
+            assert_eq!(all(&[EventBody::Closed]), ChatState::Closed);
+            // The next agent takes it, or the user takes it back.
+            assert_eq!(all(&[EventBody::RunStarted { run, resumed: true }]), quiet);
+            assert_eq!(all(&[moved(MessageState::TakenBack)]), quiet);
+        }
     }
 
     #[test]

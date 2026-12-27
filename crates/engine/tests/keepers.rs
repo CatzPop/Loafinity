@@ -296,6 +296,58 @@ async fn an_answer_behind_two_stops_of_which_one_did_not_arrive() {
     assert_eq!(deliver(&mut r).await.0.0, "answer:q1");
 }
 
+/// Else who watches right after the stop finds the question still open, and leaves.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_is_done_when_its_question_is_gone() {
+    let mut w = World::asleep(Talk::Claude, json!({}));
+    let (chat, run, first) = w.half_started(&w.setup(), "one", true);
+    let mut l = loaf_pipe::Listener::bind(&format!("loaf-keeper-{run}")).unwrap();
+    w.start_engine();
+    let (mut r, mut to, _) = engine(&mut l).await;
+    begins_with(&mut to, run, chat, 6).await;
+    let [sent, FromKeeper::Record { record: Record { what, .. } }] = asks(first) else { panic!() };
+    play(&mut to, [sent, says(5, json!({ "type": "command_lifecycle", "command_uuid": first, "state": "started" })), record(6, what)]).await;
+    let name = chat.to_string();
+    wait_for("it asks", || !w.line(&name).asks.is_empty());
+    let (mut screen, mut say) = connect(&w, vec![]).await;
+    let stop = tell(&mut say, Command::Stop { chat }).await;
+    let (id, line) = deliver(&mut r).await;
+    // The keeper tells this at once, and what is in its log a little later.
+    play(&mut to, [FromKeeper::Delivered { id: id.clone(), again: false }]).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let list = tell(&mut say, Command::List).await;
+    assert_eq!(answered(&mut screen).await.0, list, "the stop is answered, and the question is still open");
+    play(&mut to, [record(7, Said::Out { id, line })]).await;
+    assert_eq!(answered(&mut screen).await, (stop, Ok(Reply::Ok)));
+    let line = w.line(&name);
+    assert_eq!((line.asks.len(), line.state), (0, loaf_core::status::ChatState::Working));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_setting_that_can_not_be_written_down_goes_out_once_it_can() {
+    let mut w = World::asleep(Talk::Claude, json!({}));
+    let (chat, run, first) = w.half_started(&w.setup(), "one", false);
+    let sql = |text: &str| rusqlite::Connection::open(w.db()).unwrap().execute_batch(text).unwrap();
+    sql("CREATE TRIGGER no BEFORE INSERT ON settings WHEN NEW.key = 'unanswered' BEGIN SELECT RAISE(ABORT, 'not now'); END");
+    let mut l = loaf_pipe::Listener::bind(&format!("loaf-keeper-{run}")).unwrap();
+    w.start_engine();
+    let (mut r, mut to, _) = engine(&mut l).await;
+    begins(&mut to, run, chat).await;
+    deliver(&mut r).await;
+    play(&mut to, one_turn(first)).await;
+    wait_for("it is answered", || is_answered(&w, &chat.to_string()));
+    let (mut screen, mut say) = connect(&w, vec![]).await;
+    let set = tell(&mut say, Command::Set { chat, setting: Setting::Model("a".into()) }).await;
+    wait_for("it can't be written", || w.log().contains("not now"));
+    assert!(tokio::time::timeout(Duration::from_millis(300), r.next::<ToKeeper>()).await.is_err(), "it went out, and an engine that ends now forgets it");
+    rusqlite::Connection::open(w.db()).unwrap().execute_batch("DROP TRIGGER no").unwrap();
+    let (id, line) = deliver(&mut r).await;
+    assert_eq!(id.0, format!("set:{set}"));
+    play(&mut to, [record(8, Said::Out { id, line })]).await;
+    assert_eq!(answered(&mut screen).await, (set, Ok(Reply::Ok)));
+    assert!(tokio::time::timeout(Duration::from_millis(1500), r.next::<ToKeeper>()).await.is_err(), "it went out twice");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn an_answer_that_is_too_long_leaves_the_question_open_and_a_good_one_ends_it() {
     let mut w = World::asleep(Talk::Claude, json!({}));
@@ -354,6 +406,7 @@ fn after_an_end_in_the_middle_of_something_the_user_decides() {
         wait_for("the end is seen", || w.history(&chat).iter().any(|e| matches!(e.body, EventBody::RunEnded { .. })));
         let all = w.history(&chat);
         assert_eq!((starts(&all), still_waits(&all)), (1, 1), "{how}: {all:#?}");
+        assert_eq!(w.line(&chat).state, loaf_core::status::ChatState::Stopped, "{how}");
     }
 }
 

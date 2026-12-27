@@ -37,11 +37,13 @@ pub struct Claude {
     fault: Option<FailWhy>,
     /// When this run began.
     started: Option<Millis>,
-    /// Given to Claude and when, not taken up yet; how often Claude dropped one unread; and taken up in this turn.
+    /// Given to Claude and when, not taken up yet; how often Claude dropped one unread; and taken up, with whether its part of a turn began.
     sent: BTreeMap<MessageId, Millis>,
     dropped: BTreeMap<MessageId, u32>,
-    taken: Vec<MessageId>,
+    taken: Vec<(MessageId, bool)>,
     asks: Vec<OpenAsk>,
+    /// Gone with the user's stop. They come back if Claude refuses it.
+    stopped: Vec<OpenAsk>,
     /// Running, and for a tool of a helper of Claude's: the tool that is that helper.
     tools: BTreeMap<ToolId, Option<String>>,
     /// Which piece of work (its id) a tool started, and which work each of them is a part of.
@@ -86,7 +88,7 @@ fn request(id: String, what: Value) -> Vec<SendLine> { let v = json!({ "type": "
 impl Claude {
     pub fn new(spec: RunSpec) -> Self {
         Self { session: spec.resume.clone(), named: false, model: spec.model.clone(), mode: words::mode_of(spec.permissions).into(), spec, version: None, abilities: Abilities::default(), models: BTreeMap::new(), ready: Readiness::No,
-            in_turn: false, stopping: false, ended: None, waiting: false, fault: None, started: None, sent: BTreeMap::new(), dropped: BTreeMap::new(), taken: vec![], asks: vec![], tools: BTreeMap::new(), works: BTreeMap::new(), part_of: BTreeMap::new(), requests: BTreeMap::new(), background: vec![],
+            in_turn: false, stopping: false, ended: None, waiting: false, fault: None, started: None, sent: BTreeMap::new(), dropped: BTreeMap::new(), taken: vec![], asks: vec![], stopped: vec![], tools: BTreeMap::new(), works: BTreeMap::new(), part_of: BTreeMap::new(), requests: BTreeMap::new(), background: vec![],
             message: String::new(), next_block: 0, writing: None, totals: BTreeMap::new(), context: None }
     }
 
@@ -101,12 +103,13 @@ impl Claude {
 
     fn end(&mut self, end: TurnEnd, out: &mut Vec<Out>) {
         self.keep_writing(out);
+        self.stopped.clear();
         if end != TurnEnd::Finished { self.drop_open(out); }
         (self.in_turn, self.stopping, self.ended) = (false, false, Some(end.clone()));
         let need = self.background_need();
         self.waiting = need.is_some();
         event(out, EventBody::TurnEnded { end, need });
-        for message in std::mem::take(&mut self.taken) { event(out, EventBody::MessageMoved { message, state: MessageState::Answered }); }
+        for (message, _) in std::mem::take(&mut self.taken) { event(out, EventBody::MessageMoved { message, state: MessageState::Answered }); }
         self.be(Readiness::ForTurn, out);
     }
     fn background_need(&self) -> Option<Need> {
@@ -130,19 +133,26 @@ impl Claude {
     }
     /// Ends the open questions and tools, but not those of helpers in the background: these go on.
     fn drop_open(&mut self, out: &mut Vec<Out>) {
-        let (stay, gone) = std::mem::take(&mut self.asks).into_iter().partition(|a| a.helper.is_some() && self.goes_on(a.helper.as_ref()));
+        let gone = self.asks_of_turn();
         let (keep, drop) = std::mem::take(&mut self.tools).into_iter().partition(|t| t.1.as_ref().is_some_and(|h| self.goes_on(self.works.get(h))));
-        (self.asks, self.tools) = (stay, keep);
-        self.gone(gone, out);
+        self.tools = keep;
+        self.gone(&gone, out);
         let drop: BTreeMap<ToolId, Option<String>> = drop;
         for tool in drop.into_keys() { event(out, EventBody::ToolEnded { tool, ok: false, output: String::new(), files: vec![] }); }
     }
-    fn gone(&self, asks: Vec<OpenAsk>, out: &mut Vec<Out>) { for a in asks { event(out, EventBody::AskGone { ask: a.ask.id }); } }
+    /// Takes the open questions out, but not those of helpers in the background.
+    fn asks_of_turn(&mut self) -> Vec<OpenAsk> {
+        let (stay, gone) = std::mem::take(&mut self.asks).into_iter().partition(|a| a.helper.is_some() && self.goes_on(a.helper.as_ref()));
+        self.asks = stay;
+        gone
+    }
+    fn gone(&self, asks: &[OpenAsk], out: &mut Vec<Out>) { for a in asks { event(out, EventBody::AskGone { ask: a.ask.id.clone() }); } }
 
     /// Claude's program is gone, and all that was open with it.
     fn over(&mut self) -> Vec<Out> {
         let mut out = vec![];
         self.background.clear();
+        self.stopped.clear();
         self.keep_writing(&mut out);
         self.drop_open(&mut out);
         if std::mem::take(&mut self.in_turn) { event(&mut out, EventBody::TurnEnded { end: TurnEnd::CutOff, need: None }); }
@@ -151,10 +161,14 @@ impl Claude {
         out
     }
 
-    /// Claude has read this message. Its lines also name messages that are not ours.
-    fn take_up(&mut self, id: &Value, out: &mut Vec<Out>) {
-        let Some(message) = id.as_str().and_then(|i| i.parse().ok()).filter(|m| self.sent.remove(m).is_some()) else { return };
-        self.taken.push(message);
+    /// Claude has read this message. Its lines also name messages that are not ours. `begun`: its part of a turn has begun.
+    fn take_up(&mut self, id: &Value, begun: bool, out: &mut Vec<Out>) {
+        let Some(message) = id.as_str().and_then(|i| i.parse::<MessageId>().ok()) else { return };
+        if self.sent.remove(&message).is_none() {
+            if let Some(t) = self.taken.iter_mut().find(|t| t.0 == message) { t.1 |= begun; }
+            return;
+        }
+        self.taken.push((message, begun));
         event(out, EventBody::MessageMoved { message, state: MessageState::TakenUp });
     }
 
@@ -165,6 +179,8 @@ impl Claude {
             Some("user") => if let Some(m) = text(v, "uuid").and_then(|i| i.parse().ok()) { self.sent.insert(m, at); },
             Some("control_request") => if let Some(id) = text(v, "request_id") {
                 if text(&v["request"], "subtype") == Some("interrupt") && (self.in_turn || !self.sent.is_empty()) { self.stopping = true; }
+                // Now, and not when Claude says so: whoever is told that it stops doesn't find them open any more.
+                if text(&v["request"], "subtype") == Some("interrupt") && self.in_turn { let gone = self.asks_of_turn(); self.gone(&gone, out); self.stopped.extend(gone); }
                 self.requests.insert(id.into(), v["request"].clone());
             },
             Some("control_response") => {
@@ -195,12 +211,12 @@ impl Claude {
             Some("stream_event") => if main { self.streamed(&v["event"], out); },
             Some("assistant") => return self.said(v, main, out),
             Some("user") => {
-                if v["isReplay"] == true { self.take_up(&v["uuid"], out); }
+                if v["isReplay"] == true { self.take_up(&v["uuid"], false, out); }
                 self.tool_results(v, out);
             }
             Some("result") => self.result(v, out),
             Some("control_request") => return self.asked(v, out),
-            Some("control_cancel_request") => if let Some(at) = self.asks.iter().position(|a| v["request_id"] == a.request.as_str()) { let a = self.asks.remove(at); self.gone(vec![a], out); },
+            Some("control_cancel_request") => if let Some(at) = self.asks.iter().position(|a| v["request_id"] == a.request.as_str()) { let a = self.asks.remove(at); self.gone(&[a], out); } else { self.stopped.retain(|a| v["request_id"] != a.request.as_str()); },
             Some("control_response") => self.replied(&v["response"], out),
             Some("rate_limit_event") => { let limits = words::limits_told(&v["rate_limit_info"]); if !limits.is_empty() { event(out, EventBody::LimitsSeen { limits }); } }
             Some("keep_alive" | "tool_progress" | "tool_use_summary" | "prompt_suggestion" | "auth_status" | "conversation_reset") => {}
@@ -281,13 +297,14 @@ impl Claude {
     fn message_moved(&mut self, v: &Value, out: &mut Vec<Out>) {
         let state = text(v, "state");
         match state {
-            Some("started") => { self.begin(out); self.take_up(&v["command_uuid"], out); }
+            Some("started") => { self.begin(out); self.take_up(&v["command_uuid"], true, out); }
             Some("completed") => {
-                self.take_up(&v["command_uuid"], out);
-                if !self.in_turn { for message in std::mem::take(&mut self.taken) { event(out, EventBody::MessageMoved { message, state: MessageState::Answered }); } }
+                self.take_up(&v["command_uuid"], true, out);
+                if !self.in_turn { for (message, _) in std::mem::take(&mut self.taken) { event(out, EventBody::MessageMoved { message, state: MessageState::Answered }); } }
             }
-            // Dropped before Claude read it. Whether it should go again is the user's choice.
-            Some("cancelled") => if let Some(message) = text(v, "command_uuid").and_then(|i| i.parse().ok()).filter(|m| self.sent.remove(m).is_some()) {
+            // Dropped before Claude began with it. Whether it should go again is the user's choice. One it had begun with ends with its turn.
+            Some("cancelled") => if let Some(message) = text(v, "command_uuid").and_then(|i| i.parse::<MessageId>().ok()).filter(|m| self.sent.remove(m).is_some() || self.taken.contains(&(*m, false))) {
+                self.taken.retain(|t| t.0 != message);
                 *self.dropped.entry(message).or_default() += 1;
                 event(out, EventBody::MessageMoved { message, state: MessageState::Unclear });
             },
@@ -378,7 +395,7 @@ impl Claude {
     }
 
     fn result(&mut self, v: &Value, out: &mut Vec<Out>) {
-        for id in v["user_message_uuids"].as_array().into_iter().flatten() { self.take_up(id, out); }
+        for id in v["user_message_uuids"].as_array().into_iter().flatten() { self.take_up(id, true, out); }
         self.tokens(v, out);
         let failed = v["is_error"] == true || text(v, "subtype") != Some("success");
         let why = text(v, "terminal_reason").unwrap_or("");
@@ -455,7 +472,11 @@ impl Claude {
                 if !self.in_turn { self.be(Readiness::ForTurn, out); }
             }
             // Refused, or there was nothing to stop: a later turn that fails wasn't stopped by the user.
-            Some("interrupt") if !ok || !self.in_turn => self.stopping = false,
+            Some("interrupt") => {
+                if !ok || !self.in_turn { self.stopping = false; }
+                let back = std::mem::take(&mut self.stopped);
+                if !ok { for a in back { event(out, EventBody::Asked { ask: a.ask.clone() }); self.asks.push(a); } }
+            }
             Some("set_model") if ok => if let Some(m) = text(&asked, "model") {
                 self.model = Some(m.into());
                 event(out, EventBody::SettingChanged { setting: Setting::Model(m.into()) });

@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 /// Raise it when [`Line::apply`] or [`Status`] works differently from before: every line is made again at the next start.
-const RULES: i64 = 1;
+const RULES: i64 = 2;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Line {

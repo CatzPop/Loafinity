@@ -52,8 +52,8 @@ pub(crate) struct Run {
     not_back: HashSet<LineId>,
     /// Messages the agent was given and hasn't taken up. One for after the turn waits for them: they may be a turn that is about to begin.
     on_way: HashSet<MessageId>,
-    /// Messages the agent has read and not answered yet, also before their turn begins. Only for its end: nothing waits for them, because Claude
-    /// doesn't say what became of one that is stopped before its turn.
+    /// Messages the agent has read and not answered yet, also before their turn begins. Only for its end: nothing waits for them, because it was
+    /// never seen whether Claude says what became of one that is stopped before its turn.
     taken: HashSet<MessageId>,
     /// After a restart: what was sent, but maybe never got to the keeper. `None`: not looked up yet.
     again: Option<VecDeque<MessageId>>,
@@ -143,7 +143,7 @@ impl Run {
                 if record.pos > self.at + 1 { tracing::error!(%run, "after record {} came {}", self.at, record.pos); return Next::Connect; }
                 if record.pos == self.at + 1 { self.record(record); self.try_open(); }
             }
-            Says::Said(FromKeeper::Delivered { id, .. }) => self.arrived(&id),
+            Says::Said(FromKeeper::Delivered { id, .. }) => self.arrived(&id, false),
             Says::Said(FromKeeper::NotDelivered { id, reason }) => { tracing::warn!(%run, %id, "a line didn't get to the agent: {reason}"); return Next::TryLater; }
             Says::Said(FromKeeper::Replaced) => tracing::error!(%run, "another engine talks with this keeper"),
             Says::Said(FromKeeper::Other) => {}
@@ -180,12 +180,13 @@ impl Run {
         self.deliver(l);
     }
 
-    /// The keeper has this line.
-    fn arrived(&mut self, id: &LineId) {
+    /// The keeper has this line. `logged`: and it was read in the log.
+    fn arrived(&mut self, id: &LineId, logged: bool) {
         self.undelivered.retain(|l| l.id != *id);
         let had = &mut self.had;
-        self.orders.retain(|(c, _, line)| {
-            let has = line.as_ref() == Some(id);
+        self.orders.retain(|(c, what, line)| {
+            // A stop takes the open questions away, and that is known only from the log.
+            let has = line.as_ref() == Some(id) && (logged || !matches!(what, ToAgent::Stop { .. }));
             if has { had.push((*c, Ok(Reply::Ok))); }
             !has
         });
@@ -197,7 +198,7 @@ impl Run {
             Said::Started { .. } => for l in self.plugin.opening() { self.deliver(l); },
             Said::Out { id, .. } => {
                 self.passed_on.insert(id.clone());
-                self.arrived(id);
+                self.arrived(id, true);
                 self.stir |= self.not_back.remove(id);
                 let answered = &mut self.answered;
                 self.answering.retain(|(c, line)| { if line == id { answered.push(*c); } line != id });
@@ -650,3 +651,30 @@ pub(crate) fn no_answer(state: Option<AskState>) -> Problem {
 
 /// Whether a stop has anything to stop.
 pub(crate) fn busy(s: &Status) -> bool { s.in_turn() || s.open_asks().next().is_some() || matches!(s.state(), loaf_core::status::ChatState::Working | loaf_core::status::ChatState::Waiting) }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Both come in one batch when the engine reads the log of an agent that is dead. The next one is started for the resume, not this one.
+    #[test]
+    fn a_resume_is_not_done_by_an_agent_whose_end_came_right_behind() {
+        let run = RunId::new();
+        let agent = Launch { program: "agent".into(), args: vec![], env: Default::default(), cwd: "C:/work".into() };
+        let spec = RunSpec { run, agent, resume: None, new_session: SessionId("s".into()), folders: vec![], model: None, effort: None, permissions: Permissions::default(), note: None, home: "C:/home".into() };
+        let record = |pos, what| Says::Said(FromKeeper::Record { record: Record { pos, at: 1, what } });
+        for dies in [false, true] {
+            let mut r = Run::new(ChatId::new(), ("a".into(), Talk::Claude), spec.clone(), "x.log".into(), "p".into(), Err("none".into()), 0);
+            let resume = CommandId::new();
+            r.resuming.push(resume);
+            let (to, _keeper) = tokio::sync::mpsc::unbounded_channel();
+            r.hear(Says::Up(to));
+            r.hear(Says::Said(FromKeeper::Hello { protocol: loaf_core::keeper::PROTOCOL, run, chat: r.chat, last: 1, running: !dies }));
+            r.hear(record(1, Said::Started { pid: 1 }));
+            assert!(r.is_open());
+            if dies { r.hear(record(2, Said::Ended { code: Some(0), asked: false })); }
+            let had = r.had();
+            if dies { assert_eq!((had, r.resuming), (vec![], vec![resume])); } else { assert_eq!((had, r.resuming), (vec![(resume, Ok(Reply::Ok))], vec![])); }
+        }
+    }
+}

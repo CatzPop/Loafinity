@@ -76,8 +76,8 @@ fn a_stop_ends_the_questions_of_the_turn_but_not_of_a_helper_in_the_background()
     let mut of_helper = may_i("r2", "Bash", json!({ "command": "ls" }));
     of_helper["request"]["agent_id"] = json!("h1");
     let stays = ask_id(&hear(&mut p, of_helper));
-    tell(&mut p, &ToAgent::Stop { command: cmd() });
-    assert_eq!(short(&hear(&mut p, result(json!({ "subtype": "error_during_execution", "is_error": true })))), ["gone", "end Stopped Waiting(\"Look around\")", "message Answered", "ready ForTurn"]);
+    assert_eq!(short(&tell(&mut p, &ToAgent::Stop { command: cmd() }).1), ["gone"], "whoever is told that it stops would still see the question");
+    assert_eq!(short(&hear(&mut p, result(json!({ "subtype": "error_during_execution", "is_error": true })))), ["end Stopped Waiting(\"Look around\")", "message Answered", "ready ForTurn"]);
     assert!(p.compose(&answer(&stays, choice("allow", None))).is_ok());
     assert_eq!(short(&hear(&mut p, json!({ "type": "control_cancel_request", "request_id": "r2" }))), ["gone"]);
 }
@@ -209,6 +209,42 @@ fn a_message_claude_dropped_unread_is_for_the_user_to_decide() {
     assert_eq!(short(&hear(&mut p, json!({ "type": "command_lifecycle", "command_uuid": M2, "state": "cancelled" }))), ["message Unclear"]);
     // A command Claude Code does by itself gives no result.
     assert_eq!(short(&hear(&mut p, json!({ "type": "command_lifecycle", "command_uuid": M1, "state": "completed", "idle": true }))), ["end Finished", "message Answered", "ready ForTurn"]);
+}
+
+/// Claude repeats a message before its part of a turn begins, or after.
+#[test]
+fn a_message_claude_repeated_and_dropped_is_for_the_user_to_decide_too() {
+    let repeated = json!({ "type": "user", "uuid": M2, "isReplay": true, "message": { "role": "user", "content": "more" } });
+    let cancelled = json!({ "type": "command_lifecycle", "command_uuid": M2, "state": "cancelled" });
+    for turn in [false, true] {
+        let mut p = if turn { in_turn() } else { Claude::new(spec()) };
+        let first = tell(&mut p, &message(M2, "more")).0;
+        assert_eq!(short(&hear(&mut p, repeated.clone())), ["message TakenUp"]);
+        assert_eq!(short(&hear(&mut p, cancelled.clone())), ["message Unclear"], "in a turn: {turn}");
+        assert!(hear(&mut p, cancelled.clone()).is_empty());
+        let again = p.compose(&message(M2, "more")).unwrap().remove(0);
+        assert_eq!((again.id.0, again.line), (format!("message:{M2}:again1"), first.to_string()));
+    }
+    // Its part had begun: it ends with the turn.
+    for begun_first in [false, true] {
+        let mut p = in_turn();
+        tell(&mut p, &message(M2, "more"));
+        for v in if begun_first { [started(M2), repeated.clone()] } else { [repeated.clone(), started(M2)] } { hear(&mut p, v); }
+        assert!(hear(&mut p, cancelled.clone()).is_empty());
+        assert_eq!(short(&hear(&mut p, result(json!({ "is_error": true, "terminal_reason": "aborted_streaming" })))), ["end Stopped", "message Answered", "message Answered", "ready ForTurn"]);
+    }
+}
+
+#[test]
+fn a_question_comes_back_when_claude_refuses_the_stop() {
+    let mut p = in_turn();
+    let ask = ask_id(&hear(&mut p, may_i("r1", "Bash", json!({ "command": "ls" }))));
+    let (stop, out) = tell(&mut p, &ToAgent::Stop { command: cmd() });
+    assert_eq!(out, [Out::Event(EventBody::AskGone { ask: ask.clone() })]);
+    assert_eq!(p.compose(&answer(&ask, choice("allow", None))), Err(Refused::NoSuchAsk(ask.clone())));
+    let out = hear(&mut p, json!({ "type": "control_response", "response": { "subtype": "error", "request_id": stop["request_id"], "error": "no" } }));
+    assert_eq!((short(&out), ask_id(&out)), (vec!["notice Warning".into(), "asked Run a command".into()], ask.clone()));
+    assert!(p.compose(&answer(&ask, choice("allow", None))).is_ok());
 }
 
 /// The keeper ignores a line id it has passed on, so a message that goes again needs another one: the same one each time it is asked for.
