@@ -267,6 +267,18 @@ mod tests {
     }
 
     #[test]
+    fn a_run_or_an_answer_that_cannot_be_read_is_not_quietly_missing() {
+        let (_dir, file, c) = old();
+        let mut s = open(&file, STEPS).unwrap();
+        s.write(|w| {
+            w.run("INSERT INTO runs (id, chat, spec, log, pipe, started) VALUES (zeroblob(16), ?, '{}', 'l', 'p', 1)", [c.0.as_bytes()])?;
+            w.run("INSERT INTO asks VALUES (?, 'a', 'given', '{}', '{}')", [c.0.as_bytes()])
+        }).unwrap();
+        assert!(matches!(s.open_runs(), Err(Error::Unreadable(_))));
+        assert!(matches!(s.answers_given(), Err(Error::Unreadable(_))));
+    }
+
+    #[test]
     fn lines_are_made_again_when_their_rules_change() {
         let (_dir, file, c) = old();
         let mut s = open(&file, STEPS).unwrap();

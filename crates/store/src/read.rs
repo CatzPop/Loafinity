@@ -95,8 +95,16 @@ impl Store {
     pub fn runs(&self, chat: ChatId) -> Result<Vec<Run>> { self.all(&format!("{RUN} WHERE chat = ? ORDER BY started, id"), [chat.0.as_bytes()], saved_run) }
 
     pub fn message(&self, message: MessageId) -> Result<Option<SavedMessage>> { self.one(&message_sql("m.id = ?"), [message.0.as_bytes()], saved_message) }
-    /// The messages in this state, of all chats, oldest first.
-    pub fn messages(&self, state: MessageState) -> Result<Vec<SavedMessage>> { self.all(&message_sql("m.state = ?"), [word(&state)?], saved_message) }
+    /// The messages in this state, of all chats, oldest first. One that can't be read is left out: it can't be sent, it must not hold up
+    /// the others, and its chat shows an error in its place. Every other list gives an error instead: a run or an answer that is quietly missing
+    /// would never be missed.
+    pub fn messages(&self, state: MessageState) -> Result<Vec<SavedMessage>> { 
+        let found = self.all(&message_sql("m.state = ?"), [word(&state)?], |r| match saved_message(r) {
+            Err(Error::Unreadable(why)) => { tracing::error!("a message is left out, it can't be read: {why}"); Ok(None) }
+            m => m.map(Some),
+        })?;
+        Ok(found.into_iter().flatten().collect())
+    }
 
     pub fn ask(&self, chat: ChatId, ask: &AskId) -> Result<Option<SavedAsk>> {
         self.one("SELECT ask, state, answer FROM asks WHERE chat = ? AND id = ?", params![chat.0.as_bytes(), ask.0], |r| {
@@ -143,15 +151,12 @@ impl Store {
 
     pub fn setting<T: DeserializeOwned>(&self, key: &str) -> Result<Option<T>> { self.one("SELECT value FROM settings WHERE key = ?", [key], |r| Ok(serde_json::from_str(&r.get::<_, String>(0)?)?)) }
 
-    /// What can't be read is left out and logged: one bad row must not hide all others.
     fn all<T>(&self, sql: &str, with: impl rusqlite::Params, make: impl Fn(&Row) -> Result<T>) -> Result<Vec<T>> {
         self.look(|c| {
             let mut find = c.prepare_cached(sql)?;
             let mut rows = find.query(with)?;
             let mut all = Vec::new();
-            while let Some(r) = rows.next()? {
-                match make(r) { Err(Error::Unreadable(why)) => tracing::error!("left out of a list, it can't be read: {why}"), made => all.push(made?) }
-            }
+            while let Some(r) = rows.next()? { all.push(make(r)?); }
             Ok(all)
         })
     }
