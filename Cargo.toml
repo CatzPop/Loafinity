@@ -1,0 +1,48 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+publish = false
+
+# Every outside library is listed here; a crate takes it with `x.workspace = true`.
+[workspace.dependencies]
+loaf-core = { path = "crates/core" }
+loaf-pipe = { path = "crates/pipe" }
+loaf-keeper = { path = "crates/keeper" }
+loaf-store = { path = "crates/store" }
+loaf-agent-claude = { path = "crates/agent-claude" }
+loaf-agent-acp = { path = "crates/agent-acp" }
+loaf-engine = { path = "crates/engine" }
+
+anyhow = "1.0"
+clap = { version = "4.6", features = ["derive"] }
+dirs = "7.0"
+rand = "0.10"
+rusqlite = { version = "0.44", features = ["bundled", "blob", "backup"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tempfile = "3.27"
+thiserror = "2.0"
+tokio = { version = "1.55", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+ureq = { version = "3.6", default-features = false, features = ["rustls", "json"] }
+uuid = { version = "1.30", features = ["serde", "v4", "v7"] }
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_System_ProcessStatus", "Win32_System_Threading"] }
+zstd = "0.14"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+
+[profile.release]
+lto = "thin"
+strip = true
+
+# SQLite and compression are slow without it, also in tests.
+[profile.dev.package."*"]
+opt-level = 2

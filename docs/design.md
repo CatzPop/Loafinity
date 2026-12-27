@@ -116,7 +116,8 @@ OpenCode). With "send now" the user can choose to break into the turn where the 
 7. **The database survives.** End the engine while it writes, fill the disk, damage the file: it never starts empty over old data.
 
 ## Build choices
-- Rust; one workspace, small crates: `core` (events, commands, what a plug-in must offer), `keeper`, `store`, `agent-claude`, `agent-acp`,
+- Rust; one workspace, small crates: `core` (events, commands, what a plug-in must offer), `pipe` (named pipes only this
+  user can open), `keeper`, `store`, `agent-claude`, `agent-acp`,
   `engine`, `cli`, `fake-agent`, `trial`.
 - SQLite built in, so nobody installs a database.
 - Built for Windows. What is Windows only stays in one place, so other systems aren't ruled out.

@@ -1,0 +1,180 @@
+//! What a plug-in for one way of talking (Claude's own, ACP) must offer.
+//!
+//! **It translates and nothing else.** It opens no file, starts no program and decides nothing.
+//!
+//! **It must be repeatable.** After a restart the engine makes a fresh plug-in and plays the run's whole log to it again. The same
+//! log must give the same [`Out`]s in the same order. So a plug-in uses no clock, no chance and no id of its own making: only what is in
+//! the lines. For the same reason it learns what was sent from the log too: [`Plugin::compose`] changes nothing, and the line
+//! comes back through [`Plugin::on_record`] once the keeper has written it down.
+
+use crate::{Millis, event::*, ids::*, keeper::Said};
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeMap, path::PathBuf};
+
+/// How to start the agent's program.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Launch {
+    pub program: PathBuf,
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// Added to the environment the engine itself has.
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    pub cwd: PathBuf,
+}
+
+/// What a plug-in is made with. It stays the same for the whole run, and is saved with it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RunSpec {
+    /// The agent's program, arguments and environment as the user set them up; `cwd` is the project folder.
+    pub agent: Launch,
+    /// The chat to go on with, or `None` for a new one.
+    #[serde(default)]
+    pub resume: Option<SessionId>,
+    /// A name for a new chat, for agents that let us choose it.
+    pub new_session: SessionId,
+    /// Folders the agent may use besides the project folder.
+    #[serde(default)]
+    pub folders: Vec<PathBuf>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
+    #[serde(default)]
+    pub permissions: Permissions,
+    /// Extra instructions for the agent, where it takes any.
+    #[serde(default)]
+    pub note: Option<String>,
+    /// The user's own folder, for agents that keep their history there.
+    pub home: PathBuf,
+}
+
+/// A line for the agent. `id` follows from what the line is for, never from chance: after a restart the same line is given out
+/// again with the same id, and the keeper ignores it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SendLine { pub id: LineId, pub line: String }
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Out {
+    /// To be saved.
+    Event(EventBody),
+    /// For whoever is watching.
+    Live(Live),
+    /// The plug-in answers its agent, for example the next step of signing in.
+    Send(SendLine),
+    /// The agent is ready for a message. Comes again when that changes, for example at the end of a turn.
+    Ready(Readiness),
+    /// While resuming: this message is in the agent's own history.
+    HistoryHas(MessageId),
+    /// While resuming: the whole history has been seen, so a message that didn't come up is not in it.
+    HistoryDone,
+    /// What this agent can do is known now, or has changed.
+    Abilities(Box<Abilities>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Readiness {
+    /// Starting up, or in a turn it takes nothing in.
+    No,
+    /// Nothing is running: a message starts a turn.
+    ForTurn,
+    /// In a turn, and a message joins it.
+    InTurn,
+}
+
+/// What the user wants from the agent of a chat.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ToAgent {
+    /// `now`: break into the running turn. Only where [`Abilities::send_now`] says so.
+    Message { message: MessageId, text: String, #[serde(default)] images: Vec<ImageData>, #[serde(default)] paths: Vec<String>, #[serde(default)] now: bool },
+    Answer { ask: AskId, answer: Answer },
+    /// Stop the turn. The agent stays.
+    Stop { command: CommandId },
+    Set { command: CommandId, setting: Setting },
+    /// Ask for the account's limits, where [`Abilities::ask_limits`] says so.
+    AskLimits { command: CommandId },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageData { pub mime: String, pub base64: String }
+
+/// What an agent can do, as far as it told. The screens offer this and nothing more.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Abilities {
+    #[serde(default)] pub version: Option<String>,
+    #[serde(default)] pub models: Vec<Model>,
+    #[serde(default)] pub permissions: Vec<Permissions>,
+    #[serde(default)] pub resume: bool,
+    /// A message sent during a turn is read in that turn.
+    #[serde(default)] pub joins_turn: bool,
+    /// A message can break into a turn.
+    #[serde(default)] pub send_now: bool,
+    #[serde(default)] pub images: bool,
+    #[serde(default)] pub ask_limits: bool,
+    /// The agent tells when work goes on in the background after a turn.
+    #[serde(default)] pub tells_background: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Model {
+    pub id: String,
+    pub name: String,
+    #[serde(default)] pub about: String,
+    #[serde(default)] pub efforts: Vec<String>,
+    /// Paid on top of the user's plan, as far as known.
+    #[serde(default)] pub costs_extra: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum Refused {
+    #[error("this agent can't do that")]
+    CannotDo,
+    #[error("not now: {0}")]
+    NotNow(String),
+    #[error("no open question {0}")]
+    NoSuchAsk(AskId),
+}
+
+/// How to find out, after a crash, whether a message arrived.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HistoryWay {
+    /// The agent tells it while resuming: [`Out::HistoryHas`] and [`Out::HistoryDone`].
+    WhenResuming,
+    /// In a file with this name, somewhere under this folder. The engine reads it and asks [`Plugin::arrived`].
+    File { under: PathBuf, name: String },
+    /// No way: ask the user.
+    None,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Arrived { Yes, No, CannotTell }
+
+pub trait Plugin: Send {
+    /// The program to start, with the arguments this way of talking needs.
+    fn launch(&self) -> Launch;
+    /// What to send before anything has come in.
+    fn opening(&self) -> Vec<SendLine>;
+    /// The lines that do this. Changes nothing: see the top of this file.
+    fn compose(&self, what: &ToAgent) -> Result<Vec<SendLine>, Refused>;
+    /// The next record of the log, whichever way it went. A line it doesn't know becomes [`EventBody::Unknown`]; an
+    /// unknown request is also answered with a refusal, so the agent doesn't wait forever.
+    ///
+    /// At [`Said::Ended`] and [`Said::CouldNotStart`] it closes what is still open: [`EventBody::AskGone`] and [`TurnEnd::CutOff`].
+    /// The engine adds [`EventBody::RunEnded`] itself.
+    fn on_record(&mut self, at: Millis, said: &Said) -> Vec<Out>;
+    /// Like `on_record` for a keeper that is gone without a last record.
+    fn on_lost(&mut self) -> Vec<Out>;
+    fn history(&self) -> HistoryWay;
+    /// Whether the message is in the text of the agent's history file.
+    fn arrived(&self, history: &str, message: MessageId) -> Arrived;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The engine keeps plug-ins of different kinds side by side.
+    #[test]
+    fn a_plugin_can_be_boxed() { fn _takes(_: Box<dyn Plugin>) {} }
+}

@@ -1,0 +1,159 @@
+//! The state of a chat. It follows from the chat's events, and nothing else sets it.
+
+use crate::{event::*, ids::*};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatState {
+    /// Nothing was said yet.
+    #[default]
+    New,
+    YourTurn,
+    Working,
+    /// The agent waits for something that isn't the user.
+    Waiting,
+    Done,
+    /// Stopped early: by the user, an error, a limit or a crash.
+    Stopped,
+    Closed,
+}
+
+/// Feed it every event of a chat, in order; [`Status::state`] is the chat's state after the last one.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Status {
+    /// Whether an agent's program runs for this chat.
+    pub running: bool,
+    in_turn: bool,
+    closed: bool,
+    /// Open questions and approvals.
+    asks: BTreeSet<AskId>,
+    /// Messages of which nobody knows whether they arrived.
+    unclear: BTreeSet<MessageId>,
+    /// On their way to the agent, not taken up yet.
+    under_way: BTreeSet<MessageId>,
+    last_end: Option<(TurnEnd, Option<Need>)>,
+    could_not_start: bool,
+}
+
+impl Status {
+    pub fn of<'a>(events: impl IntoIterator<Item = &'a EventBody>) -> Self {
+        let mut s = Self::default();
+        events.into_iter().for_each(|e| s.apply(e));
+        s
+    }
+
+    pub fn apply(&mut self, e: &EventBody) {
+        use EventBody as E;
+        match e {
+            E::RunStarted { .. } => (self.running, self.could_not_start) = (true, false),
+            E::RunEnded { end, .. } => {
+                if self.in_turn { self.last_end = Some((TurnEnd::CutOff, None)); }
+                (self.running, self.in_turn) = (false, false);
+                self.could_not_start = matches!(end, RunEnd::CouldNotStart { .. });
+                self.asks.clear();
+                self.under_way.clear();
+            }
+            E::TurnStarted => (self.in_turn, self.last_end) = (true, None),
+            E::TurnEnded { end, need } => {
+                self.in_turn = false;
+                self.last_end = Some((end.clone(), need.clone()));
+                self.asks.clear();
+            }
+            E::MessageAdded { .. } | E::Reopened => self.closed = false,
+            E::MessageMoved { message, state } => {
+                self.unclear.remove(message);
+                self.under_way.remove(message);
+                match state {
+                    MessageState::Unclear => { self.unclear.insert(*message); }
+                    MessageState::Sent => { self.under_way.insert(*message); }
+                    _ => {}
+                }
+            }
+            E::Asked { ask } => { self.asks.insert(ask.id.clone()); }
+            E::AskAnswered { ask, .. } | E::AskGone { ask } => { self.asks.remove(ask); }
+            E::Closed => self.closed = true,
+            _ => {}
+        }
+    }
+
+    pub fn state(&self) -> ChatState {
+        // An open question is shown whatever else is true: a wrong guess may cost a look, never hide a question.
+        if !self.asks.is_empty() || !self.unclear.is_empty() { return ChatState::YourTurn; }
+        if self.closed { return ChatState::Closed; }
+        if self.in_turn || !self.under_way.is_empty() { return ChatState::Working; }
+        if self.could_not_start { return ChatState::Stopped; }
+        match &self.last_end {
+            None => ChatState::New,
+            Some((TurnEnd::Finished, need)) => match need {
+                Some(Need::Reply(_) | Need::Decision(_)) => ChatState::YourTurn,
+                Some(Need::Waiting(_)) => ChatState::Waiting,
+                Some(Need::Nothing) | None => ChatState::Done,
+            },
+            Some(_) => ChatState::Stopped,
+        }
+    }
+
+    pub fn in_turn(&self) -> bool { self.in_turn }
+    pub fn open_asks(&self) -> impl Iterator<Item = &AskId> { self.asks.iter() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ask(id: &str) -> EventBody {
+        EventBody::Asked { ask: Ask { id: id.into(), tool: None, title: "Run a command".into(), details: "echo hello".into(), what: AskWhat::Approval { options: vec![], deny_with_reason: true } } }
+    }
+    fn end(end: TurnEnd, need: Option<Need>) -> EventBody { EventBody::TurnEnded { end, need } }
+    fn after(e: &[EventBody]) -> ChatState { Status::of(e).state() }
+
+    #[test]
+    fn a_normal_turn() {
+        let m = MessageId::new();
+        let mut s = Status::default();
+        let mut step = |e: EventBody| { s.apply(&e); s.state() };
+        assert_eq!(step(EventBody::MessageAdded { message: m, text: "hi".into(), attachments: vec![] }), ChatState::New);
+        assert_eq!(step(EventBody::MessageMoved { message: m, state: MessageState::Sent }), ChatState::Working);
+        assert_eq!(step(EventBody::TurnStarted), ChatState::Working);
+        assert_eq!(step(EventBody::MessageMoved { message: m, state: MessageState::TakenUp }), ChatState::Working);
+        assert_eq!(step(ask("a")), ChatState::YourTurn);
+        assert_eq!(step(EventBody::AskAnswered { ask: "a".into(), answer: Answer::Skipped }), ChatState::Working);
+        assert_eq!(step(end(TurnEnd::Finished, None)), ChatState::Done);
+        assert_eq!(step(EventBody::Closed), ChatState::Closed);
+        assert_eq!(step(EventBody::Reopened), ChatState::Done);
+    }
+
+    #[test]
+    fn what_the_agent_needs_decides_after_a_finished_turn() {
+        for (need, want) in [(Need::Reply("which one".into()), ChatState::YourTurn), (Need::Decision("a or b".into()), ChatState::YourTurn), (Need::Waiting("a build".into()), ChatState::Waiting), (Need::Nothing, ChatState::Done)] {
+            assert_eq!(after(&[EventBody::TurnStarted, end(TurnEnd::Finished, Some(need))]), want);
+        }
+    }
+
+    #[test]
+    fn a_crash_takes_open_questions_with_it() {
+        let e = [EventBody::TurnStarted, ask("a"), EventBody::RunEnded { run: RunId::new(), end: RunEnd::Died { code: Some(1) } }];
+        assert_eq!(after(&e), ChatState::Stopped);
+        assert!(!Status::of(&e).running);
+    }
+
+    #[test]
+    fn an_unclear_message_asks_the_user_even_in_a_closed_chat() {
+        let (m, unclear) = (MessageId::new(), |m| EventBody::MessageMoved { message: m, state: MessageState::Unclear });
+        assert_eq!(after(&[unclear(m), EventBody::Closed]), ChatState::YourTurn);
+        assert_eq!(after(&[unclear(m), EventBody::MessageMoved { message: m, state: MessageState::Answered }, end(TurnEnd::Finished, None)]), ChatState::Done);
+    }
+
+    #[test]
+    fn an_agent_that_ends_between_turns_changes_nothing_you_see() {
+        let e = [EventBody::TurnStarted, end(TurnEnd::Finished, None), EventBody::RunEnded { run: RunId::new(), end: RunEnd::Asked }];
+        assert_eq!(after(&e), ChatState::Done);
+    }
+
+    #[test]
+    fn an_agent_that_does_not_start_is_stopped() {
+        assert_eq!(after(&[EventBody::RunEnded { run: RunId::new(), end: RunEnd::CouldNotStart { reason: "not found".into() } }]), ChatState::Stopped);
+    }
+}
