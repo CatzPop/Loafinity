@@ -54,6 +54,8 @@ fn home_of(user: u32) -> io::Result<Option<PathBuf>> {
         // SAFETY: `room` is as long as it says, and `found` leads to `entry` or nowhere. The text lies in `room`.
         match unsafe { libc::getpwuid_r(user, entry.as_mut_ptr(), room.as_mut_ptr(), room.len(), &mut found) } {
             0 if found.is_null() => return Ok(None),
+            // Other ways to say the same.
+            libc::ENOENT | libc::ESRCH => return Ok(None),
             0 => return Ok(Some(PathBuf::from(std::ffi::OsStr::from_bytes(unsafe { std::ffi::CStr::from_ptr((*found).pw_dir) }.to_bytes())))),
             libc::ERANGE if room.len() < 1 << 20 => room.resize(room.len() * 4, 0),
             libc::EINTR => {}
