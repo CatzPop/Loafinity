@@ -2,8 +2,10 @@
 
 use crate::{Error, Result, Store, Writer, line, n, search, u, word};
 use loaf_core::{Millis, event::*, ids::*};
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use rusqlite::{Connection, OptionalExtension, Row, params, types::ValueRef};
+use serde_json::Value;
 use uuid::Uuid;
+use zstd::stream::raw::{Decoder, InBuffer, Operation, OutBuffer};
 
 /// Longer than this as JSON, and an event is kept apart and compressed.
 const BIG: usize = 8 << 10;
@@ -44,6 +46,21 @@ impl Store {
             let (mut events, more) = page(c, "e.seq < ? ORDER BY e.seq DESC", chat, before_seq.map_or(i64::MAX, n), limit)?;
             events.reverse();
             Ok((events, more))
+        })
+    }
+
+    /// What this tool was given each time the chat's agents used it, and when, oldest first. Most events are passed over without being read, so
+    /// it is quick in a long chat too.
+    pub fn uses_of(&self, chat: ChatId, tool: &str) -> Result<Vec<(Millis, Value)>> {
+        self.look(|c| {
+            let mut find = c.prepare_cached(&format!("SELECT {EVENT} WHERE e.chat = ? AND (e.body IS NULL OR instr(e.body, ?) > 0) ORDER BY e.seq"))?;
+            let mut rows = find.query(params![chat.0.as_bytes(), format!("\"name\":{}", serde_json::to_string(tool)?)])?;
+            let (mut uses, mut open) = (vec![], Decoder::new()?);
+            while let Some(r) = rows.next()? {
+                if let ValueRef::Blob(big) = r.get_ref(8)? && !starts_a_tool(&mut open, big) { continue; }
+                if let EventBody::ToolStarted { name, input, .. } = event(r)?.0.body && name == tool { uses.push((u(r.get(3)?), input)); }
+            }
+            Ok(uses)
         })
     }
 }
@@ -186,6 +203,20 @@ pub(crate) fn event(r: &Row) -> Result<(Event, usize)> {
         body => body?,
     };
     Ok((Event { pos: u(pos), chat: ChatId(uuid(r, 1)?), seq: u(r.get(2)?), at: u(r.get(3)?), origin, body }, len))
+}
+
+/// Whether this compressed event may be a [`EventBody::ToolStarted`], from its first letters alone. `true` when they can't be read. `open`: one for
+/// all, because a new one for each takes longer than the rest.
+fn starts_a_tool(open: &mut Decoder, big: &[u8]) -> bool {
+    const BEGINS: &[u8] = br#"{"kind":"tool_started""#;
+    let mut first = [0; BEGINS.len()];
+    let (mut from, mut to) = (InBuffer::around(big), OutBuffer::around(&mut first[..]));
+    if open.reinit().is_err() { return true; }
+    while to.pos() < BEGINS.len() {
+        let before = (from.pos(), to.pos());
+        if open.run(&mut from, &mut to).is_err() || (from.pos(), to.pos()) == before { return true; }
+    }
+    first == BEGINS
 }
 
 const UNREADABLE: &str = "This part of the history can't be read.";

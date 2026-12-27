@@ -97,7 +97,9 @@ fn one_that_was_allowed_something_for_now_is_left_alone() {
     w.start_engine();
     std::thread::sleep(std::time::Duration::from_secs(4));
     assert!(w.line(&always).running, "{:#?}", w.history(&always));
-    w.loaf(&["close", &always]);
+    // The user may end it all the same, and is told.
+    assert_eq!(w.loaf(&["set", &always, "--add-folder", w.dir.path().join("agent").to_str().unwrap()])["kind"], "ok");
+    assert_eq!(count(&w.history(&always), |e| matches!(e, EventBody::Notice { level: NoticeLevel::Warning, text } if text.contains("only for this session"))), 1);
 }
 
 /// The agent has a helper from the start, as Claude has its tool servers. That one doesn't count, but what it starts during a turn does.
@@ -122,9 +124,18 @@ fn a_program_it_started_keeps_it() {
         w.kill_engine();
         w.start_engine();
     }
-    w.go("enough");
+    // Who ends it for a setting is told what ends with it.
+    let warned = || w.history(&chat).iter().filter_map(|e| match &e.body { EventBody::Notice { level: NoticeLevel::Warning, text } => Some(text.clone()), _ => None }).collect::<Vec<_>>();
+    assert_eq!(warned(), [""; 0]);
+    std::fs::remove_file(w.dir.path().join("agent/serve")).unwrap();
+    assert_eq!(w.loaf(&["set", &chat, "--add-folder", w.dir.path().join("agent").to_str().unwrap()])["kind"], "ok");
+    let told = warned();
+    assert!(told.len() == 1 && told[0].contains("a program it started ("), "{told:?}");
+    // The next one has a helper too. Without a message it never begins a turn, and still the helper is its own.
+    w.loaf(&["resume", &chat]);
+    assert!(w.line(&chat).running);
     rests(&w, &chat);
-    assert_eq!(w.line(&chat).state, ChatState::Done);
+    assert_eq!((w.line(&chat).state, warned().len()), (ChatState::Done, 1));
 }
 
 #[test]

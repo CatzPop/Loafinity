@@ -20,24 +20,23 @@ const TRY_AGAIN: Duration = Duration::from_secs(1);
 /// Longer, because the whole log is read again.
 const AFTER_NOT_SAVED: Duration = Duration::from_secs(5);
 const DAY: Millis = 24 * 60 * 60 * 1000;
-/// Tools of Claude that make it begin a turn by itself later, or go on without telling it as work in the background. Until when that may still come, 0: it
-/// doesn't. `before`: an earlier agent of the chat used it. By Claude's docs a new one takes up only what `CronCreate` planned, and what comes again and
-/// again ends after 30 days. The others last an hour at most, but while the PC sleeps no time passes for them.
-fn goes_on_until(name: &str, input: &Value, at: Millis, before: bool) -> Millis {
-    match name {
-        // Once, and maybe far ahead.
-        "CronCreate" if !matches!(input["recurring"], Value::Null | Value::Bool(true)) => Millis::MAX,
-        "CronCreate" => at.saturating_add(31 * DAY),
-        "ScheduleWakeup" | "Monitor" if !before => at.saturating_add(7 * DAY),
-        _ => 0,
-    }
+/// Claude's tool that plans turns for later. By its docs the next agent of a chat takes up what an earlier one planned.
+const PLANS: &str = "CronCreate";
+/// Until when such a turn may still come.
+fn planned_until(input: &Value, at: Millis) -> Millis {
+    // Again and again ends after 30 days. Once may be far ahead.
+    if matches!(input["recurring"], Value::Null | Value::Bool(true)) { at.saturating_add(31 * DAY) } else { Millis::MAX }
 }
+/// Tools of Claude that make it begin a turn by itself later, or go on without telling it as work in the background. That ends with the agent. They last an
+/// hour at most, but while the PC sleeps no time passes for them.
+const WAKES: [&str; 2] = ["ScheduleWakeup", "Monitor"];
 /// What the user allowed Claude with this line, an answer, that ends with this agent: a rule, and a way of working. The rest is in Claude's settings files.
-fn allows_only_here(line: &str) -> (bool, bool) {
+/// `now`: how the chat lets it work already. The next agent works like that too, and Claude doesn't tell of it again.
+fn allows_only_here(line: &str, now: Permissions) -> (bool, bool) {
     if !line.contains("updatedPermissions") { return (false, false); }
     let v: Value = serde_json::from_str(line).unwrap_or_default();
     let (mode, rules): (Vec<_>, Vec<_>) = v["response"]["response"]["updatedPermissions"].as_array().into_iter().flatten().partition(|p| p["type"] == "setMode");
-    (rules.iter().any(|p| !matches!(p["destination"].as_str(), Some("userSettings" | "projectSettings" | "localSettings"))), !mode.is_empty())
+    (rules.iter().any(|p| !matches!(p["destination"].as_str(), Some("userSettings" | "projectSettings" | "localSettings"))), mode.iter().any(|p| !(now == Permissions::EditsOk && p["mode"] == "acceptEdits")))
 }
 /// How long an agent gets to end by itself.
 const END_WITHIN_MS: u64 = 5000;
@@ -115,11 +114,14 @@ pub(crate) struct Run {
     tools: HashSet<ToolId>,
     /// Whether the last turn of this run left something undone: it is still going, was cut off, or waits for work in the background. `None`: there was none.
     undone: Option<bool>,
-    /// Until when something may come by itself, see `goes_on_until`. `looked_before`: what earlier runs of its chat planned is in it.
-    goes_on: Millis,
+    /// Until when something may come by itself: by `WAKES`, and by `PLANS`. `looked_before`: what earlier runs of its chat planned is in it.
+    wakes: Millis,
+    planned: Millis,
     looked_before: bool,
     /// The user allowed it something that the next run wouldn't know. A way of working is one only until Claude tells of it: then the chat keeps it.
     allowed_here: (bool, bool),
+    /// As the chat has them, so far as this run's log tells.
+    permissions: Permissions,
     /// Its program, and when it first began a turn and a tool.
     pid: u32,
     first_turn: Option<Millis>,
@@ -153,11 +155,11 @@ impl Run {
     /// `saved`: up to there its log is in the history already.
     pub fn new(chat: ChatId, (agent, talk): (AgentId, Talk), spec: RunSpec, log: PathBuf, pipe: String, program: Result<Program, String>, saved: u64) -> Self {
         let plugin = plugin_for(talk, spec.clone());
-        let file = log.with_extension("spec");
+        let (file, permissions) = (log.with_extension("spec"), spec.permissions);
         let start = Start { program, spec: KeeperSpec { run: spec.run, chat, launch: plugin.launch(), log, pipe }, file, fresh: saved == 0 };
         Self {
             chat, agent, talk, spec, start, plugin, link: 0, to: None, goal: None, open: false, lost: 0, at: 0, saved, shown: saved, ready: Readiness::No, was_ready: false, history_has: (HashSet::new(), false), looked_back: false, given_up: false, undelivered: vec![], passed_on: HashSet::new(), not_back: HashSet::new(), on_way: HashSet::new(), taken: HashSet::new(),
-            again: None, orders: vec![], answering: vec![], answered: vec![], resuming: vec![], closing: vec![], deleting: vec![], restarting: vec![], unanswered: vec![], fewer_unanswered: false, unread: false, had: vec![], records: vec![], extra: vec![], order: vec![], unfinished: vec![], tools: HashSet::new(), undone: None, goes_on: 0, looked_before: false, allowed_here: (false, false), pid: 0, first_turn: None, first_tool: None, last: 0, resting: false, quitting: false, told_to_end: false, ended: false, abilities: None, stir: false, timer: false,
+            again: None, orders: vec![], answering: vec![], answered: vec![], resuming: vec![], closing: vec![], deleting: vec![], restarting: vec![], unanswered: vec![], fewer_unanswered: false, unread: false, had: vec![], records: vec![], extra: vec![], order: vec![], unfinished: vec![], tools: HashSet::new(), undone: None, wakes: 0, planned: 0, looked_before: false, allowed_here: (false, false), permissions, pid: 0, first_turn: None, first_tool: None, last: 0, resting: false, quitting: false, told_to_end: false, ended: false, abilities: None, stir: false, timer: false,
         }
     }
 
@@ -240,7 +242,7 @@ impl Run {
         match &r.what {
             Said::Started { pid } => { self.pid = *pid; for l in self.plugin.opening() { self.deliver(l); } }
             Said::Out { id, line } => {
-                let new = if self.talk == Talk::Claude { allows_only_here(line) } else { (false, false) };
+                let new = if self.talk == Talk::Claude { allows_only_here(line, self.permissions) } else { (false, false) };
                 self.allowed_here = (self.allowed_here.0 || new.0, self.allowed_here.1 || new.1);
                 self.passed_on.insert(id.clone());
                 self.arrived(id, true);
@@ -314,7 +316,8 @@ impl Run {
             EventBody::ToolStarted { tool, name, input, .. } => {
                 self.tools.insert(tool.clone());
                 self.first_tool.get_or_insert(at);
-                self.goes_on = self.goes_on.max(goes_on_until(name, input, at, false));
+                if name == PLANS { self.planned = self.planned.max(planned_until(input, at)); }
+                if WAKES.contains(&name.as_str()) { self.wakes = self.wakes.max(at.saturating_add(7 * DAY)); }
             }
             EventBody::ToolEnded { tool, .. } => { self.tools.remove(tool); }
             EventBody::MessageMoved { message, state } => {
@@ -326,7 +329,7 @@ impl Run {
         }
         match e {
             EventBody::TurnStarted => { self.first_turn.get_or_insert(at); self.undone = Some(true); }
-            EventBody::SettingChanged { setting: Setting::Permissions(_) } => self.allowed_here.1 = false,
+            EventBody::SettingChanged { setting: Setting::Permissions(p) } => (self.permissions, self.allowed_here.1) = (*p, false),
             EventBody::TurnEnded { end, need } => self.undone = Some(*end == TurnEnd::CutOff || matches!(need, Some(Need::Waiting(_)))),
             _ => {}
         }
@@ -367,8 +370,8 @@ impl Run {
         self.closing.iter().chain(self.restarting.iter().map(|r| &r.0)).map(|c| (*c, Ok(Reply::Ok))).chain(orders).chain(self.had.iter().cloned()).collect()
     }
     /// It ended by itself while it had nothing to do, so a message that still waits may start the next one. Not if it never worked on anything:
-    /// the next one might end the same way, and so on for good.
-    pub fn may_go_on(&self) -> bool { self.undone == Some(false) && self.taken.is_empty() && self.closing.is_empty() && self.deleting.is_empty() && !self.given_up && !self.quitting }
+    /// the next one might end the same way, and so on for good. One that was ended because it was idle did nothing wrong.
+    pub fn may_go_on(&self) -> bool { (self.undone == Some(false) || self.undone.is_none() && self.resting) && self.taken.is_empty() && self.closing.is_empty() && self.deleting.is_empty() && !self.given_up && !self.quitting }
     /// It has ended: what became of a message that was sent to it. `None`: only the next run can tell, from what the agent says while it opens
     /// the chat again.
     fn fate(&self, m: MessageId) -> Option<MessageState> {
@@ -429,8 +432,23 @@ impl Run {
     fn quiet(&self, since: Millis) -> bool {
         // One that only opened its chat again has nothing to do either.
         let done = self.undone == Some(false) || self.undone.is_none() && self.spec.resume.is_some();
-        self.open && !self.ended && !self.given_up && !self.ending() && self.last < since && self.idle() && done && self.goes_on < since && self.allowed_here == (false, false) && self.tools.is_empty()
+        self.open && !self.ended && !self.given_up && !self.ending() && self.last < since && self.idle() && done && self.wakes.max(self.planned) < since && self.allowed_here == (false, false) && self.tools.is_empty()
             && self.undelivered.is_empty() && self.not_back.is_empty() && self.unanswered.is_empty() && self.answering.is_empty() && self.resuming.is_empty() && self.again.as_ref().is_some_and(VecDeque::is_empty)
+    }
+    /// A program it seems to have started for the user, that ends with it. An error: it can't be told.
+    fn left_running(&self) -> std::io::Result<Option<String>> {
+        // Without a turn nobody asked it for anything yet: what it started is its own.
+        loaf_keeper::left_running(self.spec.run, self.pid, self.first_turn.or_else(|| self.undone.is_none().then(now)), self.first_tool)
+    }
+    /// What is lost when it is ended now and its chat goes on with another one, in words for the user.
+    pub fn lost_with_it(&self) -> Option<String> {
+        let program = self.left_running().unwrap_or_else(|e| { tracing::debug!(run = %self.spec.run, "whether a program ends with it can't be told: {e}"); None });
+        let lost: Vec<_> = [
+            program.map(|p| format!("a program it started ({p}) ends too")),
+            (self.allowed_here != (false, false)).then(|| "it asks again for what you allowed only for this session".into()),
+            (self.wakes >= now()).then(|| "if it was to wake up by itself soon, it doesn't".into()),
+        ].into_iter().flatten().collect();
+        (!lost.is_empty()).then(|| format!("The agent is started again for a setting: {}.", lost.join("; ")))
     }
     /// Nothing is on its way to it, as far as this run knows.
     pub fn idle(&self) -> bool { self.ready == Readiness::ForTurn && self.on_way.is_empty() && self.taken.is_empty() && self.orders.is_empty() }
@@ -545,17 +563,12 @@ impl Heart {
         if c.session.is_none() || busy(&c.status) { return Ok(false); }
         for state in [MessageState::Waiting, MessageState::Sent] { if self.store.messages(state)?.iter().any(|m| m.chat == chat) { return Ok(false); } }
         // Claude may take up again what an earlier run of the chat planned. Looked at once per run.
-        let (mut until, mut before, mut more) = (0, None, resumed && !looked);
-        while more {
-            let (events, older) = self.store.history(chat, before, 1000)?;
-            until = events.iter().filter_map(|e| match &e.body { EventBody::ToolStarted { name, input, .. } => Some(goes_on_until(name, input, e.at, true)), _ => None }).fold(until, Millis::max);
-            (before, more) = (events.first().map(|e| e.seq), older && !events.is_empty());
-        }
+        let planned = if resumed && !looked { self.store.uses_of(chat, PLANS)?.iter().map(|(at, input)| planned_until(input, *at)).max() } else { None };
         let Some(run) = self.runs.get_mut(&id) else { return Ok(false) };
-        (run.goes_on, run.looked_before) = (run.goes_on.max(until), true);
-        if run.goes_on >= since { return Ok(false); }
+        (run.planned, run.looked_before) = (run.planned.max(planned.unwrap_or(0)), true);
+        if run.planned >= since { return Ok(false); }
         // Last, because it asks Windows. One that isn't known of may be there: then the agent stays.
-        match loaf_keeper::left_running(id, run.pid, run.first_turn, run.first_tool) {
+        match run.left_running() {
             Ok(left) => Ok(left.inspect(|p| tracing::debug!(run = %id, "not ended, {p} still runs")).is_none()),
             Err(e) => { tracing::debug!(run = %id, "not ended, its programs can't be told: {e}"); Ok(false) }
         }
@@ -846,6 +859,23 @@ mod tests {
             assert!(!r.ending_for_somebody() && r.resting() == told);
             if !told { r.hear(Says::Up(to)); }
             assert_eq!(keeper.try_recv().is_ok(), told);
+        }
+    }
+
+    /// Two edits asked at once, and both answered with "always all edits". Claude tells of its new way of working only once.
+    #[test]
+    fn a_way_of_working_the_chat_has_already_is_nothing_that_ends_with_the_agent() {
+        let agent = Launch { program: "agent".into(), args: vec![], env: Default::default(), cwd: "C:/work".into() };
+        let spec = RunSpec { run: RunId::new(), agent, resume: None, new_session: SessionId("s".into()), folders: vec![], model: None, effort: None, permissions: Permissions::default(), note: None, home: "C:/home".into() };
+        let mut r = Run::new(ChatId::new(), ("a".into(), Talk::Claude), spec, "x.log".into(), "p".into(), Err("none".into()), 0);
+        let always = |mode: &str| serde_json::json!({ "type": "control_response", "response": { "subtype": "success", "request_id": "q", "response": { "behavior": "allow", "updatedPermissions": [{ "type": "setMode", "mode": mode, "destination": "session" }] } } });
+        let tells = serde_json::json!({ "type": "system", "subtype": "status", "status": null, "permissionMode": "acceptEdits" });
+        let mut pos = 0;
+        for (line, out, only_here) in [(always("acceptEdits"), true, true), (tells, false, false), (always("acceptEdits"), true, false), (always("something new"), true, true)] {
+            pos += 1;
+            let line = line.to_string();
+            r.record(Record { pos, at: 1, what: if out { Said::Out { id: format!("answer:{pos}").as_str().into(), line } } else { Said::In { line, cut: false } } });
+            assert_eq!(r.allowed_here, (false, only_here), "after record {pos}");
         }
     }
 

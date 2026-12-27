@@ -2,13 +2,19 @@
 
 mod common;
 use common::*;
+use loaf_core::event::*;
 use loaf_store::*;
-use std::time::{Duration, Instant};
+use serde_json::json;
+use std::{sync::Mutex, time::{Duration, Instant}};
+
+/// One at a time, or they measure each other.
+static ALONE: Mutex<()> = Mutex::new(());
 
 const WORDS: [&str; 40] = ["the", "file", "and", "test", "error", "in", "to", "of", "a", "build", "function", "change", "line", "window", "engine", "chat", "message", "position", "saved", "read", "write", "agent", "tokens", "because", "should", "when", "it", "is", "not", "with", "for", "database", "search", "plan", "review", "commit", "branch", "Café", "path_name", "result"];
 
 #[test]
 fn a_search_through_100_000_messages() {
+    let _alone = ALONE.lock();
     let dir = tempfile::tempdir().unwrap();
     let mut s = Store::open(dir.path().join(FILE)).unwrap();
     let chats: Vec<_> = (0..100).map(|_| chat(&mut s)).collect();
@@ -43,4 +49,39 @@ fn a_search_through_100_000_messages() {
         println!("{best:>12.1?}  {what}{}", if chat.is_some() { "  (in one chat)" } else { "" });
         assert!(best < Duration::from_millis(200), "{what} took {best:?}");
     }
+}
+
+/// The engine looks once per agent for what an earlier one of a chat planned, and everything else waits for that.
+#[test]
+fn the_uses_of_one_tool_in_a_chat_of_100_000_events() {
+    let _alone = ALONE.lock();
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Store::open(dir.path().join(FILE)).unwrap();
+    let c = chat(&mut s);
+    let started = |name: &str, i: u64| EventBody::ToolStarted { tool: format!("t{i}").as_str().into(), name: name.into(), what: ToolKind::Other, title: "x".into(), input: json!({ "command": "a command as they are ".repeat(10) }) };
+    let ended = |i: u64, big: bool| {
+        let output = (0..if big { 700 } else { 10 }).map(|n| format!("{:x} {}\n", (i * 1000 + n).wrapping_mul(6364136223846793005), WORDS[(n % 40) as usize])).collect();
+        EventBody::ToolEnded { tool: format!("t{i}").as_str().into(), ok: true, output, files: vec![] }
+    };
+    for i in 0..100u64 {
+        s.write(|w| w.add_events(c, i, (i * 500..i * 500 + 500).flat_map(|n| [started(if n == 77 { "CronCreate" } else { "Bash" }, n), ended(n, n % 10 == 0)]).collect())).unwrap();
+    }
+    println!("{} MB", std::fs::metadata(s.file()).unwrap().len() >> 20);
+    let from = Instant::now();
+    let (mut before, mut more, mut found) = (None, true, 0);
+    while more {
+        let (events, older) = s.history(c, before, 1000).unwrap();
+        found += events.iter().filter(|e| matches!(&e.body, EventBody::ToolStarted { name, .. } if name == "CronCreate")).count();
+        (before, more) = (events.first().map(|e| e.seq), older && !events.is_empty());
+    }
+    assert_eq!(found, 1);
+    println!("the whole history: {:?}", from.elapsed());
+    let mut best = Duration::MAX;
+    for _ in 0..4 {
+        let from = Instant::now();
+        assert_eq!(s.uses_of(c, "CronCreate").unwrap().len(), 1);
+        best = best.min(from.elapsed());
+    }
+    println!("the uses of one tool: {best:?}");
+    assert!(best < Duration::from_millis(500), "it took {best:?}");
 }

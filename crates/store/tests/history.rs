@@ -104,6 +104,21 @@ fn reading_on_and_scrolling_back() {
 }
 
 #[test]
+fn the_uses_of_one_tool_also_the_big_ones() {
+    let (_dir, mut s) = store();
+    let (a, b) = (chat(&mut s), chat(&mut s));
+    let used = |name: &str, input| EventBody::ToolStarted { tool: "t".into(), name: name.into(), what: ToolKind::Other, title: "x".into(), input };
+    let big = json!({ "prompt": "do it again\n".repeat(20_000) });
+    s.write(|w| {
+        w.add_events(a, 1, vec![used("Plan", json!({ "n": 1 })), used("Plans", json!({})), used("Other", json!({ "name": "Plan" })), text("\"name\":\"Plan\""), text("x".repeat(20_000))])?;
+        w.add_events(b, 2, vec![used("Plan", json!({}))])?;
+        w.add_events(a, 3, vec![used("Plan", big.clone()), used("Other", big.clone())])
+    }).unwrap();
+    assert_eq!(s.uses_of(a, "Plan").unwrap(), [(1, json!({ "n": 1 })), (3, big)]);
+    assert_eq!(s.uses_of(a, "Pla").unwrap(), []);
+}
+
+#[test]
 fn a_page_ends_early_before_it_gets_too_big_to_send() {
     let (_dir, mut s) = store();
     let c = chat(&mut s);

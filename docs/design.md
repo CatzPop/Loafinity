@@ -134,3 +134,10 @@ OpenCode). With "send now" the user can choose to break into the turn where the 
 - For Windows, Mac and Linux (the user, 2026-12-27); Windows first. What differs per system stays in small files of its own, in `pipe` and `keeper`.
 - **Claude's suggestion, for the user to confirm:** to save memory, an agent that has been idle for 30 minutes is ended and resumed with the
   next message. Never while it has work running in the background, or when the agent can't tell. Its chat stays as it was.
+  Any doubt keeps it. What else keeps an agent, as built (`quiet` and `may_rest` in `crates/engine/src/runs.rs`):
+  - A turn that was cut off, an open question, or a message, setting or answer still on its way.
+  - A program it started for the user that still runs, like a server or a game. Its own helpers don't count: what began before its first turn.
+  - Something the user allowed for this session only: the next agent would ask again.
+  - Something it planned: a wake-up or a watch for 7 days, a plan that repeats for 31 days, a plan for one time for good.
+- **Decided (step 41):** a setting that needs a new start (folders; in Grok also permissions) ends an idle agent also when one of the last three
+  keeps it, because the user asked for the setting. The chat then shows a warning that names what was lost. Refusing it would leave the user no way.

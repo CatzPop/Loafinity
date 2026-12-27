@@ -295,6 +295,11 @@ impl Heart {
         if !idle || self.waits(chat)? { return Err(failed("the agent is working, and can take this only between two turns")); }
         // It would begin again without knowing what was said.
         if !self.store.agent(&l.agent)?.is_some_and(|a| a.abilities.resume) { return Err(Problem::CannotDo); }
+        // The user wants the setting, so it isn't refused. But what ends with the agent is said, and that is saved first.
+        if let Some(text) = self.run_of(chat).and_then(|r| r.lost_with_it()) {
+            let events = self.store.write(|w| w.add_events(chat, now(), vec![EventBody::Notice { level: NoticeLevel::Warning, text }]))?;
+            self.saved(chat, events);
+        }
         if let Some(r) = self.run_of(chat) { r.restart(id, setting); }
         Ok(false)
     }

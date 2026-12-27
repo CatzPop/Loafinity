@@ -615,6 +615,40 @@ async fn a_message_that_may_go_out_again_is_not_at_rest_and_not_stopped() {
 }
 
 /// The agent is idle and was told to end, and hasn't yet.
+/// It had no turn, so its end alone doesn't say that it did what it was started for.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_while_an_agent_ends_that_only_opened_its_chat_again_starts_the_next_one() {
+    let mut w = World::asleep(Talk::Claude, json!({}));
+    w.env.push(("LOAF_IDLE".into(), "1".into()));
+    let (chat, before, first) = w.half_started(&w.setup(), "one", true);
+    let run = RunId::new();
+    let mut store = w.store();
+    let old = store.run(before).unwrap().unwrap();
+    let spec = loaf_core::plugin::RunSpec { run, resume: Some("s1".into()), ..old.spec };
+    store.write(|s| {
+        s.add_events(chat, 2, vec![EventBody::SessionKnown { session: "s1".into(), agent_version: None }, EventBody::MessageMoved { message: first, state: MessageState::Answered }, EventBody::RunEnded { run: before, end: RunEnd::Asked }])?;
+        s.add_run(chat, &spec, &w.runs().join(format!("{run}.log")), &format!("loaf-keeper-{run}"), 3)?;
+        s.add_events(chat, 3, vec![EventBody::RunStarted { run, resumed: true }])
+    }).unwrap();
+    drop(store);
+    let mut l = loaf_pipe::Listener::bind(&format!("loaf-keeper-{run}")).unwrap();
+    let name: Vec<u16> = format!("loaf-agent-{run}\0").encode_utf16().collect();
+    let _job = unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(CreateJobObjectW(std::ptr::null(), name.as_ptr())) };
+    w.start_engine();
+    let (mut r, mut to, _) = engine(&mut l).await;
+    begins(&mut to, run, chat).await;
+    assert!(matches!(next(&mut r).await, ToKeeper::End { .. }));
+    let name = chat.to_string();
+    assert_eq!(w.loaf(&["send", &name, "two"])["kind"], "accepted");
+    to.send(&record(4, Said::Ended { code: Some(0), asked: true })).await.unwrap();
+    wait_for("the end is saved", || w.history(&name).iter().any(|e| matches!(e.body, EventBody::RunEnded { run: r, .. } if r == run)));
+    let all = w.history(&name);
+    let end = all.iter().position(|e| matches!(e.body, EventBody::RunEnded { run: r, .. } if r == run)).unwrap();
+    // The next one ends soon too, because the fake agent knows no chat "s1".
+    assert!(matches!(all[end + 1].body, EventBody::RunStarted { resumed: true, .. }), "{all:#?}");
+    w.loaf(&["close", &name]);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn what_comes_while_an_idle_agent_ends_goes_to_the_next_one() {
     for resume in [false, true] {
