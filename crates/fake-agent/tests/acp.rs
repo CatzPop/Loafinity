@@ -194,3 +194,17 @@ fn sign_in_wrong_chats_and_strange_questions() {
     let i = c.prompt("m2", "fail");
     assert_eq!(c.answer(i)["error"]["message"], "out of order");
 }
+
+/// ACP has no line for the end of a text, so its last piece is all a client can go by.
+#[test]
+fn deaf_from_its_last_piece_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = Chat::new(dir.path(), &json!({ "every_ms": 50, "turns": [{ "do": [{ "text": "bye" }, { "hang": "deaf" }] }] }));
+    c.prompt("p1", "go");
+    c.a.until("its last word", |v| v["params"]["update"]["sessionUpdate"] == "agent_message_chunk");
+    c.cancel();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert!(c.a.runs());
+    c.a.kill();
+    assert!(!serde_json::to_string(&got(dir.path())).unwrap().contains(r#""what":"stop""#));
+}

@@ -13,7 +13,7 @@ pub enum Dialect { Claude, Acp }
 pub struct Script {
     /// The first one whose `when` is in the message plays. None fits: the agent says `You said: <the message>`.
     pub turns: Vec<Turn>,
-    /// A pause after each piece of text.
+    /// A pause before each piece of text.
     pub every_ms: u64,
     /// A message during a turn. Left out: what the real one does (Claude joins, Grok lines up, other ACP agents refuse).
     pub busy: Option<Busy>,

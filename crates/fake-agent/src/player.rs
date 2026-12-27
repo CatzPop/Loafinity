@@ -191,24 +191,25 @@ impl<T: Talk> Player<T> {
 
     fn fill(&self, text: &str) -> String { text.replace("{id}", self.now.id.as_deref().unwrap_or("")).replace("{text}", &self.now.text) }
 
+    /// It listens before each piece and not after the last one: the next step does that, if it isn't a deaf one.
     fn say(&mut self, kind: Kind, text: &str) -> Result<(), Cut> {
-        for piece in text.split_inclusive(char::is_whitespace) { self.talk.piece(kind, piece); self.wait(self.script.every_ms)?; }
+        for piece in text.split_inclusive(char::is_whitespace) { self.wait(self.script.every_ms)?; self.talk.piece(kind, piece); }
         Ok(())
     }
 
     fn steps(&mut self, steps: &[Step]) -> Result<(), Cut> { for s in steps { self.step(s)? } Ok(()) }
 
     fn step(&mut self, step: &Step) -> Result<(), Cut> {
-        // What came in before this step counts before it. Not for a deaf one: a stop sent on seeing its last block would sometimes still be heard.
+        // What came in before this step counts before it. Not for a deaf one: a stop sent on seeing its last word would sometimes still be heard.
         if !matches!(step, Step::Hang(Hang::Deaf)) { self.wait(0)?; }
         match step {
             Step::Text(t) => { self.say(Kind::Text, &self.fill(t))?; self.talk.end_block(); }
             Step::HalfText(t) => self.say(Kind::Text, &self.fill(t))?,
             Step::Think(t) => { self.say(Kind::Thinking, &self.fill(t))?; self.talk.end_block(); }
             Step::Count(c) => for n in c.from..=c.to {
+                self.wait(self.script.every_ms)?;
                 let last = n == c.to || c.per_block.is_some_and(|b| (n - c.from + 1).is_multiple_of(b));
                 self.talk.piece(Kind::Text, &if last { n.to_string() } else { format!("{n}\n") });
-                self.wait(self.script.every_ms)?;
                 if last { self.talk.end_block(); }
             },
             Step::Tool(t) => return self.tool(t),

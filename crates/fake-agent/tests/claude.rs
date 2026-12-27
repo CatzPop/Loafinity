@@ -282,6 +282,22 @@ fn a_hanging_agent() {
     assert_eq!(serde_json::to_string(&got(dir.path())).unwrap().matches(r#""what":"stop""#).count(), 1);
 }
 
+/// Who has seen the last piece before it turns deaf can rely on it, also when no whole block comes.
+#[test]
+fn deaf_from_its_last_piece_on() {
+    for word in ["half_text", "text", "think", "count"] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = start(dir.path(), &json!({ "every_ms": 50, "turns": [{ "do": [{ word: if word == "count" { json!({ "to": 1 }) } else { json!("1") } }, { "hang": "deaf" }] }] }), false);
+        say(&mut a, "m1", "go");
+        a.until("its last piece", |v| v["event"]["type"] == "content_block_delta");
+        stop(&mut a);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(a.runs());
+        a.kill();
+        assert!(!serde_json::to_string(&got(dir.path())).unwrap().contains(r#""what":"stop""#), "{word}");
+    }
+}
+
 #[test]
 fn chats_that_dont_start() {
     let dir = tempfile::tempdir().unwrap();
