@@ -247,6 +247,17 @@ fn a_question_comes_back_when_claude_refuses_the_stop() {
     assert!(p.compose(&answer(&ask, choice("allow", None))).is_ok());
 }
 
+/// The answer had to wait for a full disk, and the stop went past it.
+#[test]
+fn an_answer_behind_the_stop_counts_when_claude_refuses_the_stop() {
+    let mut p = in_turn();
+    let ask = ask_id(&hear(&mut p, may_i("r1", "Bash", json!({ "command": "ls" }))));
+    let line = p.compose(&answer(&ask, choice("allow", None))).unwrap().remove(0);
+    let stop = tell(&mut p, &ToAgent::Stop { command: cmd() }).0;
+    assert_eq!(short(&p.on_record(0, &Said::Out { id: line.id, line: line.line })), ["answered allow"]);
+    assert_eq!(short(&hear(&mut p, json!({ "type": "control_response", "response": { "subtype": "error", "request_id": stop["request_id"], "error": "no" } }))), ["notice Warning"], "it is asked again, and no answer would arrive");
+}
+
 /// The keeper ignores a line id it has passed on, so a message that goes again needs another one: the same one each time it is asked for.
 #[test]
 fn a_dropped_message_can_go_again_in_the_same_run() {

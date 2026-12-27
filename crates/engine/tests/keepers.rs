@@ -296,6 +296,35 @@ async fn an_answer_behind_two_stops_of_which_one_did_not_arrive() {
     assert_eq!(deliver(&mut r).await.0.0, "answer:q1");
 }
 
+/// Claude has read it, and its turn hasn't begun yet.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_that_has_read_a_message_is_not_idle_until_it_drops_it() {
+    let mut w = World::asleep(Talk::Claude, json!({}));
+    let (chat, run, first) = w.half_started(&w.setup(), "one", false);
+    let mut l = loaf_pipe::Listener::bind(&format!("loaf-keeper-{run}")).unwrap();
+    w.start_engine();
+    let (mut r, mut to, _) = engine(&mut l).await;
+    begins(&mut to, run, chat).await;
+    deliver(&mut r).await;
+    play(&mut to, one_turn(first)).await;
+    let mut s = Screen::new(&w, vec![]).await;
+    let send = |text: &str, when| Command::Send { chat, text: text.into(), attachments: vec![], when };
+    s.ask(send("two", When::Soon)).await.unwrap();
+    let (id, line) = deliver(&mut r).await;
+    let second = id.0.strip_prefix("message:").unwrap().to_string();
+    play(&mut to, [record(8, Said::Out { id, line }), says(9, json!({ "type": "user", "uuid": second, "isReplay": true, "message": { "role": "user", "content": "two" } }))]).await;
+    let name = chat.to_string();
+    let is = |state| w.history(&name).iter().any(|e| matches!(e.body, EventBody::MessageMoved { message, state: s } if s == state && message.to_string() == second));
+    wait_for("it is read", || is(MessageState::TakenUp));
+    let no = s.ask(Command::Set { chat, setting: Setting::Folders(vec!["C:/more".into()]) }).await;
+    assert!(matches!(&no, Err(Problem::Failed { text }) if text.contains("is working")), "its agent is ended, and the message is lost: {no:?}");
+    let Ok(Reply::Accepted { message: third }) = s.ask(send("three", When::After)).await else { panic!() };
+    assert!(tokio::time::timeout(Duration::from_millis(500), r.next::<ToKeeper>()).await.is_err(), "the third one goes into the turn of the second");
+    play(&mut to, [says(10, json!({ "type": "command_lifecycle", "command_uuid": second, "state": "cancelled" }))]).await;
+    assert_eq!(deliver(&mut r).await.0.0, format!("message:{third}"));
+    assert!(is(MessageState::Unclear));
+}
+
 /// Else who watches right after the stop finds the question still open, and leaves.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stop_is_done_when_its_question_is_gone() {

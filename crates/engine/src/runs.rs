@@ -52,8 +52,8 @@ pub(crate) struct Run {
     not_back: HashSet<LineId>,
     /// Messages the agent was given and hasn't taken up. One for after the turn waits for them: they may be a turn that is about to begin.
     on_way: HashSet<MessageId>,
-    /// Messages the agent has read and not answered yet, also before their turn begins. Only for its end: nothing waits for them, because it was
-    /// never seen whether Claude says what became of one that is stopped before its turn.
+    /// Messages the agent has read and not answered yet, also before their turn begins: it is not idle then. One that Claude drops before its
+    /// turn is told as `Unclear`. Should it ever say nothing, the end of the next turn clears it.
     taken: HashSet<MessageId>,
     /// After a restart: what was sent, but maybe never got to the keeper. `None`: not looked up yet.
     again: Option<VecDeque<MessageId>>,
@@ -269,7 +269,7 @@ impl Run {
             EventBody::ToolEnded { tool, .. } => { self.tools.remove(tool); }
             EventBody::MessageMoved { message, state } => {
                 self.stir |= self.on_way.remove(message);
-                if *state == MessageState::TakenUp { self.taken.insert(*message); } else { self.taken.remove(message); }
+                if *state == MessageState::TakenUp { self.taken.insert(*message); } else { self.stir |= self.taken.remove(message); }
             }
             EventBody::TurnEnded { end: TurnEnd::Failed { .. }, .. } if !self.was_ready && !self.ended && !self.given_up => { self.given_up = true; self.end(); }
             _ => {}
@@ -330,7 +330,7 @@ impl Run {
     /// Somebody asked for its end, so it takes no more messages.
     pub fn ending(&self) -> bool { !(self.closing.is_empty() && self.deleting.is_empty() && self.restarting.is_empty()) }
     /// Nothing is on its way to it, as far as this run knows.
-    pub fn idle(&self) -> bool { self.ready == Readiness::ForTurn && self.on_way.is_empty() && self.orders.is_empty() }
+    pub fn idle(&self) -> bool { self.ready == Readiness::ForTurn && self.on_way.is_empty() && self.taken.is_empty() && self.orders.is_empty() }
     /// The first answer that isn't behind a stop: that may take the question away.
     fn next_answer(&self) -> Option<usize> { self.orders.iter().take_while(|o| !matches!(o.1, ToAgent::Stop { .. })).position(|o| matches!(o.1, ToAgent::Answer { .. })) }
     pub fn needs_new_start(&self, command: CommandId, setting: &Setting) -> bool {
@@ -584,7 +584,7 @@ impl Heart {
 
             let ready = run.ready;
             if ready == Readiness::No { return Ok(()); }
-            let after = ready == Readiness::ForTurn && run.on_way.is_empty();
+            let after = ready == Readiness::ForTurn && run.on_way.is_empty() && run.taken.is_empty();
             let Some(m) = self.store.messages(MessageState::Waiting)?.into_iter().find(|m| m.chat == chat && (m.when != When::After || after)) else { return Ok(()) };
             let moved = |state| EventBody::MessageMoved { message: m.id, state };
             let (events, lines) = match lines_for(&self.store, &*run.plugin, &m)? {

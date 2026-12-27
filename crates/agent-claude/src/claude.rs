@@ -184,8 +184,11 @@ impl Claude {
                 self.requests.insert(id.into(), v["request"].clone());
             },
             Some("control_response") => {
-                let Some(at) = self.asks.iter().position(|a| v["response"]["request_id"] == a.request.as_str()) else { return };
-                let a = self.asks.remove(at);
+                // Also behind a stop: Claude has its answer now, whatever comes of the stop.
+                let to = |a: &OpenAsk| v["response"]["request_id"] == a.request.as_str();
+                let list = if self.asks.iter().any(to) { &mut self.asks } else { &mut self.stopped };
+                let Some(at) = list.iter().position(to) else { return };
+                let a = list.remove(at);
                 event(out, EventBody::AskAnswered { answer: answer_in(&v["response"]["response"], &a.ask.what), ask: a.ask.id });
             }
             _ => {}
