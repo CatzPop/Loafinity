@@ -1,33 +1,38 @@
 //! Ends the parts by force at random moments and counts what is left: what was sent, what the agent got, what the history holds.
 //!
 //! - `world`: an engine with one chat, and what can be seen of it from outside. `procs`: ending and freezing its programs.
-//! - Here: the runs side by side, and the plan of a run, which follows from its number.
-//!
-//! Not there yet: `--now`, stop, take-back, a no, and playing the logs again (board).
+//! - `check`: whether what is left at the end of a run is right.
+//! - Here: the runs side by side, the plan of a run, which follows from its number, and playing it.
 
+mod check;
 pub mod procs;
 pub mod world;
 
 use anyhow::{Context, Result, ensure};
-use loaf_core::{event::*, status::ChatState};
-use loaf_fake_agent::tally::{self, What};
+use check::{added, cut_off, state};
+use loaf_core::{Millis, command::When, event::*, status::ChatState};
+use procs::Proc;
 use rand::{RngExt, SeedableRng, rngs::StdRng};
-use std::{collections::{BTreeMap, VecDeque}, fmt, path::Path, sync::Mutex, time::Duration};
+use std::{collections::{BTreeMap, VecDeque}, fmt, path::Path, sync::Mutex, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
 use world::World;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Agent { Claude, Acp, Grok }
 
 #[derive(Default)]
-pub struct Report { pub runs: usize, pub sent: usize, /** How often which program was ended at which spot. */ pub ended: BTreeMap<(Spot, Victim), usize>, pub failed: Vec<(u64, String)> }
+pub struct Report { pub runs: usize, pub sent: usize, /** How often which program was really ended at which spot. */ pub ended: BTreeMap<(Spot, Victim), usize>, /** How far the message was when that happened at random. */ pub reached: BTreeMap<Reached, usize>, pub failed: Vec<(u64, String)> }
 impl Report {
     /// What never came up. In a big run nothing may be missing.
-    pub fn missing(&self) -> Vec<(Spot, Victim)> { SPOTS.into_iter().flat_map(|s| s.victims().iter().map(move |v| (s, *v))).filter(|k| !self.ended.contains_key(k)).collect() }
+    pub fn missing(&self) -> Vec<String> {
+        let spots = SPOTS.into_iter().flat_map(|s| s.victims().iter().map(move |v| (s, *v))).filter(|k| !self.ended.contains_key(k)).map(|k| format!("{k:?}"));
+        spots.chain(STEPS.into_iter().filter(|r| !self.reached.contains_key(r)).map(|r| format!("{r:?}"))).collect()
+    }
 }
 impl fmt::Display for Report {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{} runs, {} messages, {} failed", self.runs, self.sent, self.failed.len())?;
         self.ended.iter().try_for_each(|((spot, victim), n)| write!(f, "\n{n:5} x {spot:?}: {victim:?}"))?;
+        self.reached.iter().try_for_each(|(r, n)| write!(f, "\n{n:5} x a message was {r:?}"))?;
         self.failed.iter().try_for_each(|(seed, why)| write!(f, "\nrun {seed}: {why}"))
     }
 }
@@ -40,7 +45,14 @@ pub fn run(programs: &Path, seeds: Vec<u64>, jobs: usize) -> Report {
             let r = one(programs, seed);
             let mut all = report.lock().unwrap();
             all.runs += 1;
-            match r { Ok((n, ended)) => { all.sent += n; for k in ended { *all.ended.entry(k).or_default() += 1; } } Err(e) => all.failed.push((seed, format!("{e:#}"))) }
+            match r {
+                Ok(d) => {
+                    all.sent += d.accepted.len() + d.unsure.len();
+                    for k in d.ended { *all.ended.entry(k).or_default() += 1; }
+                    for k in d.reached { *all.reached.entry(k).or_default() += 1; }
+                }
+                Err(e) => all.failed.push((seed, format!("{e:#}"))),
+            }
         });
     });
     report.into_inner().unwrap()
@@ -48,122 +60,220 @@ pub fn run(programs: &Path, seeds: Vec<u64>, jobs: usize) -> Report {
 
 /// Who is ended by force.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Victim { Engine, Keeper, Agent, EngineAndKeeper, EngineAndAgent, /** The `loaf` that sends. */ Loaf }
+pub enum Victim { Engine, Keeper, Agent, EngineAndKeeper, EngineAndAgent, /** The `loaf` that asks for it. */ Loaf }
 
-/// When. The exact ones are held there by freezing the next program in the line.
+/// When. The first four are at some time around a command, the others exact: held there by freezing the next program in the line, or by what the agent plays.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Spot { /** Some time around sending. */ Random, /** Saved as sent, not in the keeper's log. */ Saved, /** In the log, and the agent didn't get it. */ Logged, /** In the middle of a block of text. */ InText, /** With an approval open. */ Asking }
-const SPOTS: [Spot; 5] = [Spot::Random, Spot::Saved, Spot::Logged, Spot::InText, Spot::Asking];
+pub enum Spot {
+    Sending, Stopping, TakingBack, /** A yes or a no. */ Answering,
+    /** Saved as sent, not in the keeper's log. */ Saved, /** In the log, and the agent didn't get it. */ Logged, /** Claude got it during a tool, and hasn't taken it up. */ InTool,
+    /** In the middle of a block of text. */ InText, /** With an approval open. */ Asking,
+}
+const SPOTS: [Spot; 9] = [Spot::Sending, Spot::Stopping, Spot::TakingBack, Spot::Answering, Spot::Saved, Spot::Logged, Spot::InTool, Spot::InText, Spot::Asking];
 impl Spot {
+    fn at_random(self) -> bool { matches!(self, Self::Sending | Self::Stopping | Self::TakingBack | Self::Answering) }
     fn victims(self) -> &'static [Victim] {
         use Victim::*;
         const ALL: [Victim; 6] = [Engine, Keeper, Agent, EngineAndKeeper, EngineAndAgent, Loaf];
         // Only at random is `loaf` still there.
-        if self == Self::Random { &ALL } else { &ALL[..5] }
+        if self.at_random() { &ALL } else { &ALL[..5] }
     }
 }
 
-struct Step { spot: Spot, victim: Victim, text: String, after_turn: bool, wait: Duration }
+/// How far a message had come when something was ended while it was being sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Reached { NotSaved, Waiting, Sent, Logged, TakenUp, Answered }
+const STEPS: [Reached; 6] = [Reached::NotSaved, Reached::Waiting, Reached::Sent, Reached::Logged, Reached::TakenUp, Reached::Answered];
+
+/// `early`: a stop that doesn't wait until there is something to stop.
+struct Step { spot: Spot, victim: Victim, text: String, when: When, early: bool, wait: Duration }
 
 /// Drawn before the run starts: what happens then depends on the timing.
-fn plan(seed: u64) -> Vec<Step> {
+fn plan(agent: Agent, seed: u64) -> Vec<Step> {
     let mut rng = StdRng::seed_from_u64(seed);
-    let mut spots = vec![Spot::InText, Spot::Asking, [Spot::Saved, Spot::Logged][rng.random_range(0..2)], Spot::Random, Spot::Random, Spot::Random, Spot::Random];
+    let mut spots = vec![Spot::InText, Spot::Asking, [Spot::Saved, Spot::Logged][rng.random_range(0..2)], [Spot::Stopping, Spot::TakingBack, Spot::Answering][rng.random_range(0..3)], Spot::Sending, Spot::Sending, Spot::Sending, Spot::Sending];
+    // The others are sent nothing during a turn.
+    if agent == Agent::Claude { spots.push(Spot::InTool); }
     for i in (1..spots.len()).rev() { spots.swap(i, rng.random_range(0..=i)); }
     // An agent that dies before it told its session is a new chat to the fake agent, and would crash there each time. An exact spot begins with a whole turn.
-    let known = spots.iter().position(|s| *s != Spot::Random).unwrap_or(spots.len());
+    let known = spots.iter().position(|s| !s.at_random()).unwrap_or(spots.len());
     spots.into_iter().enumerate().map(|(n, spot)| {
-        let turn = match spot { Spot::InText => "half", Spot::Asking => "ask", Spot::Saved | Spot::Logged => "plain", Spot::Random => ["plain", "half", "tool", "long", "ask", "got", "cut", "kept", "die"][rng.random_range(0..if n > known { 9 } else { 5 })] };
+        let turn = match spot {
+            Spot::InText => "half",
+            Spot::Asking => "ask",
+            Spot::Saved | Spot::Logged | Spot::InTool | Spot::TakingBack => "plain",
+            Spot::Answering => ["ask", "no"][rng.random_range(0..2)],
+            Spot::Stopping => ["hang", "half", "tool", "long", "ask"][rng.random_range(0..5)],
+            Spot::Sending => ["plain", "half", "tool", "long", "ask", "no", "hang", "got", "cut", "kept", "die"][rng.random_range(0..if n > known { 11 } else { 7 })],
+        };
         let most = [1_000, 10_000, 100_000, 400_000][rng.random_range(0..4)];
         let victim = spot.victims()[rng.random_range(0..spot.victims().len())];
-        Step { spot, victim, text: format!("m{n}-{turn}"), after_turn: spot == Spot::Random && rng.random_range(0..4) == 0, wait: Duration::from_micros(rng.random_range(0..most)) }
+        let when = if spot == Spot::Sending { [When::Soon, When::Soon, When::After, When::Now][rng.random_range(0..4)] } else { When::Soon };
+        Step { spot, victim, text: format!("m{n}-{turn}"), when, early: rng.random_range(0..4) == 0, wait: Duration::from_micros(rng.random_range(0..most)) }
     }).collect()
 }
 
-type Ended = Vec<(Spot, Victim)>;
+/// What was done in a run.
+#[derive(Default)]
+pub(crate) struct Done {
+    /// Text and id of the messages the engine said it has.
+    accepted: Vec<(String, String)>,
+    /// `loaf` was ended before it said anything.
+    unsure: Vec<String>,
+    /// The messages asked back, and whether the engine said yes.
+    back: Vec<(String, bool)>,
+    stops: usize,
+    /// Messages that break into a turn.
+    nows: usize,
+    /// Agents that were ended by force, and how many of them by ending their keeper.
+    kills: usize,
+    keepers: usize,
+    /// What was being sent when something was ended.
+    sending: Vec<(String, Millis)>,
+    reached: Vec<Reached>,
+    ended: Vec<(Spot, Victim)>,
+}
 
-fn one(programs: &Path, seed: u64) -> Result<(usize, Ended)> {
-    let mut w = World::new([Agent::Claude, Agent::Acp, Agent::Grok][(seed % 3) as usize], programs).context("the start")?;
-    let r = play(&mut w, plan(seed));
+fn one(programs: &Path, seed: u64) -> Result<Done> {
+    let agent = [Agent::Claude, Agent::Acp, Agent::Grok][(seed % 3) as usize];
+    let mut w = World::new(agent, programs).context("the start")?;
+    let mut d = Done::default();
+    let r = play(&mut w, plan(agent, seed), &mut d);
     // What happened is in its folder.
-    if r.is_err() { w.dir.disable_cleanup(true); }
-    r.with_context(|| format!("{:?}, see {}", w.agent, w.dir.path().display()))
+    w.keep = r.is_err();
+    r.with_context(|| format!("{agent:?}, see {}", w.dir.path().display()))?;
+    Ok(d)
 }
 
-/// Ends them. Gives how many agents that may have cost.
-fn end(w: &mut World, victim: Victim) -> Result<usize> {
+fn now() -> Millis { SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as Millis) }
+
+/// Ends them. `held`: the frozen one, which can't be asked who it is. `false`: one of them wasn't there any more.
+fn end(w: &mut World, victim: Victim, held: Option<&Proc>, d: &mut Done) -> Result<bool> {
     use Victim::*;
-    let other = match victim { Keeper | EngineAndKeeper => w.keeper(), Agent | EngineAndAgent => w.agent_program(), Engine | Loaf => None };
+    let keeper = matches!(victim, Keeper | EngineAndKeeper);
+    let found = match victim { Keeper | EngineAndKeeper => w.keeper(), Agent | EngineAndAgent => w.agent_program(), Engine | Loaf => None };
+    let other = held.or(found.as_ref());
+    // A keeper stays a while when its agent has ended. Ending it then costs no agent.
+    let over = w.over();
     if matches!(victim, Engine | EngineAndKeeper | EngineAndAgent) { w.kill_engine()?; }
-    Ok(usize::from(other.is_some_and(|p| p.kill())))
+    if matches!(victim, Engine) { return Ok(true); }
+    let killed = other.is_some_and(Proc::kill);
+    if killed && !over { d.kills += 1; d.keepers += usize::from(keeper); }
+    Ok(killed)
 }
 
-fn play(w: &mut World, plan: Vec<Step>) -> Result<(usize, Ended)> {
-    let (mut accepted, mut unsure, mut kills, mut ended) = (vec![], vec![], 0, vec![]);
-    let message = |r: serde_json::Value| Ok::<_, anyhow::Error>(r["message"].as_str().with_context(|| format!("not accepted: {r}"))?.to_string());
+fn play(w: &mut World, plan: Vec<Step>, d: &mut Done) -> Result<()> {
     for (n, s) in plan.into_iter().enumerate() {
         let at = |what: &str| format!("{what} of {} ({:?}, {:?})", s.text, s.spot, s.victim);
-        let send = [&["send", &w.chat, &s.text][..], if s.after_turn { &["--after-turn"] } else { &[] }].concat();
-        if s.spot == Spot::Random {
-            let mut child = w.spawn(&send)?;
-            std::thread::sleep(s.wait);
-            if s.victim == Victim::Loaf {
-                child.kill()?;
-                child.wait()?;
-                unsure.push(s.text.clone());
-            } else {
-                kills += end(w, s.victim)?;
-                w.start_engine()?;
-                accepted.push((s.text.clone(), message(World::answer(child).with_context(|| at("the sending"))?)?));
-            }
-        } else {
-            // An agent that is there and has nothing to do.
-            finish(w).with_context(|| at("before the sending"))?;
-            let ready = format!("r{n}-plain");
-            accepted.push((ready.clone(), message(w.loaf(&["send", &w.chat, &ready])?)?));
-            finish(w).with_context(|| at("before the sending"))?;
-            let frozen = match s.spot { Spot::Saved => Some(w.keeper().context("no keeper")?.freeze()), Spot::Logged => Some(w.agent_program().context("no agent")?.freeze()), _ => None };
-            let id = message(w.loaf(&send)?)?;
-            w.wait(&at("the spot"), |w| Ok(match s.spot {
-                Spot::Saved => state(&w.history()?, &id) == Some(MessageState::Sent),
-                Spot::Logged => w.logged(&s.text),
-                Spot::InText => w.in_log(|l| l.contains(&format!("begun:{}", s.text))),
-                _ => !w.line()?.asks.is_empty(),
-            }))?;
-            match s.spot {
-                Spot::Saved => ensure!(!w.logged(&s.text), "{}", at("a frozen keeper wrote")),
-                Spot::Logged => ensure!(w.got(&s.text)? == (0, 0), "{}", at("a frozen agent got something")),
-                Spot::Asking => ensure!(w.line()?.state == ChatState::YourTurn, "{}", at("not shown as your turn: the approval")),
-                _ => {}
-            }
-            kills += end(w, s.victim)?;
-            drop(frozen);
-            w.start_engine()?;
-            accepted.push((s.text.clone(), id));
-        }
-        ended.push((s.spot, s.victim));
+        // One that has nothing to do. A message that is only sent comes into whatever is left of the steps before it.
+        if s.spot != Spot::Sending { finish(w, d).with_context(|| at("before the sending"))?; }
+        let killed = if s.spot.at_random() { around(w, &s, n, d) } else { exactly(w, &s, n, d) }.with_context(|| at("the end"))?;
+        if killed { d.ended.push((s.spot, s.victim)); }
     }
-    finish(w)?;
+    finish(w, d)?;
     ensure!(w.loaf(&["close", &w.chat])?["kind"] == "ok", "it can't be closed");
-    check(w, &accepted, &unsure, kills)?;
-    Ok((accepted.len() + unsure.len(), ended))
+    check::check(w, d)
 }
 
-fn state(all: &[Event], id: &str) -> Option<MessageState> { all.iter().rev().find_map(|e| match &e.body { EventBody::MessageMoved { message, state } if message.to_string() == id => Some(*state), _ => None }) }
-fn added(all: &[Event]) -> Vec<(String, String)> { all.iter().filter_map(|e| match &e.body { EventBody::MessageAdded { message, text, .. } => Some((message.to_string(), text.clone())), _ => None }).collect() }
-/// Taken up, and the agent ended before it was done. Told by the end itself, or by the next agent, and then no line of a turn stands behind it.
-fn cut_off(all: &[Event], id: &str) -> bool {
-    let at = all.iter().rposition(|e| matches!(&e.body, EventBody::MessageMoved { message, state: MessageState::TakenUp } if message.to_string() == id));
-    at.is_some_and(|at| all[at].origin.is_none() || all[at..].iter().any(|e| matches!(e.body, EventBody::RunEnded { .. })))
+fn send(w: &World, text: &str, how: &[&str], d: &mut Done) -> Result<String> {
+    let r = w.loaf(&[&["send", &w.chat, text], how].concat())?;
+    let id = r["message"].as_str().with_context(|| format!("not accepted: {r}"))?.to_string();
+    d.accepted.push((text.into(), id.clone()));
+    Ok(id)
+}
+fn begun(w: &World, id: &str) -> Result<()> { w.wait("its turn begins", |w| Ok(!matches!(state(&w.history()?, id), None | Some(MessageState::Waiting | MessageState::Sent)))) }
+fn yes_or_no(ask: &Ask) -> &'static str { if check::is_no(ask) { "--deny" } else { "--allow" } }
+
+/// Some time around a command. Gives whether the one to be ended was still there.
+fn around(w: &mut World, s: &Step, n: usize, d: &mut Done) -> Result<bool> {
+    let chat = w.chat.clone();
+    let how = match s.when { When::Soon => &[][..], When::After => &["--after-turn"], When::Now => &["--now"] };
+    let ask;
+    let command = match s.spot {
+        Spot::Stopping => {
+            let id = send(w, &s.text, &[], d)?;
+            if !s.early { begun(w, &id)?; }
+            d.stops += 1;
+            vec!["stop", &chat]
+        }
+        Spot::TakingBack => {
+            let hold = send(w, &format!("h{n}-wait"), &[], d)?;
+            begun(w, &hold)?;
+            let id = send(w, &s.text, &["--after-turn"], d)?;
+            d.back.push((id, false));
+            vec!["take-back", &chat, &d.back.last().context("no message")?.0]
+        }
+        Spot::Answering => {
+            send(w, &s.text, &[], d)?;
+            w.wait("it asks", |w| Ok(!w.line()?.asks.is_empty()))?;
+            ask = w.line()?.asks.into_iter().next().context("no approval")?;
+            vec!["answer", &chat, &ask.id.0, yes_or_no(&ask)]
+        }
+        _ => [&["send", &chat, &s.text][..], how].concat(),
+    };
+    let mut child = w.spawn(&command)?;
+    std::thread::sleep(s.wait);
+    let when = now();
+    let killed = if s.victim == Victim::Loaf { let there = child.try_wait()?.is_none(); child.kill()?; there } else { end(w, s.victim, None, d)? };
+    if killed && s.spot == Spot::Sending { d.sending.push((s.text.clone(), when)); }
+    w.start_engine()?;
+    let Some(said) = World::said(child)? else {
+        ensure!(killed && s.victim == Victim::Loaf, "loaf said nothing");
+        if s.spot == Spot::Sending { d.unsure.push(s.text.clone()); d.nows += usize::from(s.when == When::Now); }
+        return Ok(true);
+    };
+    match s.spot {
+        // Plain ACP can't.
+        Spot::Sending => if World::done(&said, if w.agent == Agent::Acp && s.when == When::Now { &["cannot_do"] } else { &[] })? {
+            d.accepted.push((s.text.clone(), said["message"].as_str().with_context(|| format!("not accepted: {said}"))?.into()));
+            d.nows += usize::from(s.when == When::Now);
+        },
+        Spot::Stopping => { World::done(&said, &["nothing is running yet"])?; }
+        Spot::TakingBack => { let ok = World::done(&said, &["has gone to the agent already", "settle it instead"])?; if let Some(b) = d.back.last_mut() { b.1 = ok; } }
+        _ => { World::done(&said, GONE)?; }
+    }
+    Ok(killed)
+}
+/// A question that isn't open any more.
+const GONE: &[&str] = &["ask_gone", "already_answered", "no open question"];
+
+/// When the message is at one step of its way. Gives whether it was still there at the end.
+fn exactly(w: &mut World, s: &Step, n: usize, d: &mut Done) -> Result<bool> {
+    // An agent that is there and has nothing to do, or only this tool.
+    if s.spot == Spot::InTool { let id = send(w, &format!("r{n}-wait"), &[], d)?; begun(w, &id)?; } else { send(w, &format!("r{n}-plain"), &[], d)?; finish(w, d)?; }
+    let frozen = match s.spot { Spot::Saved => Some(w.keeper().context("no keeper")?.freeze()), Spot::Logged => Some(w.agent_program().context("no agent")?.freeze()), _ => None };
+    let id = send(w, &s.text, &[], d)?;
+    w.wait("the spot", |w| Ok(match s.spot {
+        Spot::Saved => state(&w.history()?, &id) == Some(MessageState::Sent),
+        Spot::Logged => w.logged(&s.text),
+        Spot::InTool => w.got(&s.text)?.0 > 0,
+        Spot::InText => w.in_log(|l| l.contains(&format!("begun:{}", s.text))),
+        _ => !w.line()?.asks.is_empty(),
+    }))?;
+    let mut there = true;
+    match s.spot {
+        Spot::Saved => ensure!(!w.logged(&s.text), "a frozen keeper wrote"),
+        Spot::Logged => ensure!(w.got(&s.text)? == (0, 0), "a frozen agent got something"),
+        // On a busy PC the tool may be over by now.
+        Spot::InTool => there = w.got(&s.text)?.1 == 0,
+        Spot::Asking => ensure!(w.line()?.state == ChatState::YourTurn, "not shown as your turn: the approval"),
+        _ => {}
+    }
+    let held = frozen.as_ref().filter(|_| matches!((s.spot, s.victim), (Spot::Saved, Victim::Keeper | Victim::EngineAndKeeper) | (Spot::Logged, Victim::Agent | Victim::EngineAndAgent)));
+    ensure!(end(w, s.victim, held, d)?, "there was nobody to end");
+    drop(frozen);
+    w.start_engine()?;
+    Ok(there)
 }
 
 /// The user does what is left to do, until every message is answered, cut off or left.
-fn finish(w: &World) -> Result<()> {
+fn finish(w: &World, d: &mut Done) -> Result<()> {
+    let mut stopped: Option<Instant> = None;
     w.wait("every message is done", |w| {
         let (line, all) = (w.line()?, w.history()?);
         // Newer than the line: what is unclear in both was so all the time.
         let sent = added(&all);
-        let (mut open, mut stuck) = (false, false);
+        let (mut open, mut stuck, mut hangs) = (false, false, false);
         for (id, text) in &sent {
             match state(&all, id) {
                 Some(MessageState::Answered | MessageState::TakenBack) => {}
@@ -174,45 +284,18 @@ fn finish(w: &World) -> Result<()> {
                     w.loaf(&["settle", &w.chat, id, if w.had(text) > 0 { "--leave" } else { "--send-again" }])?;
                     open = true;
                 }
-                Some(MessageState::TakenUp) => open = true,
+                Some(MessageState::TakenUp) => { open = true; hangs |= text.ends_with("-hang") && w.in_log(|l| l.contains(&format!("<{text}>"))); }
                 _ => (open, stuck) = (true, true),
             }
         }
-        // It may be gone by now.
-        for a in &line.asks { w.loaf(&["answer", &w.chat, &a.id.0, "--allow"]).ok(); }
+        for a in &line.asks { w.try_loaf(&["answer", &w.chat, &a.id.0, yes_or_no(a)], GONE)?; }
+        // Not again at once: it would stop the next turn.
+        if hangs && stopped.is_none_or(|t| t.elapsed() > Duration::from_secs(2)) {
+            d.stops += 1;
+            stopped = w.try_loaf(&["stop", &w.chat], &["nothing is running yet"])?.then(Instant::now);
+        }
         if stuck && !line.running { w.loaf(&["resume", &w.chat])?; }
         if open { std::thread::sleep(Duration::from_millis(20)); }
         Ok(!open)
     })
-}
-
-fn check(w: &World, accepted: &[(String, String)], unsure: &[String], kills: usize) -> Result<()> {
-    let all = w.history()?;
-    ensure!(all.iter().enumerate().all(|(i, e)| e.seq == i as u64 + 1), "the history has gaps");
-    let sent = added(&all);
-    for (text, id) in accepted { ensure!(sent.iter().filter(|s| s.0 == *id && s.1 == *text).count() == 1, "{text} was accepted, and isn't in the history once"); }
-    for (_, text) in &sent { ensure!(sent.iter().filter(|s| s.1 == *text).count() == 1, "{text} is in the history twice"); }
-    for text in unsure { if !sent.iter().any(|s| s.1 == *text) { ensure!((w.got(text)?, w.had(text)) == ((0, 0), 0), "{text} isn't in the history, and the agent has it"); } }
-    let said: String = all.iter().filter_map(|e| match &e.body { EventBody::Text { text, .. } => Some(text.as_str()), _ => None }).collect();
-    for (id, text) in &sent {
-        // The agent writes its history before the tally.
-        let (taken, had, said) = (w.got(text)?.1, w.had(text), said.matches(&format!("<{text}>")).count());
-        let answered = all.iter().filter(|e| matches!(&e.body, EventBody::MessageMoved { message, state: MessageState::Answered } if message.to_string() == *id)).count();
-        ensure!(had == 1 && taken <= 1 && said <= 1 && answered <= 1 && (answered == 0 || (taken, said) == (1, 1)), "{text}, {:?}: taken up {taken}, in the agent's history {had}, said {said}, answered {answered}", state(&all, id));
-    }
-    let n = |f: fn(&EventBody) -> bool| all.iter().filter(|e| f(&e.body)).count();
-    let started = tally::read(&w.dir.path().join("agent"))?.iter().filter(|g| matches!(g.what, What::Started { .. })).count();
-    let died = kills + std::fs::read_dir(w.dir.path().join("agent/crashed")).map_or(0, |d| d.count());
-    let runs = n(|e| matches!(e, EventBody::RunStarted { .. }));
-    ensure!(started <= runs && runs <= died + 1, "{runs} runs with {started} agents, and {died} died");
-    ensure!(runs == n(|e| matches!(e, EventBody::RunEnded { .. })), "a run has no end, or two");
-    let asks: Vec<_> = all.iter().filter_map(|e| match &e.body { EventBody::Asked { ask } => Some(&ask.id), _ => None }).collect();
-    for ask in asks {
-        let (yes, gone) = all.iter().fold((0, 0), |n, e| match &e.body { EventBody::AskAnswered { ask: a, .. } if a == ask => (n.0 + 1, n.1), EventBody::AskGone { ask: a } if a == ask => (n.0, n.1 + 1), _ => n });
-        ensure!(yes + gone == 1, "the approval {ask} was answered {yes} times and gone {gone} times");
-    }
-    ensure!(w.line()?.state == ChatState::Closed, "it is closed, and shows as {:?}", w.line()?.state);
-    w.wait("the watcher has it all", |w| Ok(w.seen().last().map(|e| e.seq) == all.last().map(|e| e.seq)))?;
-    ensure!(w.seen() == all, "`loaf watch` told something else than the history holds");
-    Ok(())
 }

@@ -2,13 +2,14 @@
 
 use crate::{Agent, procs::Proc};
 use anyhow::{Context, Result, bail, ensure};
-use loaf_core::{command::*, event::*, ids::*, keeper::Said, plugin::Env};
+use loaf_core::{command::*, event::*, ids::*, keeper::{Record, Said}, plugin::Env};
 use loaf_fake_agent::tally::{self, What};
+use loaf_keeper::log::Reader;
 use loaf_store::Store;
 use serde_json::{Value, json};
 use std::{fs::File, io::{BufRead, BufReader}, os::windows::process::CommandExt, path::{Path, PathBuf}, process::{Child, Command as Program, Stdio}, sync::{Arc, Mutex}, time::{Duration, Instant}};
 
-pub struct World { pub dir: tempfile::TempDir, pub agent: Agent, programs: PathBuf, pipe: String, engine: Option<Child>, pub chat: String, watch: Option<Child>, pub seen: Arc<Mutex<Vec<Event>>> }
+pub struct World { pub dir: tempfile::TempDir, /** Its folder stays, for whoever looks into a failure. */ pub keep: bool, pub agent: Agent, programs: PathBuf, pipe: String, engine: Option<Child>, pub chat: String, watch: Option<Child>, pub seen: Arc<Mutex<Vec<Event>>> }
 
 /// What the agent plays. A message names its turn: `m7-half`.
 fn script(agent: Agent) -> Value {
@@ -17,6 +18,8 @@ fn script(agent: Agent) -> Value {
     let mut all = json!({ "grok": agent == Agent::Grok, "turns": [
         { "when": "-half", "do": [{ "half_text": "begun:{text} " }, { "wait_ms": 150 }, end] },
         { "when": "-ask", "do": [tool(json!({ "ask": true, "if_denied": [end] })), end] },
+        { "when": "-no", "do": [tool(json!({ "input": { "command": "echo no" }, "ask": true, "if_denied": [end] })), end] },
+        { "when": "-wait", "do": [tool(json!({ "while_running": [{ "wait_ms": 700 }] })), end] },
         { "when": "-tool", "do": [tool(json!({ "while_running": [{ "wait_ms": 250 }] })), end] },
         { "when": "-long", "do": [{ "think": "let me see" }, { "count": { "to": 200, "per_block": 50 } }, tool(json!({})), end] },
         { "when": "-hang", "do": [end, { "hang": "quiet" }] },
@@ -39,7 +42,7 @@ impl World {
         let env = Env([("CLAUDE_CONFIG_DIR".into(), at("agent/home/.claude"))].into());
         let setup = AgentSetup { id: "fake".into(), name: "Fake".into(), talk, program: programs.join("trial-agent.exe"), args, env };
         Store::open(dir.path().join("data/history.db"))?.write(|w| w.save_agent(&setup))?;
-        let mut w = Self { dir, agent, programs: programs.into(), pipe: format!("loaf-trial-{}", CommandId::new()), engine: None, chat: String::new(), watch: None, seen: Arc::default() };
+        let mut w = Self { dir, keep: false, agent, programs: programs.into(), pipe: format!("loaf-trial-{}", CommandId::new()), engine: None, chat: String::new(), watch: None, seen: Arc::default() };
         w.start_engine()?;
         let r = w.loaf(&["start", "fake", "--folder", &w.dir.path().join("shop").display().to_string()])?;
         w.chat = r["chat"].as_str().with_context(|| format!("no chat: {r}"))?.into();
@@ -64,13 +67,27 @@ impl World {
         Ok(())
     }
     pub fn spawn(&self, args: &[&str]) -> Result<Child> { Ok(self.program("trial-loaf.exe").args(["--json", "--wait", "60", "--pipe", &self.pipe]).args(args).stdout(Stdio::piped()).spawn()?) }
-    pub fn answer(child: Child) -> Result<Value> {
+    /// What it said, also a refusal. `None`: nothing, because it was ended before that.
+    pub fn said(child: Child) -> Result<Option<Value>> {
         let out = String::from_utf8(child.wait_with_output()?.stdout)?;
-        let v: Value = serde_json::from_str(out.lines().last().unwrap_or("null")).with_context(|| format!("loaf said {out:?}"))?;
-        ensure!(v["kind"] != "error" && !v.is_null(), "loaf failed: {v}");
+        // Ended by force it may leave half a line.
+        out.split_inclusive('\n').rfind(|l| l.ends_with('\n')).map(|l| serde_json::from_str(l).with_context(|| format!("loaf said {out:?}"))).transpose()
+    }
+    /// Whether it was done. `false`: refused for one of these reasons. Any other is a failure.
+    pub fn done(v: &Value, unless: &[&str]) -> Result<bool> {
+        let done = !matches!(v["kind"].as_str(), None | Some("error" | "problem"));
+        ensure!(done || unless.iter().any(|u| v.to_string().contains(u)), "loaf failed: {v}");
+        Ok(done)
+    }
+    pub fn try_loaf(&self, args: &[&str], unless: &[&str]) -> Result<bool> {
+        let v = Self::said(self.spawn(args)?)?.with_context(|| format!("{args:?}: loaf said nothing"))?;
+        Self::done(&v, unless).with_context(|| format!("{args:?}"))
+    }
+    pub fn loaf(&self, args: &[&str]) -> Result<Value> {
+        let v = Self::said(self.spawn(args)?)?.with_context(|| format!("{args:?}: loaf said nothing"))?;
+        Self::done(&v, &[]).with_context(|| format!("{args:?}"))?;
         Ok(v)
     }
-    pub fn loaf(&self, args: &[&str]) -> Result<Value> { Self::answer(self.spawn(args)?).with_context(|| format!("{args:?}")) }
 
     /// A `loaf watch` that stays. Killed and started again it goes on where it was.
     pub fn start_watch(&mut self) -> Result<()> {
@@ -87,6 +104,7 @@ impl World {
     pub fn kill_watch(&mut self) { if let Some(mut c) = self.watch.take() { c.kill().ok(); c.wait().ok(); std::thread::sleep(Duration::from_millis(20)); } }
     pub fn seen(&self) -> Vec<Event> { self.seen.lock().unwrap().clone() }
 
+    /// Only when no engine runs.
     pub fn store(&self) -> Result<Store> { Ok(Store::open(self.dir.path().join("data/history.db"))?) }
     pub fn history(&self) -> Result<Vec<Event>> { Ok(serde_json::from_value(self.loaf(&["history", &self.chat, "--limit", "100000"])?["events"].take())?) }
     pub fn line(&self) -> Result<ChatLine> {
@@ -94,12 +112,13 @@ impl World {
         all.into_iter().find(|c| c.id.to_string() == self.chat).context("the chat is not in the list")
     }
 
+    fn logs(&self) -> Vec<PathBuf> { std::fs::read_dir(self.dir.path().join("data/runs")).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "log")).collect() }
     // The keeper and the agent of the newest run. Ids of runs count up with the time.
-    fn newest(&self) -> Option<PathBuf> { std::fs::read_dir(self.dir.path().join("data/runs")).ok()?.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "log")).max() }
-    pub fn keeper(&self) -> Option<Proc> { Proc::behind(&format!("loaf-keeper-{}", self.newest()?.file_stem()?.to_str()?), "loaf-keeper-") }
-    pub fn agent_program(&self) -> Option<Proc> {
-        match loaf_keeper::log::Reader::open(&self.newest()?, 1).ok()?.next().ok()??.what { Said::Started { pid } => Proc::open(pid, "trial-agent"), _ => None }
-    }
+    fn newest(&self) -> Option<PathBuf> { self.logs().into_iter().max() }
+    pub fn keeper(&self) -> Option<Proc> { keeper_of(&self.newest()?) }
+    pub fn agent_program(&self) -> Option<Proc> { agent_of(&self.newest()?) }
+    /// Whether the newest agent had ended, as far as its keeper wrote.
+    pub fn over(&self) -> bool { self.newest().and_then(|p| records(&p).ok()).is_some_and(|r| matches!(r.last(), Some(Record { what: Said::Ended { .. } | Said::CouldNotStart { .. }, .. }))) }
 
     /// Whether a line for the agent with this text is in a keeper's log.
     pub fn logged(&self, text: &str) -> bool { self.in_log(|l| l.contains(r#""kind":"out""#) && l.contains(text)) }
@@ -128,8 +147,28 @@ impl World {
 impl Drop for World {
     fn drop(&mut self) {
         self.kill_watch();
-        // Also after a failure no agent stays behind.
-        if let Some(k) = self.keeper() { k.kill(); }
+        // First, or it would start another agent.
         if let Some(mut e) = self.engine.take() { e.kill().ok(); e.wait().ok(); }
+        // Also after a failure no agent stays behind. A keeper stays a while after its agent, and its program is in the folder.
+        for log in self.logs() {
+            let (keeper, agent) = (keeper_of(&log), agent_of(&log));
+            for p in keeper.iter().chain(&agent) { p.kill(); }
+            for p in keeper.iter().chain(&agent) { p.wait(); }
+        }
+        if self.keep { return self.dir.disable_cleanup(true); }
+        // A virus scanner may still look at what is new.
+        for _ in 0..100 { if std::fs::remove_dir_all(self.dir.path()).is_ok() { return; } std::thread::sleep(Duration::from_millis(20)); }
+        eprintln!("{} can't be removed", self.dir.path().display());
     }
+}
+
+fn keeper_of(log: &Path) -> Option<Proc> { Proc::behind(&format!("loaf-keeper-{}", log.file_stem()?.to_str()?), "loaf-keeper-") }
+fn agent_of(log: &Path) -> Option<Proc> {
+    match Reader::open(log, 1).ok()?.next().ok()?? { Record { what: Said::Started { pid }, at, .. } => Proc::open(pid, "trial-agent", at), _ => None }
+}
+/// All of a keeper's log.
+pub fn records(log: &Path) -> Result<Vec<Record>> {
+    let (mut from, mut all) = (Reader::open(log, 1)?, vec![]);
+    while let Some(r) = from.next()? { all.push(r); }
+    Ok(all)
 }

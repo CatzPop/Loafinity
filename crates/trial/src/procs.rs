@@ -1,7 +1,8 @@
 //! Everything the trial asks of Windows: ending and freezing the programs it started itself.
 
-use std::{os::windows::io::AsRawHandle, ptr::null_mut};
-use windows_sys::Win32::{Foundation::{CloseHandle, HANDLE}, System::{Pipes::GetNamedPipeServerProcessId, Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SUSPEND_RESUME, PROCESS_TERMINATE, QueryFullProcessImageNameW, TerminateProcess}}};
+use std::{os::windows::io::AsRawHandle, ptr::null_mut, time::Duration};
+use loaf_core::Millis;
+use windows_sys::Win32::{Foundation::{CloseHandle, ERROR_PIPE_BUSY, FILETIME, HANDLE}, System::{Pipes::GetNamedPipeServerProcessId, Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SUSPEND_RESUME, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject}}};
 
 #[link(name = "ntdll", kind = "raw-dylib")]
 unsafe extern "system" {
@@ -13,12 +14,19 @@ unsafe extern "system" {
 pub struct Proc { handle: HANDLE, frozen: bool }
 
 impl Proc {
-    /// `None`: it is gone. Windows gives out the number of a program that ended again, so its name is looked at first.
-    pub fn open(pid: u32, name: &str) -> Option<Self> {
+    /// `None`: it is gone. Windows gives out the number of a program that ended again, maybe to the same program of a run beside this one. So its
+    /// name is looked at, and that it began before `there`, when it was seen to be there.
+    pub fn open(pid: u32, name: &str, there: Millis) -> Option<Self> {
         unsafe {
-            let handle = OpenProcess(PROCESS_TERMINATE | PROCESS_SUSPEND_RESUME | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            let handle = OpenProcess(PROCESS_TERMINATE | PROCESS_SUSPEND_RESUME | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, 0, pid);
             if handle.is_null() { return None; }
             let p = Self { handle, frozen: false };
+            let mut t = [FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 }; 4];
+            let [began, ended, kernel, user] = &mut t;
+            if GetProcessTimes(handle, began, ended, kernel, user) == 0 { return None; }
+            // Counted from 1601, in ten millionths of a second.
+            let began = ((u64::from(began.dwHighDateTime) << 32 | u64::from(began.dwLowDateTime)) / 10_000).saturating_sub(11_644_473_600_000);
+            if i128::from(began) > i128::from(there) { return None; }
             let (mut path, mut len) = ([0u16; 1024], 1024);
             if QueryFullProcessImageNameW(handle, 0, path.as_mut_ptr(), &mut len) == 0 { return None; }
             let path = String::from_utf16_lossy(&path[..len as usize]);
@@ -27,13 +35,24 @@ impl Proc {
     }
     /// Who listens on this pipe.
     pub fn behind(pipe: &str, name: &str) -> Option<Self> {
-        let pipe = std::fs::File::options().read(true).write(true).open(format!(r"\\.\pipe\{pipe}")).ok()?;
+        let mut tries = 0;
+        let pipe = loop {
+            match std::fs::File::options().read(true).write(true).open(format!(r"\\.\pipe\{pipe}")) {
+                Ok(p) => break p,
+                // Somebody else is just being let in: it is there.
+                Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY.cast_signed()) && tries < 1000 => { tries += 1; std::thread::sleep(Duration::from_millis(1)); }
+                Err(_) => return None,
+            }
+        };
         let mut pid = 0;
         if unsafe { GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut pid) } == 0 { return None; }
-        Self::open(pid, name)
+        // It listens now, so it can't be another one.
+        Self::open(pid, name, Millis::MAX)
     }
     /// `false`: it had ended already.
     pub fn kill(&self) -> bool { unsafe { TerminateProcess(self.handle, 1) != 0 } }
+    /// Until it is really gone, and holds no file any more.
+    pub fn wait(&self) { unsafe { WaitForSingleObject(self.handle, 5000); } }
     pub fn freeze(mut self) -> Self { self.frozen = unsafe { NtSuspendProcess(self.handle) } >= 0; self }
 }
 impl Drop for Proc {
