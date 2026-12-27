@@ -172,7 +172,8 @@ impl Heart {
         if changed { self.line_changed(chat); }
         // They have every event, but came before it was known what is being written.
         if !behind { for screen in self.screens.iter().filter(|(_, s)| matches!(s.watching.get(&chat), Some(Seen::Events))).map(|(id, _)| *id).collect::<Vec<_>>() { self.unfinished(screen, chat); } }
-        if let Some(new) = abilities { self.can_do(&agent, &new); } else if limits { self.agent_changed(&agent); }
+        let told = abilities.is_some_and(|new| self.can_do(&agent, &new));
+        if limits && !told { self.agent_changed(&agent); }
         if ended {
             let deleting = self.runs.remove(&id).map(|r| r.deleting).unwrap_or_default();
             for (c, result) in answers { self.answer(c, result); }
@@ -260,10 +261,14 @@ impl Heart {
             Err(e) => tracing::error!("the agents can't be read: {e}"),
         }
     }
-    fn can_do(&mut self, agent: &AgentId, new: &loaf_core::plugin::Abilities) {
+    /// `true`: the screens were told of the agent.
+    fn can_do(&mut self, agent: &AgentId, new: &loaf_core::plugin::Abilities) -> bool {
         // Told again each time a log is played.
-        if self.agents().is_ok_and(|all| all.iter().any(|a| a.id == *agent && a.abilities == *new)) { return; }
-        match self.store.write(|w| w.set_abilities(agent, new)) { Ok(()) => self.agent_changed(agent), Err(e) => tracing::warn!(%agent, "what the agent can do isn't kept: {e}") }
+        if self.agents().is_ok_and(|all| all.iter().any(|a| a.id == *agent && a.abilities == *new)) { return false; }
+        match self.store.write(|w| w.set_abilities(agent, new)) {
+            Ok(()) => { self.agent_changed(agent); true }
+            Err(e) => { tracing::warn!(%agent, "what the agent can do isn't kept: {e}"); false }
+        }
     }
 
     pub(crate) fn looks_for_the_first_time(&self) -> bool { self.looking && self.found.is_none() }

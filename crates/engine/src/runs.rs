@@ -61,6 +61,8 @@ pub(crate) struct Run {
     pub deleting: Vec<CommandId>,
     /// It is being ended because it can't take these while it runs. The next message starts one that has them.
     restarting: Vec<(CommandId, Setting)>,
+    /// Settings the agent was given and hasn't answered.
+    unanswered: Vec<(LineId, Setting)>,
     /// What came of orders: the agent has them, or can't take them.
     had: Vec<(CommandId, Result<Reply, Problem>)>,
     records: Vec<FromRecord>,
@@ -97,7 +99,7 @@ impl Run {
         let start = Start { program, spec: KeeperSpec { run: spec.run, chat, launch: plugin.launch(), log, pipe }, file, fresh: saved == 0 };
         Self {
             chat, agent, talk, spec, start, plugin, link: 0, to: None, goal: None, open: false, lost: 0, at: 0, saved, shown: saved, ready: Readiness::No, was_ready: false, given_up: false, undelivered: vec![], passed_on: HashSet::new(), message_out: None, on_way: HashSet::new(),
-            again: None, orders: vec![], closing: vec![], deleting: vec![], restarting: vec![], had: vec![], records: vec![], extra: vec![], order: vec![], unfinished: vec![], tools: HashSet::new(), ended: false, abilities: None, stir: false, timer: false,
+            again: None, orders: vec![], closing: vec![], deleting: vec![], restarting: vec![], unanswered: vec![], had: vec![], records: vec![], extra: vec![], order: vec![], unfinished: vec![], tools: HashSet::new(), ended: false, abilities: None, stir: false, timer: false,
         }
     }
 
@@ -159,8 +161,12 @@ impl Run {
     /// The keeper has this line.
     fn arrived(&mut self, id: &LineId) {
         self.undelivered.retain(|l| l.id != *id);
-        let had = &mut self.had;
-        self.orders.retain(|(c, _, line)| { let has = line.as_ref() == Some(id); if has { had.push((*c, Ok(Reply::Ok))); } !has });
+        let (had, unanswered) = (&mut self.had, &mut self.unanswered);
+        self.orders.retain(|(c, what, line)| {
+            let has = line.as_ref() == Some(id);
+            if has { had.push((*c, Ok(Reply::Ok))); if let ToAgent::Set { setting, .. } = what { unanswered.push((id.clone(), setting.clone())); } }
+            !has
+        });
     }
 
     fn record(&mut self, r: Record) {
@@ -172,6 +178,8 @@ impl Run {
                 self.arrived(id);
                 if self.message_out.as_ref() == Some(id) { (self.message_out, self.stir) = (None, true); }
             }
+            // Its answer carries the id of the line, a yes or a no.
+            Said::In { line, .. } => self.unanswered.retain(|(id, _)| !line.contains(&id.0)),
             _ => {}
         }
         let mut out = self.plugin.on_record(r.at, &r.what);
@@ -190,7 +198,8 @@ impl Run {
                 // Also from records that are saved: the engine may have died between the saving and this.
                 Out::Send(l) => self.deliver(l),
                 Out::Ready(r) => (self.ready, self.was_ready, self.stir) = (r, self.was_ready || r != Readiness::No, true),
-                Out::Abilities(a) => self.abilities = Some(*a),
+                // Old ones say how the agent was then, and it may have been updated since.
+                Out::Abilities(a) => if r.pos > self.saved { self.abilities = Some(*a); },
                 // For a resume after a crash (board step 15).
                 Out::HistoryHas(_) | Out::HistoryDone => {}
             }
@@ -258,10 +267,10 @@ impl Run {
         let done = self.closing.iter().chain(self.orders.iter().map(|o| &o.0)).chain(self.restarting.iter().map(|r| &r.0));
         done.map(|c| (*c, Ok(Reply::Ok))).chain(self.had.iter().cloned()).collect()
     }
-    /// Settings that never got to it, for the next one.
+    /// Settings it never got or never answered, for the next one. In the order they were given: a restart begins only when nothing is on its way.
     pub fn left_over(&self) -> Vec<EventBody> {
         let orders = self.orders.iter().filter_map(|o| match &o.1 { ToAgent::Set { setting, .. } => Some(setting), _ => None });
-        orders.chain(self.restarting.iter().map(|r| &r.1)).map(|s| EventBody::SettingChanged { setting: s.clone() }).collect()
+        self.unanswered.iter().map(|u| &u.1).chain(self.restarting.iter().map(|r| &r.1)).chain(orders).map(|s| EventBody::SettingChanged { setting: s.clone() }).collect()
     }
 
     /// Somebody asked for its end, so it takes no more messages.
@@ -424,6 +433,7 @@ impl Heart {
                 }
             }
 
+            let mut not_now = vec![];
             for i in 0..run.orders.len() {
                 let (command, what, None) = run.orders[i].clone() else { continue };
                 let setting = matches!(what, ToAgent::Set { .. });
@@ -434,13 +444,21 @@ impl Heart {
                         if run.passed_on.contains(&l.id) { run.had.push((command, Ok(Reply::Ok))); } else { run.orders[i].2 = Some(l.id.clone()); run.deliver(l); }
                     },
                     Err(Refused::CannotDo) if setting => run.had.push((command, Err(Problem::CannotDo))),
-                    Err(e) if setting => run.had.push((command, Err(Problem::Failed { text: e.to_string() }))),
+                    Err(_) if setting => if let ToAgent::Set { setting, .. } = what { not_now.push((command, setting)); },
                     // Nothing runs any more, which is what was wanted.
                     Err(e) => { tracing::info!(run = %id, "nothing to stop: {e}"); run.had.push((command, Ok(Reply::Ok))); }
                 }
             }
             let had: Vec<_> = run.had.iter().map(|h| h.0).collect();
-            run.orders.retain(|o| !had.contains(&o.0));
+            run.orders.retain(|o| !had.contains(&o.0) && !not_now.iter().any(|n| n.0 == o.0));
+            // Given before it was ready, and now it shows that the agent must be started again for it.
+            if !not_now.is_empty() {
+                run.stir = true;
+                for (command, setting) in not_now {
+                    match self.set(command, chat, setting) { Ok(false) => {} Ok(true) => self.answer(command, Ok(Reply::Ok)), Err(e) => self.finish(command, Err(e)) }
+                }
+                continue;
+            }
             if at_work { return Ok(()); }
 
             let ready = run.ready;

@@ -138,3 +138,38 @@ async fn an_agent_that_could_not_sign_in_takes_no_message_while_it_ends() {
     wait_for("both are answered", || count(&w.history(&chat), |e| matches!(e, EventBody::MessageMoved { state: MessageState::Answered, .. })) == 2);
     w.loaf(&["close", &chat]);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_last_setting_counts_also_when_the_agent_ends_before_it_answers() {
+    for folders in [false, true] {
+        let mut w = World::asleep(Talk::Claude, json!({}));
+        let (chat, run, first) = w.half_started(&w.setup(), "one", false);
+        let mut l = loaf_pipe::Listener::bind(&format!("loaf-keeper-{run}")).unwrap();
+        w.start_engine();
+        let (mut r, mut to, _) = engine(&mut l).await;
+        begins(&mut to, run, chat).await;
+        let (id, line) = deliver(&mut r).await;
+        to.send(&record(4, Said::Out { id, line })).await.unwrap();
+        let moved = |state: &str| json!({ "type": "command_lifecycle", "command_uuid": first, "state": state });
+        for m in [says(5, moved("started")), says(6, json!({ "type": "result", "subtype": "success" })), says(7, moved("completed"))] { to.send(&m).await.unwrap(); }
+        let name = chat.to_string();
+        wait_for("it is answered", || w.history(&name).iter().any(|e| matches!(e.body, EventBody::MessageMoved { state: MessageState::Answered, .. })));
+        let (mut screen, mut say) = connect(&w, vec![]).await;
+        let mut ids = vec![];
+        for n in ["a", "b"] {
+            let (id, setting) = (CommandId::new(), if folders { Setting::Folders(vec![n.into()]) } else { Setting::Model(n.into()) });
+            say.send(&ToEngine::Do { id, command: Command::Set { chat, setting } }).await.unwrap();
+            ids.push(id);
+        }
+        if folders { assert!(matches!(next(&mut r).await, ToKeeper::End { .. })); } else {
+            for pos in [8, 9] { let (id, line) = deliver(&mut r).await; to.send(&record(pos, Said::Out { id, line })).await.unwrap(); }
+        }
+        // The engine has both before the agent ends.
+        say.send(&ToEngine::Do { id: CommandId::new(), command: Command::List }).await.unwrap();
+        loop { match next(&mut screen).await { FromEngine::Answer { result: Ok(Reply::Chats { .. }), .. } => break, FromEngine::Answer { id, result } => assert!(!folders && ids.contains(&id) && result.is_ok()), _ => {} } }
+        to.send(&record(if folders { 8 } else { 10 }, Said::Ended { code: Some(0), asked: folders })).await.unwrap();
+        wait_for("the end is saved", || !w.line(&name).running);
+        let line = w.line(&name);
+        if folders { assert_eq!(line.folders, [std::path::PathBuf::from("b")]); } else { assert_eq!(line.model.as_deref(), Some("b")); }
+    }
+}

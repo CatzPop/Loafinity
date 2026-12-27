@@ -186,7 +186,7 @@ impl Heart {
     }
 
     /// `false`: the answer comes when the agent has it. What it makes of it, it says itself: then the chat changes.
-    fn set(&mut self, id: CommandId, chat: ChatId, setting: Setting) -> Result<bool, Problem> {
+    pub(crate) fn set(&mut self, id: CommandId, chat: ChatId, setting: Setting) -> Result<bool, Problem> {
         let c = self.chat(chat)?;
         let l = &c.line;
         let same = match &setting { Setting::Model(m) => l.model.as_ref() == Some(m), Setting::Effort(e) => l.effort.as_ref() == Some(e), Setting::Permissions(p) => l.permissions == *p, Setting::Folders(f) => l.folders == *f };
@@ -270,8 +270,10 @@ impl Heart {
 
     fn add_image(&mut self, id: CommandId, image: &ImageData) -> Result<Reply, Problem> {
         // An agent that was given nonsense may refuse every message after it, because it stays in its chat.
-        let (kind, data) = (image.mime.strip_prefix("image/").is_some_and(|k| !k.is_empty()), image.base64.trim_end_matches('='));
-        if !kind || data.is_empty() || !image.base64.len().is_multiple_of(4) || !data.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/') { return Err(failed("this is no picture")); }
+        // How each kind begins, as base64.
+        let begins = match image.mime.as_str() { "image/png" => "iVBORw0KGgo", "image/jpeg" => "/9j/", "image/gif" => "R0lG", "image/webp" => "UklGR", _ => return Err(failed("only pictures of the kinds PNG, JPEG, GIF and WebP can be sent")) };
+        let data = image.base64.strip_suffix("==").or(image.base64.strip_suffix('=')).unwrap_or(&image.base64);
+        if !data.starts_with(begins) || !image.base64.len().is_multiple_of(4) || !data.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/') { return Err(failed("this is no such picture as it says")); }
         fits(image.base64.len())?;
         Ok(self.store.write(|w| { let reply = Reply::Image { name: w.add_image(image, now())? }; w.command_done(id, now(), &Ok(reply.clone()))?; Ok(reply) })?)
     }

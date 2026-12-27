@@ -34,6 +34,8 @@ impl Options {
         let var = |n: &str| env::var_os(n).filter(|v| !v.is_empty());
         let data = match var("LOAF_DATA") { Some(d) => d.into(), None => dirs::data_local_dir().context("Windows names no folder for the data of apps")?.join("Loafinity") };
         let keeper = match var("LOAF_KEEPER") { Some(k) => k.into(), None => env::current_exe()?.with_file_name("loaf-keeper.exe") };
+        // The keeper works in another folder, and gets paths in this one.
+        let data = std::path::absolute(data)?;
         Ok(Self { data, pipe: var("LOAF_PIPE").and_then(|p| p.into_string().ok()).unwrap_or_else(default_pipe), keeper })
     }
 }

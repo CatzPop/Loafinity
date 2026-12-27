@@ -51,7 +51,7 @@ async fn a_picture_goes_with_a_message() {
         w.start_engine();
         let mut s = Screen::new(&w, vec![]).await;
         let picture = |base64: &str| Command::AddImage { image: ImageData { mime: "image/png".into(), base64: base64.into() } };
-        assert!(s.ask(picture("no base64!")).await.is_err());
+        for bad in ["no base64!", "iVBORw0KGgo===", "R0lGODlh"] { assert!(s.ask(picture(bad)).await.is_err(), "{bad}"); }
         let Ok(Reply::Image { name }) = s.ask(picture("iVBORw0KGgo=")).await else { panic!("no picture") };
         let send = |name: &str| Command::Send { chat, text: "look".into(), attachments: vec![Attachment::Image { name: name.into(), mime: "image/png".into() }], when: When::Soon };
         assert_eq!(s.ask(send("other.png")).await, Err(Problem::NotThere { what: "picture".into() }));
@@ -126,4 +126,19 @@ async fn a_deleted_chat_leaves_nothing_behind() {
     w.kill_engine();
     w.start_engine();
     assert_eq!(w.loaf(&["list"])["chats"], json!([]));
+}
+
+#[test]
+fn a_setting_given_while_the_engine_still_reads_the_log_starts_the_agent_again() {
+    let mut w = World::new(Talk::Acp, json!({ "grok": true }));
+    let chat = w.start("hello");
+    w.at_rest(&chat);
+    wait_for("it is answered", || count(&w.history(&chat), |e| matches!(e, EventBody::MessageMoved { state: MessageState::Answered, .. })) == 1);
+    w.kill_engine();
+    w.start_engine();
+    // Grok takes this one only at its start.
+    let said = w.loaf(&["set", &chat, "--permissions", "auto"]);
+    assert_eq!(said["kind"], "ok", "{said}");
+    let line = w.line(&chat);
+    assert_eq!((line.permissions, line.running, asked_ends(&w.history(&chat))), (Permissions::Auto, false, 1));
 }

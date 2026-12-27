@@ -39,7 +39,7 @@ async fn talk(start: &Start, from: u64, link: u64, tx: &Sender<Msg>) -> Says {
     let (mut r, mut w) = loop {
         // A keeper listens before it makes its log. So the log was there before, and nobody listens: it is gone. Asked in the other order, one
         // that is just starting would be taken for dead.
-        let had_log = start.spec.log.exists();
+        let had_log = match start.spec.log.try_exists() { Ok(there) => there, Err(e) => { tracing::error!(%run, "the log can't be looked at: {e}"); return Says::Down } };
         match loaf_pipe::connect(&start.spec.pipe, Duration::from_millis(50)).await {
             Ok(c) => break c,
             Err(e) if e.kind() != io::ErrorKind::NotFound => { tracing::warn!(%run, "the keeper can't be reached: {e}"); return Says::Down }
