@@ -1,6 +1,6 @@
 name: Test
 
-# Started by hand: gh workflow run test.yml -f crates="loaf-core loaf-store" -f systems="linux mac"
+# Started by hand: gh workflow run test.yml -f crates="loaf-core loaf-agent-acp" -f systems="linux mac"
 on:
   workflow_dispatch:
     inputs:
@@ -15,14 +15,30 @@ permissions:
   contents: read
 
 jobs:
+  # An unknown name must fail here, or a run could be green without having tested anything.
+  systems:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      list: ${{ steps.pick.outputs.list }}
+    steps:
+      - id: pick
+        env:
+          SYSTEMS: ${{ inputs.systems }}
+        run: |
+          list=$(jq -cn --arg s "$SYSTEMS" '
+            {windows: "windows-latest", mac: "macos-latest", linux: "ubuntu-latest"} as $os
+            | [$s | splits("[ ,]+") | select(. != "")] | unique
+            | if length == 0 then error("no system named") else . end
+            | map({system: ., os: ($os[.] // error("unknown system: " + .))})')
+          echo "list=$list" >> "$GITHUB_OUTPUT"
+
   test:
+    needs: systems
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { system: windows, os: windows-latest }
-          - { system: mac, os: macos-latest }
-          - { system: linux, os: ubuntu-latest }
+        include: ${{ fromJSON(needs.systems.outputs.list) }}
     name: ${{ matrix.system }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
@@ -31,14 +47,10 @@ jobs:
         shell: bash
     env:
       CRATES: ${{ inputs.crates }}
-      WANTED: ${{ contains(inputs.systems, matrix.system) }}
     steps:
-      - if: env.WANTED == 'true'
-        uses: actions/checkout@v5
-      - if: env.WANTED == 'true'
-        run: rustup update stable --no-self-update && rustup default stable && rustup component add clippy && rustc --version
-      - if: env.WANTED == 'true'
-        uses: actions/cache@v5
+      - uses: actions/checkout@v5
+      - run: rustup update stable --no-self-update && rustup default stable && rustup component add clippy && rustc --version
+      - uses: actions/cache@v5
         with:
           path: |
             ~/.cargo/registry
@@ -48,12 +60,11 @@ jobs:
             ${{ matrix.system }}-${{ hashFiles('Cargo.lock') }}-
             ${{ matrix.system }}-
       - name: Tests
-        if: env.WANTED == 'true'
         run: |
           read -ra names <<< "$CRATES"
           cargo test --locked --no-fail-fast "${names[@]/#/--package=}"
       - name: Clippy
-        if: env.WANTED == 'true' && !cancelled()
+        if: ${{ !cancelled() }}
         run: |
           read -ra names <<< "$CRATES"
           cargo clippy --locked --all-targets "${names[@]/#/--package=}" -- -D warnings
