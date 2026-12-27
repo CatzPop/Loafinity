@@ -1,0 +1,41 @@
+//! The real engine and somebody who talks to it. No window, no agent.
+
+use loaf_core::{command::*, ids::*};
+use std::{os::windows::process::CommandExt, path::Path, process::{Child, Command as Program, Stdio}, time::Duration};
+
+const SOON: Duration = Duration::from_secs(20);
+
+struct Engine(Child);
+impl Drop for Engine { fn drop(&mut self) { self.0.kill().ok(); self.0.wait().ok(); } }
+fn engine(data: &Path, pipe: &str) -> Engine {
+    Engine(Program::new(env!("CARGO_BIN_EXE_loaf-engine")).env("LOAF_DATA", data).env("LOAF_PIPE", pipe).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).creation_flags(0x0800_0000).spawn().unwrap())
+}
+async fn hello(pipe: &str) -> (loaf_pipe::Reader, loaf_pipe::Writer) {
+    let (mut r, mut w) = loaf_pipe::connect(pipe, SOON).await.unwrap();
+    w.send(&ToEngine::Hello { protocol: PROTOCOL, screen: "test".into(), have_pos: None, watch: vec![] }).await.unwrap();
+    assert!(matches!(next(&mut r).await, FromEngine::Hello { protocol: PROTOCOL, .. }));
+    (r, w)
+}
+async fn next(r: &mut loaf_pipe::Reader) -> FromEngine { tokio::time::timeout(SOON, r.next()).await.expect("the engine says nothing").unwrap().expect("the engine hung up") }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn greets_answers_and_quits() {
+    let dir = tempfile::tempdir().unwrap();
+    let pipe = format!("loaf-test-{}", CommandId::new());
+    let mut first = engine(dir.path(), &pipe);
+    let (mut r, mut w) = hello(&pipe).await;
+    // One engine at a time: the second ends by itself, and the first goes on.
+    let mut second = engine(dir.path(), &pipe);
+    assert!(!tokio::task::spawn_blocking(move || second.0.wait().unwrap()).await.unwrap().success());
+    let mut ask = async |command| { let id = CommandId::new(); w.send(&ToEngine::Do { id, command }).await.unwrap(); match next(&mut r).await { FromEngine::Answer { id: of, result } if of == id => result, m => panic!("{m:?}") } };
+    assert_eq!(ask(Command::List).await, Ok(Reply::Chats { chats: vec![] }));
+    assert!(matches!(ask(Command::Stop { chat: ChatId::new() }).await, Err(Problem::Failed { .. })));
+    // Ended by force while somebody is connected: the next one still gets the name.
+    first.0.kill().unwrap();
+    first.0.wait().unwrap();
+    first = engine(dir.path(), &pipe);
+    let (mut r, mut w) = hello(&pipe).await;
+    w.send(&ToEngine::Do { id: CommandId::new(), command: Command::Quit { stop_chats: false } }).await.unwrap();
+    assert!(matches!(next(&mut r).await, FromEngine::Answer { result: Ok(Reply::Ok), .. }));
+    assert!(tokio::task::spawn_blocking(move || first.0.wait().unwrap()).await.unwrap().success());
+}

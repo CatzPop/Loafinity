@@ -1,1 +1,65 @@
-//! Runs the chats without a window
+//! The engine: runs the chats without a window. Keepers hold the agents, plug-ins translate, the database remembers; this joins them.
+//!
+//! **Half built** (board step 19). There: the lines to screens (`screens`) and to a keeper (`link`, not used and not tried yet), and a `heart` that
+//! greets screens and answers `list`, `history`, `search`, `usage` and `quit`. Not there: running a chat. Everything else is refused.
+//!
+//! - `heart`: the one place that decides. One message at a time, and the only one that uses the database.
+//!
+//! How nothing is to be lost when the engine dies:
+//! - A run is saved before its keeper is started. A run without a log at the next start: its keeper is started then.
+//! - After a restart each open run's log is played to a new plug-in from the start. What it gives for records up to `read_pos` is
+//!   dropped, except its own lines for the agent: the keeper ignores those it had.
+//! - A message is saved as `Sent` before it goes to the keeper. After a restart what is still `Sent` is handed over again, with the same line id.
+//! - `Stop` and `Set` are answered when the keeper has them, `Close` and `Delete` when the agent has ended. A screen that got no answer asks again.
+
+mod heart;
+#[allow(dead_code)] // until the heart runs chats
+mod link;
+mod screens;
+
+use anyhow::{Context, Result};
+use loaf_pipe::Listener;
+use loaf_store::Store;
+use std::{env, path::PathBuf, time::{Duration, Instant}};
+
+pub struct Options { /** History, logs and the keeper's copy. */ pub data: PathBuf, pub pipe: String, /** The keeper's program. */ pub keeper: PathBuf }
+
+impl Options {
+    /// `LOAF_DATA`, `LOAF_PIPE` and `LOAF_KEEPER`, for tests; else the usual places.
+    pub fn from_env() -> Result<Self> {
+        let var = |n: &str| env::var_os(n).filter(|v| !v.is_empty());
+        let data = match var("LOAF_DATA") { Some(d) => d.into(), None => dirs::data_local_dir().context("Windows names no folder for the data of apps")?.join("Loafinity") };
+        let keeper = match var("LOAF_KEEPER") { Some(k) => k.into(), None => env::current_exe()?.with_file_name("loaf-keeper.exe") };
+        Ok(Self { data, pipe: var("LOAF_PIPE").and_then(|p| p.into_string().ok()).unwrap_or_else(default_pipe), keeper })
+    }
+}
+
+/// The same as `default_pipe` in `crates/cli/src/client.rs`; a test compares them.
+fn default_pipe() -> String {
+    let user = env::var("USERNAME").unwrap_or_default().to_lowercase();
+    let user: String = user.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_string() } else { format!("_{:x}", c as u32) }).collect();
+    format!("loafinity-engine-{user}")
+}
+
+/// Runs until a screen says quit.
+pub fn run(o: Options) -> Result<()> {
+    // First: it also makes sure that no other engine works with this folder.
+    let store = Store::open(o.data.join("history.db"))?;
+    let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
+    let _in = runtime.enter();
+    // A screen of an engine that just died may hold the name for a moment.
+    let until = Instant::now() + Duration::from_secs(10);
+    let listener = loop {
+        match Listener::bind(&o.pipe) {
+            Ok(l) => break l,
+            Err(e) if Instant::now() > until => return Err(e).with_context(|| format!("another engine listens on {}", o.pipe)),
+            Err(_) => std::thread::sleep(Duration::from_millis(20)),
+        }
+    };
+    let keeper = loaf_keeper::place(&o.data.join("keeper"), &o.keeper).map_err(|e| format!("the program that holds agents can't be used ({}): {e}", o.keeper.display()));
+    if let Err(e) = &keeper { tracing::error!("{e}"); }
+    // On this thread, not on one of the runtime's: the database makes it wait.
+    runtime.block_on(heart::run(store, o.data.join("runs"), keeper, listener))?;
+    runtime.shutdown_timeout(Duration::from_secs(1));
+    Ok(())
+}

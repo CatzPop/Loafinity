@@ -1,0 +1,95 @@
+//! The line to one keeper: starts it if it was never there, reads its log through its pipe, or from the file when it is gone.
+
+use crate::heart::Msg;
+use loaf_core::{ids::RunId, keeper::*};
+use loaf_keeper::log::{LogError, Reader};
+use loaf_pipe::ReadError;
+use std::{io, path::PathBuf, time::Duration};
+use tokio::{sync::mpsc::{Sender, UnboundedSender, unbounded_channel}, time::{Instant, sleep}};
+
+/// How long a new keeper may take until it listens. Long: the PC may be very busy.
+const PATIENCE: Duration = Duration::from_secs(60);
+
+pub(crate) enum Says {
+    /// Connected; what goes in here goes to the keeper. The connection ends when it is dropped.
+    Up(UnboundedSender<ToKeeper>),
+    Said(FromKeeper),
+    /// The connection is lost, or there was none. The keeper may still be there.
+    Down,
+    /// There is no keeper any more, and every record in its log was given.
+    Gone(Option<String>),
+}
+
+/// How a keeper is started. `file`: where its `spec` is put for it.
+#[derive(Clone)]
+pub(crate) struct Start { pub program: Result<PathBuf, String>, pub spec: KeeperSpec, pub file: PathBuf }
+
+/// `link` comes back in every message, so the heart can tell an old line from a new one.
+pub(crate) async fn follow(start: Start, from: u64, link: u64, wait: Duration, tx: Sender<Msg>) {
+    sleep(wait).await;
+    let run = start.spec.run;
+    let last = talk(&start, from, link, &tx).await;
+    tx.send(Msg::Keeper { run, link, says: last }).await.ok();
+}
+
+async fn talk(start: &Start, from: u64, link: u64, tx: &Sender<Msg>) -> Says {
+    let run = start.spec.run;
+    let until = Instant::now() + PATIENCE;
+    let mut tried = false;
+    let (mut r, mut w) = loop {
+        // A keeper listens before it makes its log. So the log was there before, and nobody listens: it is gone. Asked in the other order, one
+        // that is just starting would be taken for dead.
+        let had_log = start.spec.log.exists();
+        match loaf_pipe::connect(&start.spec.pipe, Duration::from_millis(50)).await {
+            Ok(c) => break c,
+            Err(e) if e.kind() != io::ErrorKind::NotFound => { tracing::warn!(%run, "the keeper can't be reached: {e}"); return Says::Down }
+            Err(_) if had_log => return Says::Gone(read_file(start, from, link, tx).await.err().map(|e| e.to_string())),
+            // Also when an engine before us died while it started one. Two of them do no harm: only one gets the pipe.
+            Err(_) if !tried => {
+                tried = true;
+                let s = start.clone();
+                let done = tokio::task::spawn_blocking(move || launch(&s)).await;
+                if let Err(e) = done.unwrap_or_else(|e| Err(e.to_string())) { return Says::Gone(Some(e)); }
+            }
+            Err(_) => {
+                if let Some(why) = loaf_keeper::why_not_started(&start.file) { return Says::Gone(Some(why)); }
+                if Instant::now() > until {
+                    // Without it a late keeper can't start any more.
+                    std::fs::remove_file(&start.file).ok();
+                    return Says::Gone(Some("the program that holds the agent didn't start".into()));
+                }
+            }
+        }
+    };
+    let (to, mut told) = unbounded_channel();
+    for m in [ToKeeper::Hello { protocol: PROTOCOL }, ToKeeper::ReadFrom { pos: from }] { to.send(m).ok(); }
+    if tx.send(Msg::Keeper { run, link, says: Says::Up(to) }).await.is_err() { return Says::Down; }
+    // Its own task: a line must be written to its end.
+    let mut writing = tokio::spawn(async move { while let Some(m) = told.recv().await { if w.send(&m).await.is_err() { return; } } });
+    loop {
+        let m = tokio::select! { m = r.next::<FromKeeper>() => m, _ = &mut writing => return Says::Down };
+        match m {
+            Ok(Some(m)) => if tx.send(Msg::Keeper { run, link, says: Says::Said(m) }).await.is_err() { return Says::Down },
+            Err(ReadError::NotUnderstood { why, .. }) => tracing::error!(%run, "a line of the keeper can't be read: {why}"),
+            Ok(None) | Err(_) => { writing.abort(); return Says::Down }
+        }
+    }
+}
+
+fn launch(s: &Start) -> Result<(), String> {
+    let program = s.program.clone()?;
+    if let Some(f) = s.file.parent() { std::fs::create_dir_all(f).map_err(|e| e.to_string())?; }
+    std::fs::write(&s.file, serde_json::to_vec(&s.spec).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    let started = loaf_keeper::start(&program, &s.file).map_err(|e| { std::fs::remove_file(&s.file).ok(); format!("{}: {e}", program.display()) })?;
+    if !started.free { tracing::warn!(run = %s.spec.run, "Windows may end this chat together with the program that started the engine"); }
+    Ok(())
+}
+
+async fn read_file(start: &Start, from: u64, link: u64, tx: &Sender<Msg>) -> Result<(), LogError> {
+    let (log, run, tx): (_, RunId, _) = (start.spec.log.clone(), start.spec.run, tx.clone());
+    tokio::task::spawn_blocking(move || {
+        let mut r = Reader::open(&log, from)?;
+        while let Some(record) = r.next()? { if tx.blocking_send(Msg::Keeper { run, link, says: Says::Said(FromKeeper::Record { record }) }).is_err() { break; } }
+        Ok(())
+    }).await.unwrap_or_else(|e| Err(io::Error::other(e).into()))
+}
