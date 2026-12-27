@@ -3,7 +3,7 @@
 //! What agents do is taken from the queue as it comes and saved together, one write per run. Everything else waits for that write, so whatever a
 //! screen asks or is told, the history is as far as the plug-ins are. Commands are in `commands`, what goes to the agents in `runs`.
 
-use crate::{link::Says, runs::{Run, keep_unanswered, next_run, sent_in}, screens::{self, Screen, Seen}};
+use crate::{agents::{self, Told}, link::Says, runs::{Run, keep_unanswered, next_run, sent_in}, screens::{self, Screen, Seen}};
 use loaf_core::{Millis, command::*, event::*, ids::*};
 use loaf_pipe::Listener;
 use loaf_store::{After, SavedAgent, Store};
@@ -29,6 +29,8 @@ pub(crate) enum Msg {
     Keeper { run: RunId, link: u64, says: Says },
     /// Try the lines of this run again.
     Again(RunId),
+    /// What an agent that is to be added said it can do, or why it isn't added.
+    Asked { id: CommandId, setup: Box<AgentSetup>, told: Result<Told, String> },
     /// Which agents' programs are there.
     Found(HashMap<AgentId, bool>),
     /// This screen has waited long enough for the agents.
@@ -48,8 +50,10 @@ pub(crate) struct Heart {
     pub asking: HashMap<CommandId, Vec<u64>>,
     /// The chats as the screens know them.
     lines: HashMap<ChatId, ChatLine>,
-    /// `None`: not looked yet.
-    found: Option<HashMap<AgentId, bool>>,
+    /// Those not in it weren't looked for yet.
+    pub found: HashMap<AgentId, bool>,
+    /// All that were there at the start were looked for.
+    looked: bool,
     looking: bool,
     /// Who asked for the agents before that. A list that is wrong for a moment would be all that `loaf agents` ever sees.
     want_agents: Vec<(u64, CommandId)>,
@@ -61,8 +65,10 @@ pub(crate) fn now() -> Millis { SystemTime::now().duration_since(UNIX_EPOCH).map
 
 pub(crate) async fn run(store: Store, folder: PathBuf, keeper: Result<PathBuf, String>, listener: Listener) -> loaf_store::Result<()> {
     let (tx, mut rx) = channel(256);
-    let mut h = Heart { store, tx: tx.clone(), folder, keeper, screens: HashMap::new(), runs: HashMap::new(), asking: HashMap::new(), lines: HashMap::new(), found: None, looking: false, want_agents: vec![], links: 0 };
+    let mut h = Heart { store, tx: tx.clone(), folder, keeper, screens: HashMap::new(), runs: HashMap::new(), asking: HashMap::new(), lines: HashMap::new(), found: HashMap::new(), looked: false, looking: false, want_agents: vec![], links: 0 };
     h.take_over()?;
+    if let Err(e) = h.give_known_agents() { tracing::error!("Claude and Grok can't be put in the list of agents: {e}"); }
+    agents::end_left_over(&h.asked_in());
     h.look_for_agents();
     if let Err(e) = h.store.write(|w| w.tidy(now().saturating_sub(KEEP_ANSWERS))) { tracing::warn!("old answers to commands are still kept: {e}"); }
     tokio::spawn(screens::listen(listener, tx));
@@ -108,10 +114,11 @@ impl Heart {
             Msg::Left(id) => { self.screens.remove(&id); }
             Msg::Keeper { run, link, says } => self.keeper(run, link, says),
             Msg::Again(run) => self.again(run),
+            Msg::Asked { id, setup, told } => self.agent_asked(id, *setup, told),
             Msg::Found(found) => {
-                self.looking = false;
-                let changed: Vec<_> = found.iter().filter(|(a, f)| self.found.as_ref().and_then(|old| old.get(*a)) != Some(f)).map(|(a, _)| a.clone()).collect();
-                self.found = Some(found);
+                (self.looking, self.looked) = (false, true);
+                let changed: Vec<_> = found.iter().filter(|(a, f)| self.found.get(*a) != Some(f)).map(|(a, _)| a.clone()).collect();
+                self.found.extend(found);
                 for a in changed { self.agent_changed(&a); }
                 for (screen, id) in std::mem::take(&mut self.want_agents) {
                     let result = self.agents().map(|agents| Reply::Agents { agents }).map_err(Problem::from);
@@ -294,16 +301,16 @@ impl Heart {
 
     pub(crate) fn agents(&self) -> loaf_store::Result<Vec<AgentLine>> {
         Ok(self.store.agents()?.into_iter().map(|SavedAgent { setup: s, tested, abilities, limits }| AgentLine {
-            found: self.found.as_ref().and_then(|f| f.get(&s.id)).copied().unwrap_or(false), id: s.id, name: s.name, talk: s.talk, program: s.program, args: s.args, env_names: s.env.0.into_keys().collect(), tested, abilities, limits,
+            found: self.found.get(&s.id).copied(), id: s.id, name: s.name, talk: s.talk, program: s.program, args: s.args, env_names: s.env.0.into_keys().collect(), tested, abilities, limits,
         }).collect())
     }
-    fn agent_changed(&mut self, agent: &AgentId) {
+    pub(crate) fn agent_changed(&mut self, agent: &AgentId) {
         match self.agents() {
             Ok(all) => if let Some(a) = all.into_iter().find(|a| a.id == *agent) { self.tell_all(&FromEngine::Agent { agent: Box::new(a) }); },
             Err(e) => tracing::error!("the agents can't be read: {e}"),
         }
     }
-    pub(crate) fn looks_for_the_first_time(&self) -> bool { self.looking && self.found.is_none() }
+    pub(crate) fn looks_for_the_first_time(&self) -> bool { self.looking && !self.looked }
     /// Answers when it is known which are there. When that takes too long it says so: "not looked yet" is not "not there".
     pub(crate) fn agents_later(&mut self, screen: u64, id: CommandId) {
         self.want_agents.push((screen, id));
@@ -315,8 +322,8 @@ impl Heart {
         if self.looking { return; }
         let Ok(agents) = self.store.agents() else { return };
         self.looking = true;
-        let (tx, before) = (self.tx.clone(), self.found.clone().unwrap_or_default());
-        tokio::spawn(async move { tx.send(Msg::Found(tokio::task::spawn_blocking(move || look_for(&agents)).await.unwrap_or(before))).await.ok(); });
+        let tx = self.tx.clone();
+        tokio::spawn(async move { tx.send(Msg::Found(tokio::task::spawn_blocking(move || look_for(&agents)).await.unwrap_or_default())).await.ok(); });
     }
 }
 

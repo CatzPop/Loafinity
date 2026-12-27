@@ -113,7 +113,7 @@ pub(crate) struct Want { pub chat: ChatId, pub agent: AgentId, pub folder: PathB
 impl Run {
     /// `saved`: up to there its log is in the history already.
     pub fn new(chat: ChatId, (agent, talk): (AgentId, Talk), spec: RunSpec, log: PathBuf, pipe: String, program: Result<PathBuf, String>, saved: u64) -> Self {
-        let plugin: Box<dyn Plugin> = match talk { Talk::Claude => Box::new(Claude::new(spec.clone())), Talk::Acp => Box::new(Acp::new(spec.clone())) };
+        let plugin = plugin_for(talk, spec.clone());
         let file = log.with_extension("spec");
         let start = Start { program, spec: KeeperSpec { run: spec.run, chat, launch: plugin.launch(), log, pipe }, file, fresh: saved == 0 };
         Self {
@@ -668,6 +668,8 @@ impl Heart {
         }
     }
 }
+
+pub(crate) fn plugin_for(talk: Talk, spec: RunSpec) -> Box<dyn Plugin> { match talk { Talk::Claude => Box::new(Claude::new(spec)), Talk::Acp => Box::new(Acp::new(spec)) } }
 
 /// A run that isn't saved yet, and not started. `logs`: their folder.
 pub(crate) fn new_run(store: &Store, logs: &Path, keeper: &Result<PathBuf, String>, w: Want) -> Result<Run, Problem> {

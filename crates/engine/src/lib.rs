@@ -2,9 +2,10 @@
 //!
 //! - `heart`: the one place that decides. One message at a time, and the only one that uses the database.
 //! - `commands`: what a screen can ask. `runs`: an agent at work, and what goes to it. Both are parts of the heart.
+//! - `agents`: which agents there are. A new one is started once, to ask what it can do.
 //! - `screens` and `link`: the lines to screens and to a keeper. They decide nothing.
 //!
-//! Not there yet, and refused: `add_agent`, `trust_folder` (11).
+//! Not there yet, and refused: `trust_folder` (23).
 //!
 //! How nothing is to be lost when the engine dies:
 //! - A run is saved before its keeper is started. A run without a log at the next start: its keeper is started then.
@@ -22,6 +23,7 @@
 //!   the agent ended before its first turn: the next one might end the same way, and so on for good.
 //! - A setting an agent can't take while it runs ends it between two turns, and the next message starts it again with that.
 
+mod agents;
 mod commands;
 mod heart;
 mod link;

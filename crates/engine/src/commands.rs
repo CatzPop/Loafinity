@@ -8,7 +8,7 @@ use std::time::Duration;
 /// A longer first line is cut to be a title.
 const TITLE: usize = 200;
 
-fn failed(text: &str) -> Problem { Problem::Failed { text: text.into() } }
+pub(crate) fn failed(text: &str) -> Problem { Problem::Failed { text: text.into() } }
 
 fn title(text: &str) -> Option<EventBody> {
     let title: String = text.lines().map(str::trim).find(|l| !l.is_empty())?.chars().take(TITLE).collect();
@@ -16,7 +16,7 @@ fn title(text: &str) -> Option<EventBody> {
 }
 
 /// A name the user typed.
-fn name(typed: &str) -> Result<String, Problem> {
+pub(crate) fn name(typed: &str) -> Result<String, Problem> {
     let name = typed.split_whitespace().collect::<Vec<_>>().join(" ");
     if name.is_empty() { Err(failed("the name is empty")) } else { Ok(name.chars().take(TITLE).collect()) }
 }
@@ -60,6 +60,8 @@ impl Heart {
             Command::RenameArea { area, name: typed } => name(&typed).and_then(|n| self.done(id, |w| w.rename_area(area, &n))).and_then(|()| self.tell_areas(|a| a.id == area)),
             Command::RemoveArea { area } => self.remove_area(id, area),
             Command::AddImage { image } => self.add_image(id, &image),
+            Command::AddAgent { agent } => match self.add_agent(id, agent) { Ok(()) => { self.asking.insert(id, vec![screen]); return } Err(e) => Err(e) },
+            Command::RemoveAgent { agent } => self.remove_agent(id, &agent),
             Command::Agents if self.looks_for_the_first_time() => return self.agents_later(screen, id),
             Command::Watch { chat, after_seq } => match self.chat(chat) {
                 Ok(_) => {
@@ -321,7 +323,7 @@ impl Heart {
         Ok(())
     }
     /// A command that is answered with "ok" when `f` is saved.
-    fn done<T>(&mut self, id: CommandId, f: impl FnOnce(&Writer) -> loaf_store::Result<T>) -> Result<T, Problem> {
+    pub(crate) fn done<T>(&mut self, id: CommandId, f: impl FnOnce(&Writer) -> loaf_store::Result<T>) -> Result<T, Problem> {
         Ok(self.store.write(|w| { let t = f(w)?; w.command_done(id, now(), &Ok(Reply::Ok))?; Ok(t) })?)
     }
     fn waits(&self, chat: ChatId) -> Result<bool, Problem> { Ok(self.store.messages(MessageState::Waiting)?.iter().any(|m| m.chat == chat)) }

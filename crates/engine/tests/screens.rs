@@ -27,7 +27,7 @@ async fn greets_answers_and_quits() {
     // One engine at a time: the second ends by itself, and the first goes on.
     let mut second = engine(dir.path(), &pipe);
     assert!(!tokio::task::spawn_blocking(move || second.0.wait().unwrap()).await.unwrap().success());
-    let mut ask = async |command| { let id = CommandId::new(); w.send(&ToEngine::Do { id, command }).await.unwrap(); match next(&mut r).await { FromEngine::Answer { id: of, result } if of == id => result, m => panic!("{m:?}") } };
+    let mut ask = async |command| { let id = CommandId::new(); w.send(&ToEngine::Do { id, command }).await.unwrap(); loop { match next(&mut r).await { FromEngine::Answer { id: of, result } if of == id => return result, FromEngine::Agent { .. } => {} m => panic!("{m:?}") } } };
     assert_eq!(ask(Command::List).await, Ok(Reply::Chats { chats: vec![] }));
     assert!(matches!(ask(Command::Stop { chat: ChatId::new() }).await, Err(Problem::NotThere { .. })));
     // Ended by force while somebody is connected: the next one still gets the name.
@@ -36,6 +36,8 @@ async fn greets_answers_and_quits() {
     first = engine(dir.path(), &pipe);
     let (mut r, mut w) = hello(&pipe).await;
     w.send(&ToEngine::Do { id: CommandId::new(), command: Command::Quit { stop_chats: false } }).await.unwrap();
-    assert!(matches!(next(&mut r).await, FromEngine::Answer { result: Ok(Reply::Ok), .. }));
+    // Whether Claude and Grok are on this PC may be told first.
+    let answer = loop { match next(&mut r).await { FromEngine::Agent { .. } => {} m => break m } };
+    assert!(matches!(answer, FromEngine::Answer { result: Ok(Reply::Ok), .. }));
     assert!(tokio::task::spawn_blocking(move || first.0.wait().unwrap()).await.unwrap().success());
 }

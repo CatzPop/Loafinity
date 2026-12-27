@@ -1,7 +1,7 @@
 //! From what a person types to what the engine wants: ids, pictures, answers.
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use loaf_core::{command::*, event::*, ids::*, plugin::ImageData};
+use loaf_core::{command::*, event::*, ids::*, plugin::{Env, ImageData}};
 use std::path::{Path, PathBuf};
 
 /// Short enough to type. The end, because ids made at the same time begin the same.
@@ -47,6 +47,18 @@ fn one_named<'a, T: Copy + ToString + std::str::FromStr>(what: &str, typed: &str
 
 /// The engine runs in another folder, so it gets whole paths.
 pub fn absolute(p: &Path) -> Result<PathBuf> { std::path::absolute(p).with_context(|| format!("not a path: {:?}", p.display().to_string())) }
+
+/// An agent as it was typed: a name, and a program with its arguments.
+pub fn new_agent(name: String, talk: Talk, env: &[String], command: Vec<String>) -> Result<AgentSetup> {
+    let id = name.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join("-").to_lowercase();
+    ensure!(!id.is_empty(), "the name needs a letter or a number");
+    let env = env.iter().map(|e| e.split_once('=').filter(|(k, _)| !k.is_empty()).map(|(k, v)| (k.into(), v.into())).with_context(|| "--env wants NAME=VALUE")).collect::<Result<_>>()?;
+    let mut args = command.into_iter();
+    let program = PathBuf::from(args.next().context("the start command is missing")?);
+    // A bare name is looked up in the search path, by whoever starts it.
+    let program = if program.components().count() == 1 && !program.has_root() { program } else { absolute(&program)? };
+    Ok(AgentSetup { id: id.into(), name, talk, program, args: args.collect(), env: Env(env) })
+}
 
 pub fn same_path(a: &Path, b: &Path) -> bool {
     let plain = |p: &Path| p.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_lowercase();

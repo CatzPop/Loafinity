@@ -197,6 +197,9 @@ enum What {
     },
     /// The agents, their models and limits
     Agents,
+    /// Add or remove an agent
+    #[command(subcommand)]
+    Agent(AgentWhat),
     /// Let agents work in a folder
     Trust { folder: PathBuf },
     /// The projects and their areas
@@ -221,6 +224,32 @@ enum What {
         stop_chats: bool,
     },
 }
+
+#[derive(Subcommand)]
+enum AgentWhat {
+    /// Add one with a name and its start command. It is started once and asked what it can do, which costs no tokens
+    Add {
+        /// How it is shown. Its short name, for `loaf start`, is made of this: "Open Code" becomes open-code
+        name: String,
+        /// How it is controlled
+        #[arg(long, default_value = "acp")]
+        talk: How,
+        /// Something for its environment
+        #[arg(long, value_name = "NAME=VALUE")]
+        env: Vec<String>,
+        /// Change the one that is there: its whole start command and environment
+        #[arg(long)]
+        change: bool,
+        /// The start command, last: a program and its arguments
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true, value_name = "COMMAND")]
+        command: Vec<String>,
+    },
+    /// Its chats stay
+    Remove { agent: String },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum How { Acp, Claude }
 
 #[derive(Subcommand)]
 enum AreaWhat {
@@ -338,6 +367,12 @@ async fn run(cli: Cli) -> Result<()> {
         What::Search { text, chat, limit } => Command::Search { text, chat: chat.map(|x| find::chat(&c.picture, &x)).transpose()?, limit },
         What::Usage { chat } => Command::Usage { chat: chat.map(|x| find::chat(&c.picture, &x)).transpose()? },
         What::Agents => Command::Agents,
+        What::Agent(AgentWhat::Add { name, talk, env, change, command }) => {
+            let agent = find::new_agent(name, match talk { How::Acp => Talk::Acp, How::Claude => Talk::Claude }, &env, command)?;
+            ensure!(change || !c.picture.agents.iter().any(|a| a.id == agent.id), "there is an agent {} already; --change gives it this start command", agent.id);
+            Command::AddAgent { agent }
+        }
+        What::Agent(AgentWhat::Remove { agent }) => Command::RemoveAgent { agent: agent.into() },
         What::Trust { folder } => Command::TrustFolder { folder: find::absolute(&folder)? },
         What::File { chat, area, .. } => {
             let chat = find::chat(&c.picture, &chat)?;
@@ -390,6 +425,7 @@ fn reply(p: &Picture, r: Reply, as_json: bool, all: bool) -> Result<()> {
         Reply::Accepted { message } => format!("accepted: message {message}\n"),
         Reply::Image { name } => format!("picture {name}\n"),
         Reply::AreaAdded { area } => format!("made area {}\n", find::short(area)),
+        Reply::AgentAdded { agent, note } => format!("added agent {agent}\n{}", note.map_or(String::new(), |n| format!("{}\n", show::clean(&n)))),
         Reply::Chats { chats } => show::chats(p, chats, all),
         Reply::Events { events, more } => {
             if let Some(first) = events.first().filter(|_| more) { print(&format!("(older ones: --before {})\n", first.seq))?; }

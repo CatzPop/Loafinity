@@ -204,15 +204,16 @@ async fn screens_do_not_wait_until_the_agents_are_looked_for() {
     let asked = std::time::Instant::now();
     say.send(&ToEngine::Do { id: CommandId::new(), command: Command::Agents }).await.unwrap();
     let FromEngine::Hello { picture, .. } = next(&mut screen).await else { panic!("no hello") };
-    assert!(!picture.agents[0].found, "it was looked for first");
+    let found_in = |agents: &[AgentLine]| agents.iter().find(|a| a.id.0 == "fake").unwrap().found;
+    assert_eq!(found_in(&picture.agents), None, "it was looked for first");
     // Who asks only once gets no wrong answer, unless it takes longer than ten seconds: then the answer comes first.
     let (mut found, mut answered) = (false, false);
     while !found || !answered {
         match next(&mut screen).await {
-            FromEngine::Agent { agent } => { assert!(agent.found); found = true; }
+            FromEngine::Agent { agent } => if agent.id.0 == "fake" { assert_eq!(agent.found, Some(true)); found = true; },
             FromEngine::Answer { result, .. } => {
                 let Ok(Reply::Agents { agents }) = result else { panic!("{result:?}") };
-                assert!(agents[0].found == found && (found || asked.elapsed() > Duration::from_secs(9)), "a wrong answer after {:?}", asked.elapsed());
+                assert!((found_in(&agents) == Some(true)) == found && (found || asked.elapsed() > Duration::from_secs(9)), "a wrong answer after {:?}", asked.elapsed());
                 answered = true;
             }
             _ => {}

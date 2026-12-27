@@ -1,0 +1,174 @@
+//! Which agents there are. A new one is started once and asked what it can do: without a message, so it costs no tokens.
+//!
+//! It is held by a keeper like any other, so nothing it starts is left behind. It works in an empty folder of ours: it is no project of the
+//! user, and nothing in it can set anything up. The log of that keeper is all there is of it, so an engine that finds one at its start ends it.
+
+use crate::{commands::{failed, name}, heart::{Heart, Msg, now}, link::{self, Says, Start}, runs::plugin_for};
+use loaf_core::{command::*, event::*, ids::*, keeper::*, plugin::*};
+use std::{io, path::{Path, PathBuf}, time::Duration};
+use tokio::{sync::mpsc::channel, time::timeout};
+
+/// `loaf` waits a minute for an answer.
+const ANSWER_WITHIN: Duration = Duration::from_secs(45);
+const END_WITHIN_MS: u64 = 2000;
+/// The known agents that were put in the list once. One the user has removed doesn't come back.
+const GIVEN: &str = "given_agents";
+
+/// What a new agent said. `note`: what the user still has to do.
+pub(crate) struct Told { abilities: Abilities, note: Option<String> }
+
+/// How to start those we know, once they are installed. Everybody signs in to them in their own program.
+fn known() -> [AgentSetup; 2] {
+    let agent = |id: &str, name: &str, talk, args: &[&str]| AgentSetup { id: id.into(), name: name.into(), talk, program: id.into(), args: args.iter().map(|a| a.to_string()).collect(), env: Env::default() };
+    [agent("claude", "Claude Code", Talk::Claude, &[]), agent("grok", "Grok Build", Talk::Acp, &["--no-auto-update", "agent", "--no-leader", "stdio"])]
+}
+
+impl Heart {
+    /// Where new agents are asked.
+    pub(crate) fn asked_in(&self) -> PathBuf { self.folder.with_file_name("ask") }
+
+    /// They are not started for it: what they can do is known from their first chat on.
+    pub(crate) fn give_known_agents(&mut self) -> loaf_store::Result<()> {
+        let mut given: Vec<AgentId> = self.store.setting(GIVEN)?.unwrap_or_default();
+        let new: Vec<_> = known().into_iter().filter(|a| !given.contains(&a.id)).collect();
+        if new.is_empty() { return Ok(()); }
+        given.extend(new.iter().map(|a| a.id.clone()));
+        self.store.write(|w| {
+            // One that is there stays as it is, also when it can't be read.
+            for a in &new { if matches!(w.agent(&a.id), Ok(None)) { w.save_agent(a)?; } }
+            w.set_setting(GIVEN, &given)
+        })
+    }
+
+    fn runs_a_chat(&self, agent: &AgentId) -> Result<bool, Problem> { Ok(self.store.chats()?.iter().any(|c| c.running && c.agent == *agent)) }
+
+    /// An agent that is there may be changed, but one that can't be read isn't written over, and a running chat keeps its way of talking: after a
+    /// restart its log is read with that.
+    fn may_save(&self, setup: &AgentSetup) -> Result<(), Problem> {
+        let old = self.store.agent(&setup.id)?;
+        if old.is_some_and(|o| o.setup.talk != setup.talk) && self.runs_a_chat(&setup.id)? { return Err(failed("a chat with this agent is running, so the way of talking with it can't change; close the chat first")); }
+        Ok(())
+    }
+
+    /// The answer comes when the agent has told what it can do.
+    pub(crate) fn add_agent(&mut self, id: CommandId, mut setup: AgentSetup) -> Result<(), Problem> {
+        setup.name = name(&setup.name)?;
+        let short = &setup.id.0;
+        if short.is_empty() || short.chars().count() > 64 || !short.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.')) { return Err(failed("the short name of an agent can have letters, numbers, \"-\", \"_\" and \".\"")); }
+        self.may_save(&setup)?;
+        let (folder, keeper, tx) = (self.asked_in(), self.keeper.clone(), self.tx.clone());
+        tokio::spawn(async move {
+            let run = RunId::new();
+            let told = match timeout(ANSWER_WITHIN, ask(&folder, run, keeper, &setup)).await {
+                Ok(told) => told,
+                Err(_) => Err(format!("it didn't say what it can do within {} seconds; is this the command that starts it for other programs?", ANSWER_WITHIN.as_secs())),
+            };
+            tx.send(Msg::Asked { id, setup: Box::new(setup), told }).await.ok();
+            end(&folder, run).await;
+        });
+        Ok(())
+    }
+
+    pub(crate) fn agent_asked(&mut self, id: CommandId, setup: AgentSetup, told: Result<Told, String>) {
+        // Things may have changed meanwhile.
+        let told = told.map_err(|why| Problem::Failed { text: format!("the agent wasn't saved: {why}") }).and_then(|t| self.may_save(&setup).map(|()| t));
+        let Told { abilities, note } = match told { Ok(t) => t, Err(e) => return self.finish(id, Err(e)) };
+        let reply = Reply::AgentAdded { agent: setup.id.clone(), note };
+        let saved = self.store.write(|w| { w.save_agent(&setup)?; w.set_abilities(&setup.id, &abilities)?; w.command_done(id, now(), &Ok(reply.clone())) });
+        if let Err(e) = saved { return self.finish(id, Err(e.into())); }
+        self.found.insert(setup.id.clone(), true);
+        self.agent_changed(&setup.id);
+        self.answer(id, Ok(reply));
+    }
+
+    /// Also one that can't be read. Without it, nobody would know how to read the log of a running chat after a restart.
+    pub(crate) fn remove_agent(&mut self, id: CommandId, agent: &AgentId) -> Result<Reply, Problem> {
+        if self.runs_a_chat(agent)? { return Err(failed("a chat with this agent is running; close the chat first")); }
+        self.done(id, |w| w.remove_agent(agent))?;
+        self.found.remove(agent);
+        self.tell_all(&FromEngine::AgentRemoved { agent: agent.clone() });
+        Ok(Reply::Ok)
+    }
+}
+
+fn log_of(folder: &Path, run: RunId) -> PathBuf { folder.join(format!("{run}.log")) }
+fn pipe_of(run: RunId) -> String { format!("loaf-keeper-{run}") }
+
+/// Starts it and goes on until it is ready for a message.
+async fn ask(folder: &Path, run: RunId, program: Result<PathBuf, String>, setup: &AgentSetup) -> Result<Told, String> {
+    let cwd = folder.join("empty");
+    std::fs::create_dir_all(&cwd).map_err(|e| format!("{} can't be made: {e}", cwd.display()))?;
+    let spec = RunSpec {
+        run, agent: setup.launch(cwd), resume: None, new_session: SessionId(uuid::Uuid::new_v4().to_string()), folders: vec![], model: None, effort: None, permissions: Permissions::default(), note: None,
+        home: dirs::home_dir().ok_or("Windows names no folder of the user")?,
+    };
+    let mut plugin = plugin_for(setup.talk, spec);
+    let log = log_of(folder, run);
+    let start = Start { program, file: log.with_extension("spec"), spec: KeeperSpec { run, chat: ChatId::new(), launch: plugin.launch(), log, pipe: pipe_of(run) }, fresh: true };
+    let (tx, mut rx) = channel(256);
+    tokio::spawn(link::follow(start, 1, 0, Duration::ZERO, tx));
+    let (mut to, mut abilities, mut ready, mut last_error) = (None, None, false, None);
+    while let Some(m) = rx.recv().await {
+        let Msg::Keeper { says, .. } = m else { continue };
+        let record = match says {
+            Says::Up(t) => { to = Some(t); continue }
+            Says::Said(FromKeeper::Record { record }) => record,
+            Says::Said(_) => continue,
+            Says::Gone(Some(why)) => return Err(why),
+            Says::Down | Says::Gone(None) => return Err("the program that holds it is gone".into()),
+        };
+        let lines = if matches!(record.what, Said::Started { .. }) { plugin.opening() } else { vec![] };
+        let mut out: Vec<Out> = lines.into_iter().map(Out::Send).collect();
+        out.extend(plugin.on_record(record.at, &record.what));
+        for o in out {
+            match o {
+                Out::Send(l) => if let Some(to) = &to { to.send(ToKeeper::Deliver { id: l.id, line: l.line }).ok(); },
+                Out::Abilities(a) => abilities = Some(*a),
+                Out::Ready(r) => ready = r != Readiness::No,
+                Out::Event(EventBody::TurnEnded { end: TurnEnd::Failed { reason, why: FailWhy::SignIn }, .. }) => return Ok(Told { abilities: abilities.unwrap_or_default(), note: Some(reason) }),
+                Out::Event(EventBody::TurnEnded { end: TurnEnd::Failed { reason, .. }, .. }) => return Err(reason),
+                _ => {}
+            }
+        }
+        match record.what {
+            Said::Err { line } if !line.trim().is_empty() => last_error = Some(line),
+            Said::CouldNotStart { reason } => return Err(reason),
+            Said::Ended { code, .. } => return Err(format!("it ended at once{}{}", code.map_or(String::new(), |c| format!(" (code {c})")), last_error.map_or(String::new(), |l| format!(": {l}")))),
+            _ => {}
+        }
+        if ready && let Some(abilities) = abilities.take() { return Ok(Told { abilities, note: None }); }
+    }
+    Err("the program that holds it is gone".into())
+}
+
+/// Ends an agent that was asked, and leaves nothing of it. What can't be ended now is ended at the next start of the engine.
+async fn end(folder: &Path, run: RunId) {
+    let log = log_of(folder, run);
+    // Without it a late keeper can't start any more.
+    std::fs::remove_file(log.with_extension("spec")).ok();
+    let over = match loaf_pipe::connect(&pipe_of(run), Duration::from_millis(200)).await {
+        Err(e) => e.kind() == io::ErrorKind::NotFound,
+        Ok((mut r, mut w)) => {
+            for m in [ToKeeper::Hello { protocol: loaf_core::keeper::PROTOCOL }, ToKeeper::End { wait_ms: END_WITHIN_MS }, ToKeeper::ReadFrom { pos: 1 }] { w.send(&m).await.ok(); }
+            timeout(Duration::from_secs(20), async {
+                loop {
+                    match r.next::<FromKeeper>().await {
+                        Ok(Some(FromKeeper::Record { record: Record { what: Said::Ended { .. } | Said::CouldNotStart { .. }, .. } })) => return true,
+                        Ok(Some(_)) | Err(loaf_pipe::ReadError::NotUnderstood { .. }) => {}
+                        Ok(None) | Err(_) => return false,
+                    }
+                }
+            }).await.unwrap_or(false)
+        }
+    };
+    if !over { return tracing::warn!(%run, "an agent that was asked what it can do may still run"); }
+    for f in [log.with_extension("failed"), log] { std::fs::remove_file(f).ok(); }
+}
+
+/// The engine before this one died while it asked these.
+pub(crate) fn end_left_over(folder: &Path) {
+    let mut runs: Vec<RunId> = std::fs::read_dir(folder).into_iter().flatten().flatten().filter_map(|f| f.path().file_stem()?.to_str()?.parse().ok()).collect();
+    runs.dedup();
+    let folder = folder.to_path_buf();
+    tokio::spawn(async move { for run in runs { end(&folder, run).await; } });
+}

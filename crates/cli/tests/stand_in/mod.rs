@@ -157,7 +157,7 @@ impl Engine {
     pub fn start() -> Self {
         let mut e = Self { pipe: format!("loaf-test-{}", CommandId::new()), state: Arc::default(), serving: None, stop: Arc::default() };
         let model = Model { id: "small".into(), name: "Small".into(), about: String::new(), efforts: vec!["low".into()], costs_extra: false };
-        e.state().picture.agents.push(AgentLine { id: "fake".into(), name: "Fake".into(), talk: Talk::Acp, program: "fake.exe".into(), args: vec![], env_names: vec![], found: true, tested: true, abilities: Abilities { models: vec![model], ..Default::default() }, limits: vec![] });
+        e.state().picture.agents.push(AgentLine { id: "fake".into(), name: "Fake".into(), talk: Talk::Acp, program: "fake.exe".into(), args: vec![], env_names: vec![], found: Some(true), tested: true, abilities: Abilities { models: vec![model], ..Default::default() }, limits: vec![] });
         e.up();
         e
     }

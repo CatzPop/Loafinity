@@ -121,7 +121,7 @@ pub fn areas(p: &Picture) -> String {
 pub fn agents(all: &[AgentLine]) -> String {
     let mut out = String::new();
     for a in all {
-        let marks = [(!a.found).then_some("program not found"), (!a.tested).then_some("not tried yet")].into_iter().flatten().collect::<Vec<_>>().join(", ");
+        let marks = [a.abilities.version.as_ref().map(|v| format!("version {}", one_line(v))), match a.found { Some(true) => None, Some(false) => Some("program not found".into()), None => Some("not known yet whether its program is there".into()) }, (!a.tested).then(|| "not tried yet".into())].into_iter().flatten().collect::<Vec<_>>().join(", ");
         out += &format!("{}  {}{}\n", a.id, one_line(&a.name), if marks.is_empty() { String::new() } else { format!("  ({marks})") });
         for m in &a.abilities.models { out += &indent(&format!("{}  {}{}{}", m.id, m.name, if m.efforts.is_empty() { String::new() } else { format!("  effort: {}", m.efforts.join(", ")) }, if m.costs_extra { "  COSTS EXTRA" } else { "" }), 2); }
         for l in &a.limits { out += &format!("  limit: {}\n", limit(l)); }

@@ -35,6 +35,7 @@ pub enum FromEngine {
     Area { area: Area },
     AreaRemoved { area: AreaId },
     Agent { agent: Box<AgentLine> },
+    AgentRemoved { agent: AgentId },
     /// This screen was too slow, or the engine is ending. Connect again and go on from the last position.
     Bye { reason: String },
 }
@@ -87,8 +88,10 @@ pub enum Command {
     /// Tokens and limits.
     Usage { #[serde(default)] chat: Option<ChatId> },
     Agents,
+    /// Or change how it is started. It is started once and asked what it can do; one that doesn't answer isn't saved.
     /// Runs a program on this PC, so a phone may not.
     AddAgent { agent: AgentSetup },
+    /// Its chats stay. Refused while one of them runs.
     RemoveAgent { agent: AgentId },
     TrustFolder { folder: PathBuf },
     /// End the engine. Running chats go on, unless `stop_chats`.
@@ -117,6 +120,8 @@ pub enum Reply {
     Accepted { message: MessageId },
     Image { name: String },
     AreaAdded { area: AreaId },
+    /// `note`: what the user still has to do, for example sign in.
+    AgentAdded { agent: AgentId, #[serde(default)] note: Option<String> },
     Chats { chats: Vec<ChatLine> },
     Events { events: Vec<Event>, /** There are older ones. */ more: bool },
     Found { hits: Vec<Hit> },
@@ -212,8 +217,8 @@ pub struct AgentLine {
     #[serde(default)] pub args: Vec<String>,
     /// Only the names of what the user put in the agent's environment: a value can be a key, and keys go to no screen.
     #[serde(default)] pub env_names: Vec<String>,
-    /// Whether its program was found.
-    pub found: bool,
+    /// Whether its program was found. `None`: not known yet.
+    #[serde(default)] pub found: Option<bool>,
     /// Someone has tried it with real chats.
     #[serde(default)] pub tested: bool,
     #[serde(default)] pub abilities: Abilities,
