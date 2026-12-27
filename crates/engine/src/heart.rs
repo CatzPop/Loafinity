@@ -31,8 +31,8 @@ pub(crate) enum Msg {
     Again(RunId),
     /// Which agents' programs are there.
     Found(HashMap<AgentId, bool>),
-    /// Whoever asked for the agents has waited long enough.
-    TellAgents,
+    /// This screen has waited long enough for the agents.
+    LooksOn(u64, CommandId),
 }
 
 pub(crate) struct Heart {
@@ -113,9 +113,16 @@ impl Heart {
                 let changed: Vec<_> = found.iter().filter(|(a, f)| self.found.as_ref().and_then(|old| old.get(*a)) != Some(f)).map(|(a, _)| a.clone()).collect();
                 self.found = Some(found);
                 for a in changed { self.agent_changed(&a); }
-                self.tell_agents();
+                for (screen, id) in std::mem::take(&mut self.want_agents) {
+                    let result = self.agents().map(|agents| Reply::Agents { agents }).map_err(Problem::from);
+                    self.tell(screen, FromEngine::Answer { id, result });
+                }
             }
-            Msg::TellAgents => self.tell_agents(),
+            Msg::LooksOn(screen, id) => if let Some(i) = self.want_agents.iter().position(|w| *w == (screen, id)) {
+                self.want_agents.remove(i);
+                let text = "the agents are still being looked for; maybe a drive in the search path (PATH) doesn't answer".into();
+                self.tell(screen, FromEngine::Answer { id, result: Err(Problem::Failed { text }) });
+            },
         }
         false
     }
@@ -248,17 +255,11 @@ impl Heart {
     }
 
     pub(crate) fn looks_for_the_first_time(&self) -> bool { self.looking && self.found.is_none() }
-    /// Answers when it is known which are there, or after a while without that: one drive that sleeps on must not hide them all.
+    /// Answers when it is known which are there. When that takes too long it says so: "not looked yet" is not "not there".
     pub(crate) fn agents_later(&mut self, screen: u64, id: CommandId) {
         self.want_agents.push((screen, id));
         let tx = self.tx.clone();
-        tokio::spawn(async move { tokio::time::sleep(LOOK_WITHIN).await; tx.send(Msg::TellAgents).await.ok(); });
-    }
-    fn tell_agents(&mut self) {
-        for (screen, id) in std::mem::take(&mut self.want_agents) {
-            let result = self.agents().map(|agents| Reply::Agents { agents }).map_err(Problem::from);
-            self.tell(screen, FromEngine::Answer { id, result });
-        }
+        tokio::spawn(async move { tokio::time::sleep(LOOK_WITHIN).await; tx.send(Msg::LooksOn(screen, id)).await.ok(); });
     }
     /// Beside the heart: a folder in the search path may be on a sleeping network drive.
     fn look_for_agents(&mut self) {
