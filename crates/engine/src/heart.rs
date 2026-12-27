@@ -3,7 +3,7 @@
 //! What agents do is taken from the queue as it comes and saved together, one write per run. Everything else waits for that write, so whatever a
 //! screen asks or is told, the history is as far as the plug-ins are. Commands are in `commands`, what goes to the agents in `runs`.
 
-use crate::{agents::{self, Told}, link::Says, runs::{Run, keep_unanswered, next_run, sent_in}, screens::{self, Screen, Seen}};
+use crate::{Options, agents::{self, Told}, before, link::Says, logs, quit::Quitting, runs::{Run, keep_unanswered, next_run, sent_in}, screens::{self, Screen, Seen}};
 use loaf_core::{Millis, command::*, event::*, ids::*};
 use loaf_pipe::Listener;
 use loaf_store::{After, SavedAgent, Store, Writer};
@@ -37,6 +37,10 @@ pub(crate) enum Msg {
     Found(HashMap<AgentId, bool>),
     /// Time to look for agents that are idle.
     LookForIdle,
+    /// Files of runs in which nothing was written for long.
+    OldLogs(Vec<(RunId, PathBuf)>),
+    /// Time to look whether all chats are stopped.
+    LookForQuit,
     /// This screen has waited long enough for the agents.
     LooksOn(u64, CommandId),
 }
@@ -65,13 +69,18 @@ pub(crate) struct Heart {
     pub idle: Duration,
     /// Counts the connections to keepers.
     pub links: u64,
+    /// All chats are being stopped, and then the engine ends.
+    pub quitting: Option<Quitting>,
+    /// How long that may take.
+    pub stop_within: Duration,
+    version: String,
 }
 
 pub(crate) fn now() -> Millis { SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as Millis) }
 
-pub(crate) async fn run(store: Store, folder: PathBuf, keeper: Result<PathBuf, String>, idle: Duration, listener: Listener) -> loaf_store::Result<()> {
+pub(crate) async fn run(store: Store, Options { data, idle, keep_logs, stop_within, version, .. }: Options, keeper: Result<PathBuf, String>, listener: Listener) -> loaf_store::Result<()> {
     let (tx, mut rx) = channel(256);
-    let mut h = Heart { store, tx: tx.clone(), folder, keeper, screens: HashMap::new(), runs: HashMap::new(), asking: HashMap::new(), lines: HashMap::new(), found: HashMap::new(), looked: false, looking: false, want_agents: vec![], idle, links: 0 };
+    let mut h = Heart { store, tx: tx.clone(), folder: data.join("runs"), keeper, screens: HashMap::new(), runs: HashMap::new(), asking: HashMap::new(), lines: HashMap::new(), found: HashMap::new(), looked: false, looking: false, want_agents: vec![], idle, links: 0, quitting: None, stop_within, version };
     h.take_over()?;
     if let Err(e) = h.give_known_agents() { tracing::error!("Claude and Grok can't be put in the list of agents: {e}"); }
     agents::end_left_over(&h.asked_in());
@@ -80,20 +89,22 @@ pub(crate) async fn run(store: Store, folder: PathBuf, keeper: Result<PathBuf, S
     let every = (idle / 30).clamp(Duration::from_millis(100), Duration::from_secs(60));
     let look = tx.clone();
     tokio::spawn(async move { loop { tokio::time::sleep(every).await; if look.send(Msg::LookForIdle).await.is_err() { return; } } });
+    tokio::spawn(logs::look(h.folder.clone(), keep_logs, tx.clone()));
     tokio::spawn(screens::listen(listener, tx));
     while let Some(m) = rx.recv().await {
         let mut next = Some(m);
         for _ in 0..TOGETHER {
             match next {
                 Some(Msg::Keeper { run, link, says }) => h.keeper(run, link, says),
-                Some(m) => { h.settle(); if h.take(m) { return Ok(()); } }
+                Some(m) => { h.settle(); if h.take(m) { h.hang_up(rx).await; return Ok(()); } }
                 None => break,
             }
             next = rx.try_recv().ok();
         }
         // The last one taken is not dropped when there were too many.
-        match next { Some(Msg::Keeper { run, link, says }) => h.keeper(run, link, says), Some(m) => { h.settle(); if h.take(m) { return Ok(()); } } None => {} }
+        match next { Some(Msg::Keeper { run, link, says }) => h.keeper(run, link, says), Some(m) => { h.settle(); if h.take(m) { h.hang_up(rx).await; return Ok(()); } } None => {} }
         h.settle();
+        if h.all_stopped() { h.hang_up(rx).await; return Ok(()); }
     }
     Ok(())
 }
@@ -105,7 +116,7 @@ impl Heart {
             Msg::Screen { id, screen } => {
                 // Not "nothing there" when it can't be read, and no reason to end for everybody else.
                 let hello = match self.picture() {
-                    Ok(picture) => FromEngine::Hello { protocol: PROTOCOL, engine: concat!("loaf-engine ", env!("CARGO_PKG_VERSION")).into(), picture: Box::new(picture) },
+                    Ok(picture) => FromEngine::Hello { protocol: PROTOCOL, engine: before::called(&self.version), picture: Box::new(picture) },
                     Err(e) => { tracing::error!("a screen can't be told how things are: {e}"); screen.tell(FromEngine::Bye { reason: e.to_string() }); return false }
                 };
                 self.screens.insert(id, screen);
@@ -113,11 +124,10 @@ impl Heart {
                 self.page(id);
                 self.look_for_agents();
             }
-            Msg::Do { screen, id, command: Command::Quit { stop_chats: false }, .. } => {
-                self.tell(screen, FromEngine::Answer { id, result: Ok(Reply::Ok) });
-                self.tell_all(&FromEngine::Bye { reason: "the engine was told to quit".into() });
-                return true;
-            }
+            Msg::Do { screen, id, command: Command::Quit { stop_chats }, .. } => return self.quit(screen, id, stop_chats),
+            // That is asked behind every batch.
+            Msg::LookForQuit => {}
+            Msg::OldLogs(found) => self.remove_logs(found),
             Msg::Do { screen, id, command, folder_there } => self.command(screen, id, command, folder_there),
             Msg::Drained(id) => self.page(id),
             Msg::Left(id) => { self.screens.remove(&id); }
@@ -161,7 +171,7 @@ impl Heart {
     fn save(&mut self, id: RunId) {
         let Some(run) = self.runs.get_mut(&id) else { return };
         let (chat, agent, ended, closed) = (run.chat, run.agent.clone(), run.ended, run.ended && !run.closing.is_empty());
-        let (may_go_on, deleted, resuming) = (run.may_go_on(), !run.deleting.is_empty(), run.resuming.clone());
+        let (may_go_on, deleted, resuming) = (run.may_go_on(), !run.deleting.is_empty() || run.quitting, run.resuming.clone());
         let mut new = run.unsaved();
         let mut unsure = false;
         if ended {

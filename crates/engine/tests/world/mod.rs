@@ -66,6 +66,17 @@ impl World {
             .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).creation_flags(NO_WINDOW).spawn().unwrap();
         self.engine = Some(e);
     }
+    /// Starts another beside the one that runs, and gives that one back.
+    pub fn replace_engine(&mut self, keeper: &Path) -> Child { let old = self.engine.take().unwrap(); self.start_engine_with(keeper); old }
+    /// The other way round.
+    pub fn put_engine(&mut self, engine: Child) -> Child { self.engine.replace(engine).unwrap() }
+    /// Until it has ended by itself. `true`: without an error.
+    pub fn wait_engine(&mut self) -> bool { self.engine.take().unwrap().wait().unwrap().success() }
+    /// What `loaf` tells people while it does this, when it gives up early.
+    pub fn loaf_says(&self, args: &[&str]) -> String {
+        let out = Program::new(program("loaf")).args(["--wait", "2", "--pipe", &self.pipe]).args(args).stdin(Stdio::null()).creation_flags(NO_WINDOW).output().unwrap();
+        String::from_utf8(out.stderr).unwrap()
+    }
     pub fn kill_engine(&mut self) { let mut e = self.engine.take().unwrap(); e.kill().unwrap(); e.wait().unwrap(); }
 
     fn program(&self, args: &[&str]) -> Program {

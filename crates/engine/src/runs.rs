@@ -102,6 +102,8 @@ pub(crate) struct Run {
     last: Millis,
     /// It is being ended because it was idle. The next message, or a resume, starts the next one.
     resting: bool,
+    /// It is being ended together with all others. No next one is started for it, whatever waits.
+    pub quitting: bool,
     pub ended: bool,
     pub abilities: Option<Abilities>,
     /// Something changed that may let a line go out.
@@ -127,14 +129,14 @@ impl Run {
         let start = Start { program, spec: KeeperSpec { run: spec.run, chat, launch: plugin.launch(), log, pipe }, file, fresh: saved == 0 };
         Self {
             chat, agent, talk, spec, start, plugin, link: 0, to: None, goal: None, open: false, lost: 0, at: 0, saved, shown: saved, ready: Readiness::No, was_ready: false, history_has: (HashSet::new(), false), looked_back: false, given_up: false, undelivered: vec![], passed_on: HashSet::new(), not_back: HashSet::new(), on_way: HashSet::new(), taken: HashSet::new(),
-            again: None, orders: vec![], answering: vec![], answered: vec![], resuming: vec![], closing: vec![], deleting: vec![], restarting: vec![], unanswered: vec![], fewer_unanswered: false, unread: false, had: vec![], records: vec![], extra: vec![], order: vec![], unfinished: vec![], tools: HashSet::new(), undone: None, goes_on: None, last: 0, resting: false, ended: false, abilities: None, stir: false, timer: false,
+            again: None, orders: vec![], answering: vec![], answered: vec![], resuming: vec![], closing: vec![], deleting: vec![], restarting: vec![], unanswered: vec![], fewer_unanswered: false, unread: false, had: vec![], records: vec![], extra: vec![], order: vec![], unfinished: vec![], tools: HashSet::new(), undone: None, goes_on: None, last: 0, resting: false, quitting: false, ended: false, abilities: None, stir: false, timer: false,
         }
     }
 
     /// The same run from the start of its log, because something of it couldn't be saved. `saved`: up to there it is.
     fn anew(self, saved: u64) -> Self {
         let new = Self::new(self.chat, (self.agent, self.talk), self.spec, self.start.spec.log, self.start.spec.pipe, self.start.program, saved);
-        Self { shown: self.shown.max(saved), undelivered: self.undelivered, orders: self.orders.into_iter().map(|(c, o, _)| (c, o, None)).collect(), closing: self.closing, deleting: self.deleting, restarting: self.restarting, had: self.had, answering: self.answering, answered: self.answered, resuming: self.resuming, unanswered: self.unanswered, fewer_unanswered: self.fewer_unanswered, given_up: self.given_up, resting: self.resting, ..new }
+        Self { shown: self.shown.max(saved), undelivered: self.undelivered, orders: self.orders.into_iter().map(|(c, o, _)| (c, o, None)).collect(), closing: self.closing, deleting: self.deleting, restarting: self.restarting, had: self.had, answering: self.answering, answered: self.answered, resuming: self.resuming, unanswered: self.unanswered, fewer_unanswered: self.fewer_unanswered, given_up: self.given_up, resting: self.resting, quitting: self.quitting, ..new }
     }
 
     /// The plug-in isn't yet where the screens are, so what is being written now isn't known.
@@ -334,7 +336,7 @@ impl Run {
     }
     /// It ended by itself while it had nothing to do, so a message that still waits may start the next one. Not if it never worked on anything:
     /// the next one might end the same way, and so on for good.
-    pub fn may_go_on(&self) -> bool { self.undone == Some(false) && self.taken.is_empty() && self.closing.is_empty() && self.deleting.is_empty() && !self.given_up }
+    pub fn may_go_on(&self) -> bool { self.undone == Some(false) && self.taken.is_empty() && self.closing.is_empty() && self.deleting.is_empty() && !self.given_up && !self.quitting }
     /// It has ended: what became of a message that was sent to it. `None`: only the next run can tell, from what the agent says while it opens
     /// the chat again.
     fn fate(&self, m: MessageId) -> Option<MessageState> {
@@ -389,7 +391,7 @@ impl Run {
     /// Its end was asked for, so it takes no more lines.
     pub fn ending(&self) -> bool { self.resting || self.ending_for_somebody() }
     /// And by a command. Else it was only idle, and what comes for it now goes to the next one.
-    pub fn ending_for_somebody(&self) -> bool { !(self.closing.is_empty() && self.deleting.is_empty() && self.restarting.is_empty()) }
+    pub fn ending_for_somebody(&self) -> bool { self.quitting || !(self.closing.is_empty() && self.deleting.is_empty() && self.restarting.is_empty()) }
     pub fn resting(&self) -> bool { self.resting }
     /// Whether it has done nothing since `since`, and has nothing left to do as far as this run knows. Any doubt is a no.
     fn quiet(&self, since: Millis) -> bool {
@@ -407,6 +409,7 @@ impl Run {
     pub fn order(&mut self, command: CommandId, what: ToAgent) { self.orders.push((command, what, None)); self.stir = true; }
     pub fn close(&mut self, command: CommandId) { self.end_once(); self.closing.push(command); }
     pub fn delete(&mut self, command: CommandId) { self.end_once(); self.deleting.push(command); }
+    pub fn quit(&mut self) { self.end_once(); self.quitting = true; }
     pub fn restart(&mut self, command: CommandId, setting: Setting) { self.end_once(); self.restarting.push((command, setting)); }
     fn end_once(&self) { if !self.ending() { self.end(); } }
     /// It is new, so nothing was sent to it before.

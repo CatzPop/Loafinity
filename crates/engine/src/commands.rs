@@ -34,6 +34,8 @@ impl Heart {
             }
         }
         let result = match command {
+            // Those that only look, and are answered from the history, may go on.
+            Command::Start { .. } | Command::Send { .. } | Command::Settle { .. } | Command::Resume { .. } | Command::AddAgent { .. } | Command::AskAgent { .. } if self.quitting.is_some() => Err(failed("all chats are being stopped, because the engine was told to quit")),
             Command::Start { .. } | Command::TrustFolder { .. } if !folder_there => Err(Problem::NotThere { what: "folder".into() }),
             Command::Start { agent, folder, text, attachments, model, effort, permissions, folders } => {
                 let message = text.or_else(|| (!attachments.is_empty()).then(String::new)).map(|t| (t, attachments));

@@ -24,9 +24,9 @@ async fn greets_answers_and_quits() {
     let pipe = format!("loaf-test-{}", CommandId::new());
     let mut first = engine(dir.path(), &pipe);
     let (mut r, mut w) = hello(&pipe).await;
-    // One engine at a time: the second ends by itself, and the first goes on.
+    // One engine at a time: the second ends by itself, and the first goes on. That is no error.
     let mut second = engine(dir.path(), &pipe);
-    assert!(!tokio::task::spawn_blocking(move || second.0.wait().unwrap()).await.unwrap().success());
+    assert!(tokio::task::spawn_blocking(move || second.0.wait().unwrap()).await.unwrap().success());
     let mut ask = async |command| { let id = CommandId::new(); w.send(&ToEngine::Do { id, command }).await.unwrap(); loop { match next(&mut r).await { FromEngine::Answer { id: of, result } if of == id => return result, FromEngine::Agent { .. } => {} m => panic!("{m:?}") } } };
     assert_eq!(ask(Command::List).await, Ok(Reply::Chats { chats: vec![] }));
     assert!(matches!(ask(Command::Stop { chat: ChatId::new() }).await, Err(Problem::NotThere { .. })));

@@ -200,7 +200,10 @@ async fn end(folder: &Path, run: RunId) {
     for f in [log.with_extension("failed"), log] { std::fs::remove_file(f).ok(); }
 }
 
-/// The engine before this one died while it asked these.
+/// Whether something is left of one that was asked.
+pub(crate) fn any_asked(folder: &Path) -> bool { std::fs::read_dir(folder).into_iter().flatten().flatten().any(|f| f.path().is_file()) }
+
+/// The engine before this one died while it asked these, or this one is to end.
 pub(crate) fn end_left_over(folder: &Path) {
     let mut runs: Vec<RunId> = std::fs::read_dir(folder).into_iter().flatten().flatten().filter_map(|f| f.path().file_stem()?.to_str()?.parse().ok()).collect();
     runs.dedup();

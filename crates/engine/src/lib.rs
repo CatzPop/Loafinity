@@ -3,6 +3,8 @@
 //! - `heart`: the one place that decides. One message at a time, and the only one that uses the database.
 //! - `commands`: what a screen can ask. `runs`: an agent at work, and what goes to it. Both are parts of the heart.
 //! - `agents`: which agents there are. A new one is started once, to ask what it can do. `public`: those of the public list.
+//! - `quit`: ending the engine, and all chats if the user wants that. `before`: an older engine that makes room for this one, and an engine that
+//!   can't run. `logs`: when a keeper's log is removed.
 //! - `screens` and `link`: the lines to screens and to a keeper. They decide nothing.
 //!
 //! No agent is started in a folder the user doesn't trust: `new_run` in `runs` sees to that.
@@ -26,10 +28,13 @@
 //! - A setting an agent can't take while it runs ends it between two turns, and the next message starts it again with that.
 
 mod agents;
+mod before;
 mod commands;
 mod heart;
 mod link;
+mod logs;
 mod public;
+mod quit;
 mod runs;
 mod screens;
 
@@ -38,21 +43,30 @@ use loaf_pipe::Listener;
 use loaf_store::Store;
 use std::{env, path::PathBuf, time::{Duration, Instant}};
 
-pub struct Options { /** History, logs and the keeper's copy. */ pub data: PathBuf, pub pipe: String, /** The keeper's program. */ pub keeper: PathBuf, /** An agent that did nothing for so long is ended. */ pub idle: Duration }
+pub struct Options { /** History, logs and the keeper's copy. */ pub data: PathBuf, pub pipe: String, /** The keeper's program. */ pub keeper: PathBuf, /** An agent that did nothing for so long is ended. */ pub idle: Duration, /** How long the log of a run stays after its end. */ pub keep_logs: Duration, /** How long all chats get to stop before the engine quits. */ pub stop_within: Duration, /** Of this engine: an older one makes room for it. */ pub version: String }
 
 const IDLE: Duration = Duration::from_secs(30 * 60);
+const KEEP_LOGS: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+/// An agent gets five seconds to end by itself, and its last words five more. `loaf` waits a minute for the answer.
+const STOP_WITHIN: Duration = Duration::from_secs(30);
+/// So long an engine that can't run tells why. Whoever started it connects within that time.
+const TELL: Duration = Duration::from_secs(60);
 
 impl Options {
-    /// `LOAF_DATA`, `LOAF_PIPE`, `LOAF_KEEPER` and `LOAF_IDLE` (seconds), for tests; else the usual ones.
+    /// `LOAF_DATA`, `LOAF_PIPE`, `LOAF_KEEPER`, `LOAF_IDLE`, `LOAF_KEEP_LOGS` and `LOAF_STOP_WITHIN` (seconds) and `LOAF_VERSION`, for tests; else the usual ones.
     pub fn from_env() -> Result<Self> {
-        let var = |n: &str| env::var_os(n).filter(|v| !v.is_empty());
+        let seconds = |n: &str, usual| var(n).and_then(|s| s.to_str()?.parse().ok()).map_or(usual, Duration::from_secs);
         let data = match var("LOAF_DATA") { Some(d) => d.into(), None => dirs::data_local_dir().context("Windows names no folder for the data of apps")?.join("Loafinity") };
         let keeper = match var("LOAF_KEEPER") { Some(k) => k.into(), None => env::current_exe()?.with_file_name("loaf-keeper.exe") };
         // The keeper works in another folder, and gets paths in this one.
         let data = std::path::absolute(data)?;
-        Ok(Self { data, pipe: var("LOAF_PIPE").and_then(|p| p.into_string().ok()).unwrap_or_else(default_pipe), keeper, idle: var("LOAF_IDLE").and_then(|s| s.to_str()?.parse().ok()).map_or(IDLE, Duration::from_secs) })
+        let version = var("LOAF_VERSION").and_then(|v| v.into_string().ok()).unwrap_or_else(|| env!("CARGO_PKG_VERSION").into());
+        Ok(Self { data, pipe: pipe(), keeper, idle: seconds("LOAF_IDLE", IDLE), keep_logs: seconds("LOAF_KEEP_LOGS", KEEP_LOGS), stop_within: seconds("LOAF_STOP_WITHIN", STOP_WITHIN), version })
     }
 }
+
+fn var(name: &str) -> Option<std::ffi::OsString> { env::var_os(name).filter(|v| !v.is_empty()) }
+fn pipe() -> String { var("LOAF_PIPE").and_then(|p| p.into_string().ok()).unwrap_or_else(default_pipe) }
 
 /// The same as `default_pipe` in `crates/cli/src/client.rs`; a test compares them.
 fn default_pipe() -> String {
@@ -61,11 +75,35 @@ fn default_pipe() -> String {
     format!("loafinity-engine-{user}")
 }
 
-/// Runs until a screen says quit.
+/// The engine has no window, so an error at its start would only be in its log. Everybody who connects in the next minute is told.
+pub fn tell(why: &anyhow::Error) {
+    let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
+    runtime.block_on(before::tell(&pipe(), &format!("the engine can't run: {why:#}"), TELL));
+}
+
+/// The history is held by another engine. An older one is told to quit; its keepers and their agents go on. `None`: the other one stays.
+fn take_over(o: &Options, runtime: &tokio::runtime::Runtime) -> Result<Option<Store>> {
+    let file = o.data.join("history.db");
+    let until = Instant::now() + Duration::from_secs(60);
+    loop {
+        match Store::open(&file) {
+            // It may have come just before us and not listen yet, or be just ending.
+            Err(e @ loaf_store::Error::InUse) => match runtime.block_on(before::ask(&o.pipe, &o.version, Duration::from_secs(2))) {
+                before::Other::Stays(other) => { tracing::info!("{other} runs already, so this one ends"); return Ok(None); }
+                _ if Instant::now() > until => return Err(e.into()),
+                before::Other::Leaves(other) => tracing::info!("{other} makes room for {}", o.version),
+                before::Other::None => {}
+            },
+            r => return Ok(Some(r?)),
+        }
+    }
+}
+
+/// Runs until a screen says quit, or a newer engine comes.
 pub fn run(o: Options) -> Result<()> {
     // First: it also makes sure that no other engine works with this folder.
-    let store = Store::open(o.data.join("history.db"))?;
     let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
+    let Some(store) = take_over(&o, &runtime)? else { return Ok(()) };
     let _in = runtime.enter();
     // A screen of an engine that just died may hold the name for a moment.
     let until = Instant::now() + Duration::from_secs(10);
@@ -73,13 +111,14 @@ pub fn run(o: Options) -> Result<()> {
         match Listener::bind(&o.pipe) {
             Ok(l) => break l,
             Err(e) if Instant::now() > until => return Err(e).with_context(|| format!("another engine listens on {}", o.pipe)),
-            Err(_) => std::thread::sleep(Duration::from_millis(20)),
+            // Or an engine that couldn't run tells why: it ends when this one says hello.
+            Err(_) => { runtime.block_on(before::ask(&o.pipe, &o.version, Duration::ZERO)); std::thread::sleep(Duration::from_millis(20)); }
         }
     };
     let keeper = loaf_keeper::place(&o.data.join("keeper"), &o.keeper).map_err(|e| format!("the program that holds agents can't be used ({}): {e}", o.keeper.display()));
     if let Err(e) = &keeper { tracing::error!("{e}"); }
     // On this thread, not on one of the runtime's: the database makes it wait.
-    runtime.block_on(heart::run(store, o.data.join("runs"), keeper, o.idle, listener))?;
+    runtime.block_on(heart::run(store, o, keeper, listener))?;
     runtime.shutdown_timeout(Duration::from_secs(1));
     Ok(())
 }

@@ -74,6 +74,9 @@ OpenCode). With "send now" the user can choose to break into the turn where the 
 - A keeper runs from its own copy of the program, so the app can be replaced while chats run.
 - The language between engine and keeper has a number and stays tiny. A new engine speaks all older ones; a running keeper is never
   ended for an update.
+- An engine that starts while an older one runs tells that one to quit and goes on with its chats. One that isn't newer ends again.
+- The log of a run is removed seven days after its end. Until the end is in the history it is needed; after that only to look into a fault.
+- An engine that can't run listens for one more minute and tells everybody who connects why.
 - For each chat the version of the agent is saved. A version we haven't tried gives a note in the log, not a block.
 
 ## Rules for plug-ins
