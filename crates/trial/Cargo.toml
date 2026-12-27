@@ -16,11 +16,40 @@ workspace = true
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
+loaf-agent-acp.workspace = true
+loaf-agent-claude.workspace = true
 loaf-core.workspace = true
-loaf-pipe.workspace = true
+loaf-fake-agent = { path = "../fake-agent" }
+loaf-keeper.workspace = true
 loaf-store.workspace = true
 rand.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
+# The real programs. Names of their own, because the engine's tests build the same ones in the same folder.
+[[example]]
+name = "trial-loaf"
+path = "../cli/src/main.rs"
+
+[[example]]
+name = "trial-engine"
+path = "../engine/src/main.rs"
+
+[[example]]
+name = "trial-keeper"
+path = "../keeper/src/main.rs"
+
+[[example]]
+name = "trial-agent"
+path = "../fake-agent/src/main.rs"
+
+[dev-dependencies]
+loaf-engine.workspace = true
+loaf-pipe.workspace = true
 tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
 uuid.workspace = true

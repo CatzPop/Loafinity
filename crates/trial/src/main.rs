@@ -1,6 +1,27 @@
-//! Ends the parts by force at random moments and counts what is left
+//! `cargo build -p loaf-trial --bins --examples`, then `target/debug/loaf-trial --runs 500 --jobs 8`. A failed run names its number:
+//! `--from <number> --runs 1 --times 20` plays the same plan again.
 
-fn main() {
-    eprintln!("loaf-trial: not built yet");
-    std::process::exit(2);
+use clap::Parser;
+
+#[derive(Parser)]
+struct Cli {
+    /// The first run; its number is the seed of its plan
+    #[arg(long, default_value_t = 0)]
+    from: u64,
+    #[arg(long, default_value_t = 100)]
+    runs: u64,
+    /// So many side by side
+    #[arg(long, default_value_t = 4)]
+    jobs: usize,
+    /// Each run so many times: a plan is the same each time, the timing isn't
+    #[arg(long, default_value_t = 1)]
+    times: u64,
+}
+
+fn main() -> anyhow::Result<()> {
+    let c = Cli::parse();
+    let programs = std::env::current_exe()?.with_file_name("examples");
+    let report = loaf_trial::run(&programs, (0..c.times).flat_map(|_| c.from..c.from + c.runs).collect(), c.jobs);
+    println!("{report}");
+    std::process::exit(i32::from(!report.failed.is_empty()));
 }

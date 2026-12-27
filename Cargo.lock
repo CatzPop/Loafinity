@@ -495,14 +495,22 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "loaf-agent-acp",
+ "loaf-agent-claude",
  "loaf-core",
+ "loaf-engine",
+ "loaf-fake-agent",
+ "loaf-keeper",
  "loaf-pipe",
  "loaf-store",
  "rand",
  "serde_json",
  "tempfile",
  "tokio",
+ "tracing",
+ "tracing-subscriber",
  "uuid",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
