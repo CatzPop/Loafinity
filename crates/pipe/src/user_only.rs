@@ -93,17 +93,24 @@ mod tests {
         let mut o = ServerOptions::new();
         o.first_pipe_instance(true);
         let pipe = create(&o, &format!(r"\\.\pipe\loaf-test-{}", uuid::Uuid::new_v4())).unwrap();
-        let rule = unsafe {
-            let mut d = null_mut();
-            assert_eq!(GetSecurityInfo(pipe.as_raw_handle() as HANDLE, SE_KERNEL_OBJECT, DACL_SECURITY_INFORMATION, null_mut(), null_mut(), null_mut(), null_mut(), &mut d), 0);
-            let d = Local(d);
+        let text = |d: &Local| unsafe {
             let (mut text, mut len) = (null_mut::<u16>(), 0u32);
             ok(ConvertSecurityDescriptorToStringSecurityDescriptorW(d.0, SDDL_REVISION_1, DACL_SECURITY_INFORMATION, &mut text, &mut len)).unwrap();
             let _free = Local(text.cast());
             String::from_utf16_lossy(std::slice::from_raw_parts(text, len as usize)).trim_end_matches('\0').to_string()
         };
-        assert!(rule.starts_with("D:P(A;;"), "{rule}");
-        assert_eq!(rule.matches("(A;").count(), 1, "{rule}");
-        assert!(rule.contains(&user_sid().unwrap()), "{rule}");
+        let rule = unsafe {
+            let mut d = null_mut();
+            assert_eq!(GetSecurityInfo(pipe.as_raw_handle() as HANDLE, SE_KERNEL_OBJECT, DACL_SECURITY_INFORMATION, null_mut(), null_mut(), null_mut(), null_mut(), &mut d), 0);
+            text(&Local(d))
+        };
+        // Windows writes some users in two letters instead of a number, so it is asked how it writes this one.
+        let ours = unsafe {
+            let mut d = null_mut();
+            let rule: Vec<u16> = format!("D:P(A;;FA;;;{})", user_sid().unwrap()).encode_utf16().chain([0]).collect();
+            ok(ConvertStringSecurityDescriptorToSecurityDescriptorW(rule.as_ptr(), SDDL_REVISION_1, &mut d, null_mut())).unwrap();
+            text(&Local(d))
+        };
+        assert_eq!(rule, ours);
     }
 }

@@ -5,24 +5,29 @@
 //! - A killed listener leaves its socket file. Beside it is a file that a listener keeps locked; the system lets go of the lock when the
 //!   program ends, however it ends. Whoever has the lock is the only one, and may remove what is left.
 //! - A program that forks without starting another one takes a copy of the lock along: it must close it, or the name stays taken.
+//! - A Mac can't make a connection that is closed to new programs from its first instant. One that is started by another thread just then
+//!   gets a copy, and then the other side doesn't see this one end. Who starts programs that live longer must close all but their own files.
 
 use crate::{Reader, Writer, check, halves};
 use std::{
     fs::{self, DirBuilder, File, OpenOptions, Permissions, TryLockError},
     io::{self, ErrorKind},
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+    os::unix::{ffi::OsStrExt, fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt}},
     path::{Path, PathBuf},
+    sync::OnceLock,
     time::Duration,
 };
 use tokio::{
     net::{UnixListener, UnixStream},
-    time::{Instant, sleep},
+    time::{Instant, Interval, MissedTickBehavior, interval, sleep},
 };
 
 /// How long `bind` waits for those who only look whether someone listens. They need an instant, unless they are frozen just then.
 const LOOKERS: Duration = Duration::from_secs(5);
 /// What a killed listener left is removed when it is older. A young one may be a listener that is just starting.
 const OLD: Duration = Duration::from_secs(60 * 60);
+/// How often a listener looks whether its files are still there.
+const LOOK: Duration = if cfg!(test) { Duration::from_millis(50) } else { Duration::from_secs(10) };
 
 fn me() -> u32 { unsafe { libc::geteuid() } }
 
@@ -30,9 +35,31 @@ fn err(kind: ErrorKind, text: impl Into<String>) -> io::Error { io::Error::new(k
 
 fn about(path: &Path, e: io::Error) -> io::Error { err(e.kind(), format!("{}: {e}", path.display())) }
 
+/// The same for all programs of this user, whatever `HOME` says in one of them: else a listener that is there would not be found.
 fn folder() -> io::Result<PathBuf> {
+    static FOLDER: OnceLock<PathBuf> = OnceLock::new();
+    if let Some(f) = FOLDER.get() { return Ok(f.clone()); }
+    // Only a user the system has no entry for, as in some containers, is asked for `HOME`.
+    let home = match home_of(me())? { Some(h) => Some(h), None => std::env::home_dir() };
     // Without a home it isn't known whether someone listens, so this may not be `NotFound`.
-    std::env::home_dir().filter(|h| h.is_absolute()).map(|h| h.join(".loafinity")).ok_or_else(|| err(ErrorKind::Unsupported, "this user has no home folder"))
+    let home = home.filter(|h| h.is_absolute()).ok_or_else(|| err(ErrorKind::Unsupported, "this user has no home folder"))?;
+    Ok(FOLDER.get_or_init(|| home.join(".loafinity")).clone())
+}
+
+/// The home folder in the system's list of users. `None`: it isn't in there.
+fn home_of(user: u32) -> io::Result<Option<PathBuf>> {
+    let mut room = vec![0; 1 << 10];
+    loop {
+        let (mut entry, mut found) = (std::mem::MaybeUninit::<libc::passwd>::uninit(), std::ptr::null_mut());
+        // SAFETY: `room` is as long as it says, and `found` leads to `entry` or nowhere. The text lies in `room`.
+        match unsafe { libc::getpwuid_r(user, entry.as_mut_ptr(), room.as_mut_ptr(), room.len(), &mut found) } {
+            0 if found.is_null() => return Ok(None),
+            0 => return Ok(Some(PathBuf::from(std::ffi::OsStr::from_bytes(unsafe { std::ffi::CStr::from_ptr((*found).pw_dir) }.to_bytes())))),
+            libc::ERANGE if room.len() < 1 << 20 => room.resize(room.len() * 4, 0),
+            libc::EINTR => {}
+            e => return Err(err(ErrorKind::Other, format!("the system doesn't say where this user's home folder is: {}", io::Error::from_raw_os_error(e)))),
+        }
+    }
 }
 
 /// The folder is there, and it is this user's.
@@ -54,11 +81,19 @@ fn make_folder(folder: &Path) -> io::Result<()> {
 struct Files { socket: PathBuf, lock: PathBuf }
 
 impl Files {
-    /// Never change it: listeners live on through an update of the app, and the new version must find them. FNV-1a, 128 bits.
+    /// Never change it: listeners live on through an update of the app, and the new version must find them. FNV-1a of 128 bits, folded
+    /// into 80: short, to leave room for a long home folder, and still never the same for two names.
     fn of(folder: &Path, name: &str) -> Self {
         let hash = name.bytes().fold(0x6c62272e07bb014262b821756295c58d_u128, |h, b| (h ^ u128::from(b)).wrapping_mul(0x0000000001000000000000000000013b));
-        let socket = folder.join(format!("{hash:032x}"));
+        let socket = folder.join(format!("{:020x}", (hash ^ (hash >> 80)) & ((1 << 80) - 1)));
         Self { lock: socket.with_extension("lock"), socket }
+    }
+
+    /// Those of a lock file that `of` named. Nobody says that nothing else is ever put in the folder.
+    fn of_lock(lock: PathBuf) -> Option<Self> {
+        let name = lock.file_name()?.to_str()?.strip_suffix(".lock")?;
+        let ours = name.len() == 20 && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        ours.then(|| Self { socket: lock.with_extension(""), lock })
     }
 
     /// Whether someone has the lock. It is only looked at, with a lock that others can have at the same time.
@@ -101,11 +136,24 @@ impl Held {
 
 impl Drop for Held {
     fn drop(&mut self) {
-        // The lock last: once it is gone from the folder, both files may be someone else's.
-        fs::remove_file(&self.files.socket).ok();
-        fs::remove_file(&self.files.lock).ok();
+        // They are someone else's when somebody emptied the folder and another listener came.
+        if is_at(&self.lock, &self.files.lock).unwrap_or(false) {
+            // The lock last: once it is gone from the folder, both may be someone else's.
+            remove_socket(&self.files.socket).ok();
+            fs::remove_file(&self.files.lock).ok();
+        }
         // Closing isn't enough while a program that is just being started has a copy.
         self.lock.unlock().ok();
+    }
+}
+
+/// Only a socket: anything else there was not made by us.
+fn remove_socket(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_socket() => fs::remove_file(path).map_err(|e| about(path, e)),
+        Ok(_) => Err(err(ErrorKind::AlreadyExists, format!("{} is not a socket", path.display()))),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(about(path, e)),
     }
 }
 
@@ -122,18 +170,17 @@ fn is_at(file: &File, path: &Path) -> io::Result<bool> {
 /// Removes what killed listeners left. Every chat has a name of its own, so nobody else would ever come across it.
 fn sweep(folder: &Path) {
     for e in fs::read_dir(folder).into_iter().flatten().flatten() {
-        let path = e.path();
-        let old = || e.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|age| age > OLD));
-        if path.extension().is_none_or(|x| x != "lock") || !old() { continue; }
-        let Ok(lock) = OpenOptions::new().read(true).write(true).open(&path) else { continue };
-        if lock.try_lock().is_ok() && is_at(&lock, &path).unwrap_or(false) { drop(Held { files: Files { socket: path.with_extension(""), lock: path }, lock }); }
+        let Some(files) = Files::of_lock(e.path()) else { continue };
+        if !e.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|age| age > OLD)) { continue; }
+        let Ok(lock) = OpenOptions::new().read(true).write(true).open(&files.lock) else { continue };
+        if lock.try_lock().is_ok() { drop(Held { files, lock }); }
     }
 }
 
 /// Whether the program at the other end is this user's.
 fn is_ours(s: &UnixStream) -> io::Result<bool> { Ok(s.peer_cred()?.uid() == me()) }
 
-pub struct Listener { _held: Held, socket: UnixListener }
+pub struct Listener { name: String, held: Held, socket: UnixListener, look: Interval }
 
 impl Listener {
     /// Fails when someone already listens under this name, so there can't be two engines, or a stranger in between.
@@ -142,19 +189,48 @@ impl Listener {
         let folder = folder()?;
         make_folder(&folder)?;
         let held = Held::take(Files::of(&folder, name))?;
-        let path = &held.files.socket;
-        match fs::remove_file(path) { Err(e) if e.kind() != ErrorKind::NotFound => return Err(about(path, e)), _ => {} }
-        let socket = UnixListener::bind(path).map_err(|e| about(path, e))?;
+        let socket = open(&held)?;
         sweep(&folder);
-        Ok(Self { _held: held, socket })
+        let mut look = interval(LOOK);
+        look.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        Ok(Self { name: name.into(), held, socket, look })
+    }
+
+    /// Somebody may have emptied the folder while a chat goes on for weeks. Without its files a listener is taken for gone, so it makes them again.
+    fn repair(&mut self) -> io::Result<()> {
+        if !is_at(&self.held.lock, &self.held.files.lock)? {
+            let folder = folder()?;
+            make_folder(&folder)?;
+            // Fails when another one has the name by now.
+            let held = Held::take(Files::of(&folder, &self.name))?;
+            self.socket = open(&held)?;
+            self.held = held;
+        } else if !self.held.files.socket.try_exists()? {
+            self.socket = open(&self.held)?;
+        }
+        Ok(())
     }
 
     /// The next one who connects. May be dropped halfway without losing anyone.
     pub async fn accept(&mut self) -> io::Result<(Reader, Writer)> {
-        let (s, _) = self.socket.accept().await?;
+        let (s, _) = loop {
+            tokio::select! {
+                biased;
+                s = self.socket.accept() => break s?,
+                // What fails now is tried again at the next look.
+                _ = self.look.tick() => { self.repair().ok(); }
+            }
+        };
         if !is_ours(&s)? { return Err(err(ErrorKind::PermissionDenied, "another user of this computer tried to connect")); }
         Ok(halves(s))
     }
+}
+
+/// Opens the door of a name we have. What is still there was left by a killed one: nobody else can listen on it.
+fn open(held: &Held) -> io::Result<UnixListener> {
+    let path = &held.files.socket;
+    remove_socket(path)?;
+    UnixListener::bind(path).map_err(|e| about(path, e))
 }
 
 /// Connects, and waits up to `patience` for someone to listen. `NotFound` means that nobody does; every other error leaves that open.
@@ -206,9 +282,10 @@ mod tests {
     #[test]
     fn a_name_always_gets_the_same_file() {
         // Known answers for FNV-1a.
-        assert_eq!(Files::of(Path::new("/x"), "").socket, Path::new("/x/6c62272e07bb014262b821756295c58d"));
-        assert_eq!(Files::of(Path::new("/x"), "a").socket, Path::new("/x/d228cb696f1a8caf78912b704e4a8964"));
-        assert_eq!(Files::of(Path::new("/x"), "a").lock, Path::new("/x/d228cb696f1a8caf78912b704e4a8964.lock"));
+        // From the known answers of FNV-1a for these two.
+        assert_eq!(Files::of(Path::new("/x"), "").socket, Path::new("/x/014262b84d1745bbc236"));
+        assert_eq!(Files::of(Path::new("/x"), "a").socket, Path::new("/x/8caf7891f9588523e67e"));
+        assert_eq!(Files::of(Path::new("/x"), "a").lock, Path::new("/x/8caf7891f9588523e67e.lock"));
     }
 
     #[tokio::test]
@@ -268,11 +345,50 @@ mod tests {
         let _live = Listener::bind(&live).unwrap();
         let live_files = files(&live);
         File::options().write(true).open(&live_files.lock).unwrap().set_modified(SystemTime::now() - 2 * OLD).unwrap();
+        // Such as the history, when somebody keeps it in this folder; and a file that only looks like a socket of ours.
+        let strange = ["db", "db.lock"].map(|end| folder().unwrap().join(format!("{}.{end}", name())));
+        let odd = files(&name());
+        for f in strange.iter().chain([&odd.socket, &odd.lock]) { File::create(f).unwrap().set_modified(SystemTime::now() - 2 * OLD).unwrap(); }
         let _other = Listener::bind(&name()).unwrap();
+        assert!(strange.iter().all(|f| f.exists()) && odd.socket.exists());
+        for f in strange.iter().chain([&odd.socket]) { fs::remove_file(f).unwrap(); }
         assert!(!old.socket.exists() && !old.lock.exists());
         assert!(young.socket.exists() && young.lock.exists());
         connect(&live, Duration::ZERO).await.unwrap();
         for f in [young.socket, young.lock] { fs::remove_file(f).unwrap(); }
+    }
+
+    #[tokio::test]
+    async fn a_listener_makes_its_files_again() {
+        let n = name();
+        let mut l = Listener::bind(&n).unwrap();
+        let f = files(&n);
+        for lost in [vec![&f.socket], vec![&f.lock], vec![&f.socket, &f.lock]] {
+            for l in lost { fs::remove_file(l).unwrap(); }
+            let (a, b) = tokio::join!(l.accept(), async { while !(f.socket.exists() && f.lock.exists()) { sleep(Duration::from_millis(5)).await; } connect(&n, Duration::from_secs(5)).await });
+            a.unwrap().1.send(&1).await.unwrap();
+            assert_eq!(b.unwrap().0.next::<i32>().await.unwrap(), Some(1));
+            assert_eq!(Listener::bind(&n).err().unwrap().kind(), ErrorKind::AddrInUse);
+        }
+    }
+
+    /// Its files were removed and another one took the name: that one stays reachable.
+    #[tokio::test]
+    async fn one_that_lost_its_name_leaves_the_next_alone() {
+        let n = name();
+        let mut old = Listener::bind(&n).unwrap();
+        for f in [files(&n).socket, files(&n).lock] { fs::remove_file(f).unwrap(); }
+        let _new = Listener::bind(&n).unwrap();
+        assert!(tokio::time::timeout(4 * LOOK, old.accept()).await.is_err());
+        drop(old);
+        connect(&n, Duration::ZERO).await.unwrap();
+        assert!(Listener::bind(&n).is_err());
+    }
+
+    #[test]
+    fn the_home_folder_is_the_systems_answer() {
+        assert!(home_of(me()).unwrap().unwrap().is_dir());
+        assert_eq!(home_of(3_999_999_999).unwrap(), None);
     }
 
     /// The engine takes `NotFound` for a keeper that is gone. One that lets nobody in is not gone.
