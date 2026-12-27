@@ -1,6 +1,6 @@
 //! Plain text for people.
 
-use crate::find::short;
+use crate::find::{short, typed_ask};
 use loaf_core::{Millis, command::*, event::*, ids::*, status::ChatState};
 use std::{collections::HashMap, fmt::Write as _, io::{self, Write}, time::{SystemTime, UNIX_EPOCH}};
 
@@ -8,7 +8,7 @@ use std::{collections::HashMap, fmt::Write as _, io::{self, Write}, time::{Syste
 pub fn clean(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.replace("\r\n", "\n").chars() {
-        let hides = c.is_control() && !matches!(c, '\n' | '\t') || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}');
+        let hides = c.is_control() && !matches!(c, '\n' | '\t') || matches!(c, '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{e0000}'..='\u{e0fff}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}');
         if hides { write!(out, "\\u{{{:x}}}", c as u32).unwrap(); } else { out.push(c); }
     }
     out
@@ -51,7 +51,7 @@ fn limit(l: &Limit) -> String {
 /// The request whole, and the command that answers it.
 fn ask(chat: ChatId, a: &Ask, by: usize) -> String {
     let mut out = indent(&format!("asks: {}", a.title), by) + &indent(&a.details, by + 4);
-    let head = format!("loaf answer {} \"{}\"", short(chat), a.id);
+    let head = format!("loaf answer {} \"{}\"", short(chat), typed_ask(&a.id));
     match &a.what {
         AskWhat::Approval { options, .. } => {
             for o in options { out += &indent(&format!("- {}: --choice {}", o.label, o.id), by + 2); }
@@ -278,6 +278,7 @@ mod tests {
     #[test]
     fn nothing_is_hidden_by_codes() {
         assert_eq!(clean("a\r\nb\tc"), "a\nb\tc");
+        assert_eq!(clean("a\u{ad}b\u{e0041}\u{61c}"), "a\\u{ad}b\\u{e0041}\\u{61c}");
         assert_eq!(clean("rm x\r\u{1b}[2Kls \u{202e}"), "rm x\\u{d}\\u{1b}[2Kls \\u{202e}");
     }
 

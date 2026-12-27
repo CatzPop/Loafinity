@@ -135,6 +135,9 @@ enum What {
         /// An answer in your own words; with several questions `2=words`
         #[arg(long, value_name = "WORDS", conflicts_with = "say")]
         text: Vec<String>,
+        /// Leave the other questions open
+        #[arg(long, conflicts_with = "say")]
+        partly: bool,
         /// Why not
         #[arg(long)]
         reason: Option<String>,
@@ -298,6 +301,8 @@ async fn run(cli: Cli) -> Result<()> {
             let folders = add_folder.iter().map(|f| find::absolute(f)).collect::<Result<_>>()?;
             let (folder, text) = (find::absolute(&folder)?, message_text(text)?);
             let attachments = attachments(&mut c, attach).await?;
+            // Without a first message nothing would carry them.
+            let text = text.or_else(|| (!attachments.is_empty()).then(String::new));
             Command::Start { agent: agent.into(), folder, text, attachments, model, effort, permissions: permissions.into(), folders }
         }
         What::Send { chat, text, after_turn, now, attach } => {
@@ -306,12 +311,12 @@ async fn run(cli: Cli) -> Result<()> {
             ensure!(text.is_some() || !attachments.is_empty(), "nothing to send");
             Command::Send { chat, text: text.unwrap_or_default(), attachments, when: if now { When::Now } else if after_turn { When::After } else { When::Soon } }
         }
-        What::Answer { chat, ask, allow, always, deny, choice, skip, pick, text, reason } => {
+        What::Answer { chat, ask, allow, always, deny, choice, skip, pick, text, partly, reason } => {
             let chat = find::chat(&c.picture, &chat)?;
-            let ask = AskId(ask);
             let say = if allow { find::Say::Kind(ChoiceKind::AllowOnce) } else if always { find::Say::Kind(ChoiceKind::AllowAlways) } else if deny { find::Say::Kind(ChoiceKind::DenyOnce) }
-                else if let Some(id) = &choice { find::Say::Choice(id.clone()) } else { find::Say::Questions { picks: pick, texts: text } };
-            let open = find::chat_line(&c.picture, chat)?.asks.iter().find(|a| a.id == ask);
+                else if let Some(id) = &choice { find::Say::Choice(id.clone()) } else { find::Say::Questions { picks: pick, texts: text, partly } };
+            let open = find::ask(&find::chat_line(&c.picture, chat)?.asks, &ask);
+            let ask = open.map_or(AskId(ask), |a| a.id.clone());
             let answer = match (open, choice) {
                 _ if skip => { ensure!(reason.is_none(), "a skipped question takes no reason"); Answer::Skipped }
                 (Some(open), _) => find::answer(open, say, reason)?,

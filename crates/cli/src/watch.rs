@@ -9,27 +9,31 @@ pub struct Options { pub after: u64, /** Skip what is there already. */ pub only
 
 /// Whether anything more is to be expected without the user.
 #[derive(Default)]
-struct Rest { status: Status, /** Held by the engine, not given to the agent yet. */ held: HashSet<MessageId>, unclear: HashSet<MessageId> }
+struct Rest { status: Status, /** Held by the engine, not given to the agent yet. */ held: HashSet<MessageId>, /** After a crash nothing goes out before the chat is resumed. */ paused: bool, unclear: HashSet<MessageId> }
 
 impl Rest {
     fn apply(&mut self, e: &EventBody) {
         self.status.apply(e);
         match e {
-            EventBody::MessageAdded { message, .. } => { self.held.insert(*message); }
+            EventBody::MessageAdded { message, .. } => { self.held.insert(*message); self.paused = false; }
             EventBody::MessageMoved { message, state } => {
                 self.unclear.remove(message);
                 if *state == MessageState::Waiting { self.held.insert(*message); } else { self.held.remove(message); }
                 if *state == MessageState::Unclear { self.unclear.insert(*message); }
             }
-            // After a crash nothing goes out before the user resumes the chat.
-            EventBody::RunEnded { end, .. } if *end != RunEnd::Asked => self.held.clear(),
-            EventBody::Closed => self.held.clear(),
+            EventBody::RunEnded { end, .. } => self.paused = *end != RunEnd::Asked,
+            EventBody::RunStarted { .. } => self.paused = false,
             _ => {}
         }
     }
     fn reached(&self) -> bool {
         let asks = self.status.open_asks().next().is_some() || !self.unclear.is_empty();
-        asks || self.held.is_empty() && self.status.state() != ChatState::Working
+        asks || match self.status.state() {
+            ChatState::Closed => true,
+            // Waiting: work of its own goes on in the background, and then so does the chat.
+            ChatState::Working | ChatState::Waiting => false,
+            _ => self.held.is_empty() || self.paused,
+        }
     }
 }
 
@@ -119,6 +123,12 @@ mod tests {
         assert!(!at_rest(&[done.clone(), added.clone(), moved(MessageState::Sent), moved(MessageState::TakenUp), E::TurnStarted]));
         assert!(at_rest(&[added.clone(), moved(MessageState::Sent), moved(MessageState::TakenUp), E::TurnStarted, done]));
         assert!(at_rest(&[added.clone(), moved(MessageState::Unclear)]));
+        // It goes out by itself once the chat is resumed.
+        let died = E::RunEnded { run, end: RunEnd::Died { code: None } };
+        assert!(at_rest(&[added.clone(), moved(MessageState::Waiting), died.clone()]));
+        assert!(!at_rest(&[added.clone(), moved(MessageState::Waiting), died, E::RunStarted { run, resumed: true }]));
+        // Work in the background goes on.
+        assert!(!at_rest(&[E::TurnStarted, E::TurnEnded { end: TurnEnd::Finished, need: Some(Need::Waiting("a build".into())) }]));
         assert!(at_rest(&[added, E::RunEnded { run, end: RunEnd::CouldNotStart { reason: "r".into() } }]));
     }
 }

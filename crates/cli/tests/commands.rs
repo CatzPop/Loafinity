@@ -22,6 +22,8 @@ async fn start() {
     // Without anything: an empty chat in the folder it was started from, as a whole path.
     let Command::Start { folder, text: None, permissions: Permissions::AskFirst, .. } = e.does(&["start", "fake"]).await else { panic!() };
     assert_eq!(folder, std::env::current_dir().unwrap());
+    // Something to look at but no words: still a first message, or it would get lost.
+    assert!(matches!(e.does(&["start", "fake", "--folder", FOLDER, "--path", FOLDER]).await, Command::Start { text: Some(t), attachments, .. } if t.is_empty() && attachments.len() == 1));
     let r = e.json(&["start", "fake", "x", "--folder", FOLDER]).await;
     assert_eq!((r.len(), &r[0]["kind"]), (1, &json!("started")));
     let id: ChatId = r[0]["chat"].as_str().unwrap().parse().unwrap();
@@ -105,6 +107,10 @@ async fn answer() {
     let answers = vec![QuestionAnswer { question: "a".into(), options: vec!["o1".into()], text: None }, QuestionAnswer { question: "b".into(), options: vec![], text: Some("my own".into()) }];
     assert_eq!(e.does(&["answer", &id, "r:6", "--pick", "1=red", "--text", "2=my own"]).await, Command::Answer { chat, ask: "r:6".into(), answer: Answer::Questions { answers } });
     assert_eq!(e.does(&["answer", &id, "r:7", "--skip"]).await, Command::Answer { chat, ask: "r:7".into(), answer: Answer::Skipped });
+    // An id with quotes in it, as the shell leaves it of the command that was shown.
+    e.state().add(chat, EventBody::Asked { ask: approval("r:\"abc\"") });
+    assert!(e.loaf(&["list"]).await.out.contains("\"r:abc\" --allow"));
+    assert_eq!(e.does(&["answer", &id, "r:abc", "--allow"]).await, choice("r:\"abc\"", "yes", None));
     for wrong in [&["answer", &id, "r:5"][..], &["answer", &id, "r:5", "--allow", "--deny"], &["answer", &id, "r:5", "--allow", "--pick", "x"], &["answer", &id, "r:5", "--pick", "x"]] { assert_eq!(e.loaf(wrong).await.code, 2, "{wrong:?}"); }
 }
 

@@ -9,8 +9,8 @@ use tokio::time::{Instant, sleep, timeout};
 /// How long to look for an engine when starting, and after it went away in the middle (it may be starting again).
 const FIRST: Duration = Duration::from_secs(5);
 const AFTER_LOSS: Duration = Duration::from_secs(60);
-/// An engine that is connected but says nothing.
-const HELLO: Duration = Duration::from_secs(10);
+/// The least time an engine that is there gets to say hello, also with `--wait 0`.
+const HELLO: Duration = Duration::from_secs(2);
 const ANSWER: Duration = Duration::from_secs(60);
 /// Between two tries, so an engine that drops everybody isn't hammered.
 const PAUSE: Duration = Duration::from_millis(100);
@@ -62,10 +62,10 @@ impl Client {
             }))?;
             let mut link = Link { from, to, early: VecDeque::new() };
             let hello = ToEngine::Hello { protocol: PROTOCOL, screen: concat!("loaf ", env!("CARGO_PKG_VERSION")).into(), have_pos: self.have_pos, watch: self.watching.clone() };
-            let greeted = timeout(HELLO, link.talk(&hello, |m| match m {
+            let greeted = timeout(until.saturating_duration_since(Instant::now()).max(HELLO), link.talk(&hello, |m| match m {
                 FromEngine::Hello { protocol, engine, picture } => Ok((protocol, engine, picture)),
                 other => Err(Box::new(other)),
-            }, None)).await.map_err(|_| NoEngine("the engine doesn't say hello".into()))??;
+            }, None)).await.map_err(|_| NoEngine("the engine is there but doesn't say hello".into()))??;
             match greeted {
                 Some((PROTOCOL, _, picture)) => (self.picture, self.link) = (*picture, Some(link)),
                 Some((other, engine, _)) => return Err(NoEngine(format!("the engine ({engine}) speaks language {other}, this program speaks {PROTOCOL}")).into()),

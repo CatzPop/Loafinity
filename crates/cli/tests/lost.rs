@@ -114,6 +114,16 @@ async fn ends_when_the_agent_asks() {
     assert!(r.code == 0 && r.out.contains("YOUR TURN") && r.out.contains(r"echo \u{1b}[8mhidden"), "{r:?}");
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn waits_for_an_engine_that_starts_slowly() {
+    let e = Engine::start();
+    e.state().slow_hello = Some(Duration::from_secs(6));
+    assert_eq!(e.loaf(&["list", "--wait", "30"]).await.code, 0);
+    e.state().slow_hello = Some(Duration::from_secs(6));
+    let r = e.loaf(&["list", "--wait", "1"]).await;
+    assert!(r.code == 3 && r.err.contains("hello"), "{r:?}");
+}
+
 /// A hole in the history must never pass for a whole one.
 #[tokio::test(flavor = "multi_thread")]
 async fn says_so_when_events_are_missing() {

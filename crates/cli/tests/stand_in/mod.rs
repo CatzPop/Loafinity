@@ -27,6 +27,8 @@ pub struct State {
     pub cut_after: Option<usize>,
     /// Leave out the event with this `seq`.
     pub skip_seq: Option<u64>,
+    /// Take this long to say the next hello.
+    pub slow_hello: Option<Duration>,
     screens: Vec<Screen>,
 }
 
@@ -241,6 +243,8 @@ async fn serve(mut from: loaf_pipe::Reader, to: Writer, state: Arc<Mutex<State>>
     let reading = async move {
         let mut me = None;
         while let Ok(Some(m)) = from.next::<ToEngine>().await {
+            let slow = state.lock().unwrap().slow_hello.take();
+            if let Some(t) = slow { tokio::time::sleep(t).await; }
             let mut s = state.lock().unwrap();
             match m {
                 ToEngine::Hello { have_pos, ref watch, .. } => {

@@ -77,8 +77,17 @@ fn base64(bytes: &[u8]) -> String {
     out
 }
 
+/// The id as it is typed in a shell: quotes inside it get lost there.
+pub fn typed_ask(id: &AskId) -> String { id.0.replace('"', "") }
+
+/// The open question with this whole id.
+pub fn ask<'a>(asks: &'a [Ask], typed: &str) -> Option<&'a Ask> {
+    let without: Vec<&Ask> = asks.iter().filter(|a| typed_ask(&a.id) == typed).collect();
+    asks.iter().find(|a| a.id.0 == typed && without.len() < 2).or(if let [one] = without[..] { Some(one) } else { None })
+}
+
 /// What the user wants to say to a question or request.
-pub enum Say { Kind(ChoiceKind), Choice(String), Questions { picks: Vec<String>, texts: Vec<String> } }
+pub enum Say { Kind(ChoiceKind), Choice(String), Questions { picks: Vec<String>, texts: Vec<String>, /** Some may stay open. */ partly: bool } }
 
 pub fn answer(ask: &Ask, say: Say, reason: Option<String>) -> Result<Answer> {
     match (&ask.what, say) {
@@ -93,7 +102,8 @@ pub fn answer(ask: &Ask, say: Say, reason: Option<String>) -> Result<Answer> {
             ensure!(reason.is_none() || *deny_with_reason && matches!(choice.what, ChoiceKind::DenyOnce | ChoiceKind::DenyAlways), "the agent takes no reason with this answer");
             Ok(Answer::Choice { id: choice.id.clone(), reason })
         }
-        (AskWhat::Questions { questions }, Say::Questions { picks, texts }) => {
+        (AskWhat::Questions { questions }, Say::Questions { picks, texts, partly }) => {
+            ensure!(reason.is_none(), "a question takes no reason; say it with --text, if the agent allows that");
             let mut answers: Vec<QuestionAnswer> = questions.iter().map(|q| QuestionAnswer { question: q.id.clone(), options: vec![], text: None }).collect();
             for typed in &picks {
                 let (i, wanted) = which(questions, typed)?;
@@ -108,7 +118,12 @@ pub fn answer(ask: &Ask, say: Say, reason: Option<String>) -> Result<Answer> {
                 ensure!(questions[i].own_text, "{:?} takes no text of your own", questions[i].text);
                 ensure!(answers[i].text.replace(text.into()).is_none(), "two texts for {:?}", questions[i].text);
             }
-            if let Some(i) = answers.iter().position(|a| a.options.is_empty() && a.text.is_none()) { bail!("no answer yet to {:?}", questions[i].text); }
+            let open = |a: &QuestionAnswer| a.options.is_empty() && a.text.is_none();
+            ensure!(!answers.iter().all(open), "no answer in it; close the question with --skip");
+            if let Some(i) = answers.iter().position(open).filter(|_| !partly) { bail!("no answer yet to {:?} (--partly leaves it open)", questions[i].text); }
+            // Where several may fit, "none" is an answer too.
+            let mut several = questions.iter().map(|q| q.several);
+            answers.retain(|a| several.next().unwrap_or(false) || !open(a));
             Ok(Answer::Questions { answers })
         }
         (AskWhat::Approval { .. }, _) => bail!("this is a request for approval: answer with --allow, --always, --deny or --choice"),
@@ -116,12 +131,13 @@ pub fn answer(ask: &Ask, say: Say, reason: Option<String>) -> Result<Answer> {
     }
 }
 
-/// With one question, all of it is the answer. With several, `2=red` or `<id>=red` says for which.
+/// With one question, all of it is the answer. With several, `2=red` or `<id>=red` says for which. The number is what the user
+/// sees, so it goes before an id that happens to be a number.
 fn which<'a>(questions: &[Question], typed: &'a str) -> Result<(usize, &'a str)> {
     if questions.len() == 1 { return Ok((0, typed)); }
     let after = |name: &str| typed.strip_prefix(name).and_then(|rest| rest.strip_prefix('='));
-    let by_id = questions.iter().enumerate().find_map(|(i, q)| Some((i, after(&q.id)?)));
-    by_id.or_else(|| (0..questions.len()).find_map(|i| Some((i, after(&(i + 1).to_string())?))))
+    let by_number = (0..questions.len()).find_map(|i| Some((i, after(&(i + 1).to_string())?)));
+    by_number.or_else(|| questions.iter().enumerate().find_map(|(i, q)| Some((i, after(&q.id)?))))
         .ok_or_else(|| anyhow!("there are {} questions: say which one, like 2={typed}", questions.len()))
 }
 
@@ -150,7 +166,7 @@ mod tests {
         assert_eq!(answer(&a, Say::Choice("p2".into()), None).unwrap(), chosen("p2", None));
         assert!(answer(&a, Say::Kind(AllowAlways), None).unwrap_err().to_string().contains("\"p2\" (P2)"));
         assert!(answer(&a, Say::Kind(AllowOnce), Some("why".into())).is_err());
-        assert!(answer(&a, Say::Questions { picks: vec!["y".into()], texts: vec![] }, None).is_err());
+        assert!(answer(&a, Say::Questions { picks: vec!["y".into()], texts: vec![], partly: false }, None).is_err());
         // A plain "no" never becomes "never again".
         assert!(answer(&approval(&[("y", AllowOnce), ("never", DenyAlways)], false), Say::Kind(DenyOnce), None).is_err());
         assert!(answer(&approval(&[("n", DenyOnce)], false), Say::Kind(DenyOnce), Some("why".into())).is_err());
@@ -160,18 +176,26 @@ mod tests {
     fn questions() {
         let q = |id: &str, several, own_text| Question { id: id.into(), text: format!("{id}?"), options: ["Red", "a=b"].map(|l| QuestionOption { id: format!("{id}-{l}"), label: l.into(), about: String::new() }).to_vec(), several, own_text };
         let ask = |questions| Ask { id: "a".into(), tool: None, title: "Q".into(), details: String::new(), what: AskWhat::Questions { questions } };
-        let say = |a: &Ask, picks: &[&str], texts: &[&str]| answer(a, Say::Questions { picks: picks.iter().map(|s| s.to_string()).collect(), texts: texts.iter().map(|s| s.to_string()).collect() }, None);
+        let say = |a: &Ask, picks: &[&str], texts: &[&str]| answer(a, Say::Questions { picks: picks.iter().map(|s| s.to_string()).collect(), texts: texts.iter().map(|s| s.to_string()).collect(), partly: false }, None);
         let got = |question: &str, options: &[&str], text: Option<&str>| QuestionAnswer { question: question.into(), options: options.iter().map(|s| s.to_string()).collect(), text: text.map(Into::into) };
         let one = ask(vec![q("c", false, false)]);
         assert_eq!(say(&one, &["a=b"], &[]).unwrap(), Answer::Questions { answers: vec![got("c", &["c-a=b"], None)] });
         assert!(say(&one, &["red", "a=b"], &[]).is_err());
         assert!(say(&one, &["blue"], &[]).is_err());
         assert!(say(&one, &[], &["x"]).is_err());
+        assert!(answer(&one, Say::Questions { picks: vec!["red".into()], texts: vec![], partly: false }, Some("but".into())).is_err(), "a reason would get lost");
         assert!(say(&one, &[], &[]).is_err());
         let two = ask(vec![q("c", true, false), q("d", false, true)]);
         assert_eq!(say(&two, &["1=red", "c=a=b"], &["2=my own"]).unwrap(), Answer::Questions { answers: vec![got("c", &["c-Red", "c-a=b"], None), got("d", &[], Some("my own"))] });
         assert!(say(&two, &["red"], &[]).is_err());
         assert!(say(&two, &["1=red"], &[]).unwrap_err().to_string().contains("d?"));
+        // Left open on purpose. "None of these" is an answer where several may fit.
+        let partly = |picks: &[&str], texts: &[&str]| answer(&two, Say::Questions { picks: picks.iter().map(|s| s.to_string()).collect(), texts: texts.iter().map(|s| s.to_string()).collect(), partly: true }, None).unwrap();
+        assert_eq!(partly(&["1=red"], &[]), Answer::Questions { answers: vec![got("c", &["c-Red"], None)] });
+        assert_eq!(partly(&[], &["2=x"]), Answer::Questions { answers: vec![got("c", &[], None), got("d", &[], Some("x"))] });
+        // The number on the screen counts, also when the agent's own ids are numbers.
+        let numbered = ask(vec![q("0", false, false), q("1", false, false)]);
+        assert_eq!(say(&numbered, &["1=red", "2=a=b"], &[]).unwrap(), Answer::Questions { answers: vec![got("0", &["0-Red"], None), got("1", &["1-a=b"], None)] });
     }
 
     #[test]
