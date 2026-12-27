@@ -14,10 +14,12 @@
 
 mod job;
 pub mod log;
+mod programs;
 mod run;
 mod spawn;
 mod start;
 
 pub use job::{Together, hold_all_for_a_test, usual_memory};
+pub use programs::left_running;
 pub use run::run;
 pub use start::{Program, Started, place, start, why_not_started};

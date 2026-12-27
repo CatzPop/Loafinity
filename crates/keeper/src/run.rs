@@ -66,7 +66,8 @@ pub fn run(spec: &Path, together: Option<&Together>) -> io::Result<()> {
         // The pipe first: it fails when a keeper of the same name is there already.
         let listener = { let _in = runtime.enter(); Listener::bind(&s.pipe)? };
         let log = Log::create(&s.log)?;
-        Ok::<_, io::Error>((s, runtime, listener, log, Jobs::new(together)?))
+        let jobs = Jobs::new(s.run, together)?;
+        Ok::<_, io::Error>((s, runtime, listener, log, jobs))
     };
     let (s, runtime, listener, log, jobs) = begin().inspect_err(|e| { std::fs::write(failed_file(spec), e.to_string()).ok(); })?;
     let k = Keeper::new(s, log, jobs);
@@ -356,7 +357,8 @@ mod tests {
         let launch = Launch { program: "findstr".into(), args: vec!["^".into()], cwd: dir.path().into(), ..Default::default() };
         let spec = KeeperSpec { run: RunId::new(), chat: ChatId::new(), launch, log: dir.path().join("log"), pipe: format!("loaf-test-{}", uuid::Uuid::new_v4()) };
         let listener = Listener::bind(&spec.pipe).unwrap();
-        let k = Keeper::new(spec, Log::create(&dir.path().join("log")).unwrap(), Jobs::new(None).unwrap());
+        let jobs = Jobs::new(spec.run, None).unwrap();
+        let k = Keeper::new(spec, Log::create(&dir.path().join("log")).unwrap(), jobs);
         let full = |n| k.state().log.fail_after = n;
         full(Some(9));
         let k1 = k.clone();

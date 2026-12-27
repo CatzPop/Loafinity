@@ -4,12 +4,13 @@
 //! The keeper itself is in neither. Under the limit it would end with its chat as soon as the agents have used up everything.
 
 use crate::spawn::{Agent, Lines, Program};
+use loaf_core::ids::RunId;
 use std::{fs, io, mem::{size_of, zeroed}, path::Path, ptr::{null, null_mut}, sync::Once};
 use windows_sys::Win32::{
     Foundation::{CloseHandle, ERROR_ACCESS_DENIED, ERROR_COMMITMENT_LIMIT, HANDLE},
     System::{
         JobObjects::{
-            AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JOB_OBJECT_LIMIT, JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_JOB_MEMORY, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, OpenJobObjectW, JOB_OBJECT_LIMIT, JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_JOB_MEMORY, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
             JOB_OBJECT_LIMIT_PRIORITY_CLASS, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation, SetInformationJobObject, TerminateJobObject,
         },
         SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX},
@@ -41,7 +42,10 @@ pub fn usual_memory() -> u64 {
     (all / 4 * 3).max(4 << 30)
 }
 
-pub(crate) struct Job(HANDLE);
+/// The job that holds the agent of this run and all it starts. An engine of another version looks for it, so this never changes.
+pub(crate) fn own_job(run: RunId) -> String { format!("loaf-agent-{run}") }
+
+pub(crate) struct Job(pub HANDLE);
 // The handle is only ever passed to Windows, which takes it from any thread.
 unsafe impl Send for Job {}
 unsafe impl Sync for Job {}
@@ -54,6 +58,13 @@ impl Job {
     fn new(name: Option<&str>) -> io::Result<Self> {
         let name: Option<Vec<u16>> = name.map(|n| n.encode_utf16().chain([0]).collect());
         let job = unsafe { CreateJobObjectW(null(), name.as_ref().map_or(null(), |n| n.as_ptr())) };
+        if job.is_null() { Err(io::Error::last_os_error()) } else { Ok(Self(job)) }
+    }
+    /// Only to look what is in it. Not held for long: what is in it ends when its last holder is gone, and that is to be the keeper.
+    pub fn open(name: &str) -> io::Result<Self> {
+        const JOB_OBJECT_QUERY: u32 = 4;
+        let name: Vec<u16> = name.encode_utf16().chain([0]).collect();
+        let job = unsafe { OpenJobObjectW(JOB_OBJECT_QUERY, 0, name.as_ptr()) };
         if job.is_null() { Err(io::Error::last_os_error()) } else { Ok(Self(job)) }
     }
     fn set(self, flags: JOB_OBJECT_LIMIT, memory: Option<u64>) -> io::Result<Self> { self.change(flags, memory).map(|()| self) }
@@ -78,11 +89,11 @@ const OWN: JOB_OBJECT_LIMIT = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LI
 pub(crate) struct Jobs { own: Job, /** Held as long as this keeper lives: with its last holder its name goes too. */ shared: Option<Job>, memory: Option<u64> }
 
 impl Jobs {
-    pub fn new(together: Option<&Together>) -> io::Result<Self> {
+    pub fn new(run: RunId, together: Option<&Together>) -> io::Result<Self> {
         let memory = together.map(|t| t.memory);
         // Never ends what is in it: other chats are.
         let shared = together.and_then(|t| Job::new(Some(&t.job(in_a_job()))).and_then(|j| j.set(JOB_OBJECT_LIMIT_BREAKAWAY_OK, memory)).ok());
-        let jobs = Self { own: Job::new(None)?.set(OWN, None)?, shared, memory };
+        let jobs = Self { own: Job::new(Some(&own_job(run)))?.set(OWN, None)?, shared, memory };
         if jobs.shared.is_none() { jobs.limit_own(); }
         Ok(jobs)
     }

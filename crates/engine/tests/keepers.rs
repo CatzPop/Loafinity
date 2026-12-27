@@ -4,7 +4,8 @@ mod world;
 
 use loaf_core::{command::{self, *}, event::*, ids::*, keeper::{self, *}, plugin::Env};
 use serde_json::json;
-use std::time::Duration;
+use std::{os::windows::io::FromRawHandle, time::Duration};
+use windows_sys::Win32::System::JobObjects::CreateJobObjectW;
 use world::*;
 
 /// Only a failure waits this long: a busy PC can be slow.
@@ -621,6 +622,9 @@ async fn what_comes_while_an_idle_agent_ends_goes_to_the_next_one() {
         w.env.push(("LOAF_IDLE".into(), "1".into()));
         let (chat, run, first) = w.half_started(&w.setup(), "one", false);
         let mut l = loaf_pipe::Listener::bind(&format!("loaf-keeper-{run}")).unwrap();
+        // A keeper has one, and the engine looks whether a program is left in it.
+        let name: Vec<u16> = format!("loaf-agent-{run}\0").encode_utf16().collect();
+        let job = unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(CreateJobObjectW(std::ptr::null(), name.as_ptr())) };
         w.start_engine();
         let (mut r, mut to, _) = engine(&mut l).await;
         begins(&mut to, run, chat).await;
@@ -629,6 +633,7 @@ async fn what_comes_while_an_idle_agent_ends_goes_to_the_next_one() {
         let init = json!({ "type": "system", "subtype": "init", "session_id": "s1", "claude_code_version": "1.0" });
         play(&mut to, [record(4, Said::Out { id, line }), says(5, moved("started")), says(6, init), says(7, json!({ "type": "result", "subtype": "success" })), says(8, moved("completed"))]).await;
         assert!(matches!(next(&mut r).await, ToKeeper::End { .. }));
+        drop(job);
         let (mut screen, mut say) = connect(&w, vec![]).await;
         let asked = tell(&mut say, if resume { Command::Resume { chat } } else { Command::Send { chat, text: "two".into(), attachments: vec![], when: When::Soon } }).await;
         if !resume { assert!(matches!(answered(&mut screen).await, (id, Ok(Reply::Accepted { .. })) if id == asked)); }

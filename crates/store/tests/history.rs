@@ -131,13 +131,16 @@ fn the_line_of_a_chat_follows_its_events() {
         EventBody::RunStarted { run: r, resumed: false }, EventBody::SessionKnown { session: "s9".into(), agent_version: Some("1.2".into()) }, EventBody::SessionKnown { session: "s9".into(), agent_version: None },
         EventBody::TurnStarted, used(100, 5, 105), used(50, 1, 60), ask("a1"), ask("a2"), EventBody::AskAnswered { ask: "a1".into(), answer: yes() },
     ])).unwrap();
-    let s2 = again(&dir, s);
+    let mut s2 = again(&dir, s);
     let got = s2.chat(c).unwrap().unwrap();
     let l = &got.line;
     assert_eq!((l.title.as_str(), l.model.as_deref(), l.permissions, l.state, l.running), ("mine", Some("m1"), Permissions::EditsOk, ChatState::YourTurn, true));
     assert_eq!(l.asks.iter().map(|a| a.id.0.as_str()).collect::<Vec<_>>(), ["a2"]);
     assert_eq!((l.tokens.input, l.tokens.output, l.tokens.cache_read, l.tokens.context, l.changed, l.made), (Some(150), Some(6), None, Some(60), 5000, 1000));
     assert_eq!((got.session, got.agent_version), (Some("s9".into()), Some("1.2".into())));
+    // An agent that is ended on purpose leaves its chat in its place in the list; one that dies is news.
+    let at = |s: &mut Store, at, end| { s.write(|w| w.add_events(c, at, vec![EventBody::RunEnded { run: r, end }])).unwrap(); s.chat(c).unwrap().unwrap().line.changed };
+    assert_eq!((at(&mut s2, 6000, RunEnd::Asked), at(&mut s2, 7000, RunEnd::Died { code: None })), (5000, 7000));
     s = s2;
     // The agent dies: nothing waits for the user any more, and the run is over.
     s.write(|w| w.add_records(r, vec![record(9, vec![EventBody::RunEnded { run: r, end: RunEnd::Died { code: Some(1) } }])])).unwrap();

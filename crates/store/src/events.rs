@@ -97,7 +97,8 @@ impl Writer<'_> {
             }
             self.note(chat, &agent, project, pos, at, &body)?;
             line.apply(&body);
-            changed = changed.max(at);
+            // An agent that is ended on purpose, maybe only because it was idle, is nothing new in its chat: it keeps its place in the list.
+            if !matches!(body, EventBody::RunEnded { end: RunEnd::Asked, .. }) { changed = changed.max(at); }
             saved.push(Event { pos: u(pos), chat, seq: u(seq), at, origin, body });
         }
         self.run("UPDATE chats SET last_seq = ?, line = ?, changed = max(changed, ?) WHERE id = ?", params![seq, serde_json::to_string(&line)?, n(changed), id])?;

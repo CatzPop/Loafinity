@@ -30,6 +30,7 @@ fn an_idle_chat_takes_no_memory_and_goes_on_with_the_next_message() {
         let all = w.history(&chat);
         assert_eq!((text(&all).as_str(), w.line(&chat).state), (text_now, ChatState::Done), "{all:#?}");
         assert!(matches!(all.last().unwrap().body, EventBody::RunEnded { end: RunEnd::Asked, .. }), "{all:#?}");
+        assert_eq!(w.line(&chat).changed, all[all.len() - 2].at, "it keeps its place in the list");
         assert_eq!(count(&all, |e| matches!(e, EventBody::RunStarted { .. })), n);
         assert_eq!(count(&all, |e| matches!(e, EventBody::RunStarted { resumed: true, .. })), n - 1);
         if n < 3 { assert_eq!(w.loaf(&["send", &chat, ["two", "three"][n - 1]])["kind"], "accepted"); }
@@ -70,14 +71,60 @@ fn one_that_may_have_something_to_do_is_left_alone() {
     w.go("built");
     rests(&w, &build);
     for c in [&fail, &wake, &cron, &ask] { w.loaf(&["close", c]); }
-    // The one that planned something may take that up again when its chat goes on, also when that agent does nothing of the kind itself.
-    w.loaf(&["send", &wake, "hello"]);
-    w.at_rest(&wake);
-    w.loaf(&["send", &plain, "hello"]);
-    w.at_rest(&plain);
-    rests(&w, &plain);
-    assert!(w.line(&wake).running);
-    w.loaf(&["close", &wake]);
+    // What was to come again and again is taken up when the chat goes on, also when that agent does nothing of the kind itself. A single wake-up isn't.
+    for c in [&cron, &wake] { w.loaf(&["send", c, "hello"]); w.at_rest(c); }
+    rests(&w, &wake);
+    // Nor has one anything to do that only opened its chat again.
+    w.loaf(&["resume", &wake]);
+    assert_eq!(count(&w.history(&wake), |e| matches!(e, EventBody::RunStarted { .. })), 3);
+    rests(&w, &wake);
+    assert!(w.line(&cron).running);
+    w.loaf(&["close", &cron]);
+}
+
+/// "Always" is for this agent only when Claude doesn't write it in a file: the next one would ask again.
+#[test]
+fn one_that_was_allowed_something_for_now_is_left_alone() {
+    let mut w = begin(Talk::Claude, json!({ "turns": [{ "when": "ask", "do": [{ "tool": { "name": "Bash", "input": { "command": "echo hi" }, "output": "hi", "ask": true } }] }] }));
+    let [once, always] = ["allow", "always"].map(|answer| {
+        let c = w.start("ask me");
+        wait_for("it asks", || !w.line(&c).asks.is_empty());
+        assert_eq!(w.loaf(&["answer", &c, &w.line(&c).asks[0].id.0, "--choice", answer])["kind"], "ok");
+        c
+    });
+    rests(&w, &once);
+    w.kill_engine();
+    w.start_engine();
+    std::thread::sleep(std::time::Duration::from_secs(4));
+    assert!(w.line(&always).running, "{:#?}", w.history(&always));
+    w.loaf(&["close", &always]);
+}
+
+/// The agent has a helper from the start, as Claude has its tool servers. That one doesn't count, but what it starts during a turn does.
+#[test]
+fn a_program_it_started_keeps_it() {
+    let mut w = World::asleep(Talk::Claude, json!({ "turns": [{ "when": "serve", "do": [{ "tool": { "name": "Bash", "input": {}, "output": "ok", "while_running": [{ "wait_for": "serves" }] } }] }] }));
+    let file = |name: &str, text: &str| { let f = w.dir.path().join(name); std::fs::write(&f, text.replace('\n', "\r\n")).unwrap(); f };
+    let mut setup = w.setup();
+    let agent = file("agent.cmd", &format!("@echo off\nstart \"\" /b cmd /c \"\"%~dp0helper.cmd\"\" <nul >nul 2>nul\n\"{}\" %*\n", setup.program.display()));
+    file("helper.cmd", "@echo off\n:wait\nping -n 2 127.0.0.1 >nul\nif not exist \"%~dp0agent\\serve\" goto wait\nstart \"\" /b cmd /c \"\"%~dp0server.cmd\"\"\n");
+    file("server.cmd", "@echo off\necho.>\"%~dp0agent\\serves\"\n:wait\nping -n 2 127.0.0.1 >nul\nif not exist \"%~dp0agent\\enough\" goto wait\n");
+    setup.program = agent;
+    w.store().write(|w| w.save_agent(&setup)).unwrap();
+    w.env.push(("LOAF_IDLE".into(), "1".into()));
+    w.start_engine();
+    let chat = w.start("serve me");
+    w.go("serve");
+    w.at_rest(&chat);
+    for _ in 0..2 {
+        std::thread::sleep(std::time::Duration::from_secs(4));
+        assert!(w.line(&chat).running, "{:#?}", w.history(&chat));
+        w.kill_engine();
+        w.start_engine();
+    }
+    w.go("enough");
+    rests(&w, &chat);
+    assert_eq!(w.line(&chat).state, ChatState::Done);
 }
 
 #[test]

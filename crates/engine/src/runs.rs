@@ -12,15 +12,33 @@ use loaf_core::{Millis, command::*, event::*, ids::*, keeper::*, plugin::*, stat
 use loaf_store::{AskState, FromRecord, SavedAsk, SavedChat, Store, Writer};
 use loaf_keeper::Program;
 use std::{collections::{BTreeMap, HashSet, VecDeque}, env, path::{Path, PathBuf}, time::Duration};
+use serde_json::Value;
 use tokio::sync::mpsc::UnboundedSender;
 
 /// A full disk, or a keeper that can't take a line now.
 const TRY_AGAIN: Duration = Duration::from_secs(1);
 /// Longer, because the whole log is read again.
 const AFTER_NOT_SAVED: Duration = Duration::from_secs(5);
-/// Tools of Claude that make it begin a turn by itself later, or go on without telling it as work in the background. Whether that is still to come
-/// can't be told, so an agent that used one is never taken for idle.
-const GOES_ON: [&str; 3] = ["ScheduleWakeup", "CronCreate", "Monitor"];
+const DAY: Millis = 24 * 60 * 60 * 1000;
+/// Tools of Claude that make it begin a turn by itself later, or go on without telling it as work in the background. Until when that may still come, 0: it
+/// doesn't. `before`: an earlier agent of the chat used it. By Claude's docs a new one takes up only what `CronCreate` planned, and what comes again and
+/// again ends after 30 days. The others last an hour at most, but while the PC sleeps no time passes for them.
+fn goes_on_until(name: &str, input: &Value, at: Millis, before: bool) -> Millis {
+    match name {
+        // Once, and maybe far ahead.
+        "CronCreate" if !matches!(input["recurring"], Value::Null | Value::Bool(true)) => Millis::MAX,
+        "CronCreate" => at.saturating_add(31 * DAY),
+        "ScheduleWakeup" | "Monitor" if !before => at.saturating_add(7 * DAY),
+        _ => 0,
+    }
+}
+/// What the user allowed Claude with this line, an answer, that ends with this agent: a rule, and a way of working. The rest is in Claude's settings files.
+fn allows_only_here(line: &str) -> (bool, bool) {
+    if !line.contains("updatedPermissions") { return (false, false); }
+    let v: Value = serde_json::from_str(line).unwrap_or_default();
+    let (mode, rules): (Vec<_>, Vec<_>) = v["response"]["response"]["updatedPermissions"].as_array().into_iter().flatten().partition(|p| p["type"] == "setMode");
+    (rules.iter().any(|p| !matches!(p["destination"].as_str(), Some("userSettings" | "projectSettings" | "localSettings"))), !mode.is_empty())
+}
 /// How long an agent gets to end by itself.
 const END_WITHIN_MS: u64 = 5000;
 
@@ -97,8 +115,15 @@ pub(crate) struct Run {
     tools: HashSet<ToolId>,
     /// Whether the last turn of this run left something undone: it is still going, was cut off, or waits for work in the background. `None`: there was none.
     undone: Option<bool>,
-    /// It used one of `GOES_ON`, or an earlier run of its chat did. `None`: not in this run, and the earlier ones weren't looked at.
-    goes_on: Option<bool>,
+    /// Until when something may come by itself, see `goes_on_until`. `looked_before`: what earlier runs of its chat planned is in it.
+    goes_on: Millis,
+    looked_before: bool,
+    /// The user allowed it something that the next run wouldn't know. A way of working is one only until Claude tells of it: then the chat keeps it.
+    allowed_here: (bool, bool),
+    /// Its program, and when it first began a turn and a tool.
+    pid: u32,
+    first_turn: Option<Millis>,
+    first_tool: Option<Millis>,
     /// When it last did something or was given a line, by its log: so it stays the same when the engine is started again.
     last: Millis,
     /// It is being ended because it was idle, or with all others when the engine then stayed. The next message, or a resume, starts the next one.
@@ -132,7 +157,7 @@ impl Run {
         let start = Start { program, spec: KeeperSpec { run: spec.run, chat, launch: plugin.launch(), log, pipe }, file, fresh: saved == 0 };
         Self {
             chat, agent, talk, spec, start, plugin, link: 0, to: None, goal: None, open: false, lost: 0, at: 0, saved, shown: saved, ready: Readiness::No, was_ready: false, history_has: (HashSet::new(), false), looked_back: false, given_up: false, undelivered: vec![], passed_on: HashSet::new(), not_back: HashSet::new(), on_way: HashSet::new(), taken: HashSet::new(),
-            again: None, orders: vec![], answering: vec![], answered: vec![], resuming: vec![], closing: vec![], deleting: vec![], restarting: vec![], unanswered: vec![], fewer_unanswered: false, unread: false, had: vec![], records: vec![], extra: vec![], order: vec![], unfinished: vec![], tools: HashSet::new(), undone: None, goes_on: None, last: 0, resting: false, quitting: false, told_to_end: false, ended: false, abilities: None, stir: false, timer: false,
+            again: None, orders: vec![], answering: vec![], answered: vec![], resuming: vec![], closing: vec![], deleting: vec![], restarting: vec![], unanswered: vec![], fewer_unanswered: false, unread: false, had: vec![], records: vec![], extra: vec![], order: vec![], unfinished: vec![], tools: HashSet::new(), undone: None, goes_on: 0, looked_before: false, allowed_here: (false, false), pid: 0, first_turn: None, first_tool: None, last: 0, resting: false, quitting: false, told_to_end: false, ended: false, abilities: None, stir: false, timer: false,
         }
     }
 
@@ -213,8 +238,10 @@ impl Run {
     fn record(&mut self, r: Record) {
         self.at = r.pos;
         match &r.what {
-            Said::Started { .. } => for l in self.plugin.opening() { self.deliver(l); },
-            Said::Out { id, .. } => {
+            Said::Started { pid } => { self.pid = *pid; for l in self.plugin.opening() { self.deliver(l); } }
+            Said::Out { id, line } => {
+                let new = if self.talk == Talk::Claude { allows_only_here(line) } else { (false, false) };
+                self.allowed_here = (self.allowed_here.0 || new.0, self.allowed_here.1 || new.1);
                 self.passed_on.insert(id.clone());
                 self.arrived(id, true);
                 self.stir |= self.not_back.remove(id);
@@ -241,7 +268,7 @@ impl Run {
         let mut events = vec![];
         for o in out {
             match o {
-                Out::Event(e) => { self.happened(&e); if r.pos > self.saved { events.push(e); self.order.push(None); } }
+                Out::Event(e) => { self.happened(r.at, &e); if r.pos > self.saved { events.push(e); self.order.push(None); } }
                 Out::Live(l) => { self.written(&l); if r.pos > self.shown { self.order.push(Some(l)); } }
                 // Also from records that are saved: the engine may have died between the saving and this.
                 Out::Send(l) => self.deliver(l),
@@ -282,11 +309,12 @@ impl Run {
         }
         self.unfinished.push(l.clone());
     }
-    fn happened(&mut self, e: &EventBody) {
+    fn happened(&mut self, at: Millis, e: &EventBody) {
         match e {
-            EventBody::ToolStarted { tool, name, .. } => {
+            EventBody::ToolStarted { tool, name, input, .. } => {
                 self.tools.insert(tool.clone());
-                if GOES_ON.contains(&name.as_str()) { self.goes_on = Some(true); }
+                self.first_tool.get_or_insert(at);
+                self.goes_on = self.goes_on.max(goes_on_until(name, input, at, false));
             }
             EventBody::ToolEnded { tool, .. } => { self.tools.remove(tool); }
             EventBody::MessageMoved { message, state } => {
@@ -297,7 +325,8 @@ impl Run {
             _ => {}
         }
         match e {
-            EventBody::TurnStarted => self.undone = Some(true),
+            EventBody::TurnStarted => { self.first_turn.get_or_insert(at); self.undone = Some(true); }
+            EventBody::SettingChanged { setting: Setting::Permissions(_) } => self.allowed_here.1 = false,
             EventBody::TurnEnded { end, need } => self.undone = Some(*end == TurnEnd::CutOff || matches!(need, Some(Need::Waiting(_)))),
             _ => {}
         }
@@ -398,7 +427,9 @@ impl Run {
     pub fn resting(&self) -> bool { self.resting }
     /// Whether it has done nothing since `since`, and has nothing left to do as far as this run knows. Any doubt is a no.
     fn quiet(&self, since: Millis) -> bool {
-        self.open && !self.ended && !self.given_up && !self.ending() && self.last < since && self.idle() && self.undone == Some(false) && self.goes_on != Some(true) && self.tools.is_empty()
+        // One that only opened its chat again has nothing to do either.
+        let done = self.undone == Some(false) || self.undone.is_none() && self.spec.resume.is_some();
+        self.open && !self.ended && !self.given_up && !self.ending() && self.last < since && self.idle() && done && self.goes_on < since && self.allowed_here == (false, false) && self.tools.is_empty()
             && self.undelivered.is_empty() && self.not_back.is_empty() && self.unanswered.is_empty() && self.answering.is_empty() && self.resuming.is_empty() && self.again.as_ref().is_some_and(VecDeque::is_empty)
     }
     /// Nothing is on its way to it, as far as this run knows.
@@ -492,7 +523,7 @@ impl Heart {
     pub(crate) fn rest_idle(&mut self) {
         let since = now().saturating_sub(self.idle.as_millis() as Millis);
         for id in self.runs.iter().filter(|(_, r)| r.quiet(since)).map(|(id, _)| *id).collect::<Vec<_>>() {
-            match self.may_rest(id) {
+            match self.may_rest(id, since) {
                 Ok(true) => if let Some(r) = self.runs.get_mut(&id) {
                     tracing::info!(run = %id, "ended, it was idle");
                     r.end_once();
@@ -505,24 +536,29 @@ impl Heart {
     }
 
     /// What the history says of a run that is quiet: nothing is lost with its end, and the next one can go on.
-    fn may_rest(&mut self, id: RunId) -> loaf_store::Result<bool> {
+    fn may_rest(&mut self, id: RunId, since: Millis) -> loaf_store::Result<bool> {
         let Some(run) = self.runs.get(&id) else { return Ok(false) };
-        let (chat, resumed) = (run.chat, run.spec.resume.is_some());
+        let (chat, resumed, looked) = (run.chat, run.spec.resume.is_some(), run.looked_before);
         // One that doesn't tell of work in the background may have some.
         if !self.store.agent(&run.agent)?.is_some_and(|a| a.abilities.resume && a.abilities.tells_background) { return Ok(false); }
         let Some(c) = self.store.chat(chat)? else { return Ok(false) };
         if c.session.is_none() || busy(&c.status) { return Ok(false); }
         for state in [MessageState::Waiting, MessageState::Sent] { if self.store.messages(state)?.iter().any(|m| m.chat == chat) { return Ok(false); } }
-        if let Some(goes_on) = run.goes_on { return Ok(!goes_on); }
         // Claude may take up again what an earlier run of the chat planned. Looked at once per run.
-        let (mut found, mut before, mut more) = (false, None, resumed);
-        while more && !found {
+        let (mut until, mut before, mut more) = (0, None, resumed && !looked);
+        while more {
             let (events, older) = self.store.history(chat, before, 1000)?;
-            found = events.iter().any(|e| matches!(&e.body, EventBody::ToolStarted { name, .. } if GOES_ON.contains(&name.as_str())));
+            until = events.iter().filter_map(|e| match &e.body { EventBody::ToolStarted { name, input, .. } => Some(goes_on_until(name, input, e.at, true)), _ => None }).fold(until, Millis::max);
             (before, more) = (events.first().map(|e| e.seq), older && !events.is_empty());
         }
-        if let Some(run) = self.runs.get_mut(&id) { run.goes_on = Some(found); }
-        Ok(!found)
+        let Some(run) = self.runs.get_mut(&id) else { return Ok(false) };
+        (run.goes_on, run.looked_before) = (run.goes_on.max(until), true);
+        if run.goes_on >= since { return Ok(false); }
+        // Last, because it asks Windows. One that isn't known of may be there: then the agent stays.
+        match loaf_keeper::left_running(id, run.pid, run.first_turn, run.first_tool) {
+            Ok(left) => Ok(left.inspect(|p| tracing::debug!(run = %id, "not ended, {p} still runs")).is_none()),
+            Err(e) => { tracing::debug!(run = %id, "not ended, its programs can't be told: {e}"); Ok(false) }
+        }
     }
 
     pub(crate) fn new_run(&self, w: Want) -> Result<Run, Problem> { new_run(&self.store, &self.folder, &self.keeper, w) }

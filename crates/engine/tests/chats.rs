@@ -25,8 +25,10 @@ fn starts_streams_sends_stops_and_closes() {
         assert_eq!((line.title.as_str(), line.state, line.running), ("greet me", ChatState::Done, true));
 
         // Again, with the agent that is there; and live pieces add up to the finished block.
-        let last = w.history(&chat).len().to_string();
-        let mut watch = w.watch(&chat, &["--after", &last]);
+        let last = w.history(&chat).len() - 1;
+        let mut watch = w.watch(&chat, &["--after", &last.to_string()]);
+        // It has told the last event, so it is there before the turn begins: whoever comes later finds the text finished, and no live pieces.
+        watch.until(|m| matches!(m, FromEngine::Event { .. }));
         assert_eq!(w.loaf(&["send", &chat, "greet me again"])["kind"], "accepted");
         let seen = watch.until(|m| matches!(m, FromEngine::Event { event: Event { body: EventBody::TurnEnded { .. }, .. } }));
         let live: String = seen.iter().filter_map(|m| match m { FromEngine::Live { live: Live::Text { piece, .. }, .. } => Some(piece.as_str()), _ => None }).collect();
