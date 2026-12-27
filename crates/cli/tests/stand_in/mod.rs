@@ -29,6 +29,8 @@ pub struct State {
     pub skip_seq: Option<u64>,
     /// Take this long to say the next hello.
     pub slow_hello: Option<Duration>,
+    /// It can't run, and tells everybody this instead of hello.
+    pub bye: Option<String>,
     pub public: Vec<PublicAgent>,
     screens: Vec<Screen>,
 }
@@ -251,6 +253,7 @@ async fn serve(mut from: loaf_pipe::Reader, to: Writer, state: Arc<Mutex<State>>
             match m {
                 ToEngine::Hello { have_pos, ref watch, .. } => {
                     s.hellos.push(m.clone());
+                    if let Some(reason) = s.bye.clone() { tell.send(Some(FromEngine::Bye { reason })).ok(); continue; }
                     tell.send(Some(FromEngine::Hello { protocol: PROTOCOL, engine: "stand-in".into(), picture: Box::new(s.picture.clone()) })).ok();
                     s.screens.push(Screen { watching: watch.clone(), to: tell.clone() });
                     let i = s.screens.len() - 1;

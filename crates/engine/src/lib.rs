@@ -60,12 +60,12 @@ impl Options {
         let keeper = match var("LOAF_KEEPER") { Some(k) => k.into(), None => env::current_exe()?.with_file_name("loaf-keeper.exe") };
         // The keeper works in another folder, and gets paths in this one.
         let data = std::path::absolute(data)?;
-        let version = var("LOAF_VERSION").and_then(|v| v.into_string().ok()).unwrap_or_else(|| env!("CARGO_PKG_VERSION").into());
-        Ok(Self { data, pipe: pipe(), keeper, idle: seconds("LOAF_IDLE", IDLE), keep_logs: seconds("LOAF_KEEP_LOGS", KEEP_LOGS), stop_within: seconds("LOAF_STOP_WITHIN", STOP_WITHIN), version })
+        Ok(Self { data, pipe: pipe(), keeper, idle: seconds("LOAF_IDLE", IDLE), keep_logs: seconds("LOAF_KEEP_LOGS", KEEP_LOGS), stop_within: seconds("LOAF_STOP_WITHIN", STOP_WITHIN), version: version() })
     }
 }
 
 fn var(name: &str) -> Option<std::ffi::OsString> { env::var_os(name).filter(|v| !v.is_empty()) }
+fn version() -> String { var("LOAF_VERSION").and_then(|v| v.into_string().ok()).unwrap_or_else(|| env!("CARGO_PKG_VERSION").into()) }
 fn pipe() -> String { var("LOAF_PIPE").and_then(|p| p.into_string().ok()).unwrap_or_else(default_pipe) }
 
 /// The same as `default_pipe` in `crates/cli/src/client.rs`; a test compares them.
@@ -78,7 +78,7 @@ fn default_pipe() -> String {
 /// The engine has no window, so an error at its start would only be in its log. Everybody who connects in the next minute is told.
 pub fn tell(why: &anyhow::Error) {
     let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build() else { return };
-    runtime.block_on(before::tell(&pipe(), &format!("the engine can't run: {why:#}"), TELL));
+    runtime.block_on(before::tell(&pipe(), &version(), &format!("the engine can't run: {why:#}"), TELL));
 }
 
 /// The history is held by another engine. An older one is told to quit; its keepers and their agents go on. `None`: the other one stays.
@@ -87,7 +87,7 @@ fn take_over(o: &Options, runtime: &tokio::runtime::Runtime) -> Result<Option<St
     let until = Instant::now() + Duration::from_secs(60);
     loop {
         match Store::open(&file) {
-            // It may have come just before us and not listen yet, or be just ending.
+            // It may have come just before us and not listen yet, or be just ending: that can take as long as all its chats need to stop.
             Err(e @ loaf_store::Error::InUse) => match runtime.block_on(before::ask(&o.pipe, &o.version, Duration::from_secs(2))) {
                 before::Other::Stays(other) => { tracing::info!("{other} runs already, so this one ends"); return Ok(None); }
                 _ if Instant::now() > until => return Err(e.into()),
@@ -106,13 +106,14 @@ pub fn run(o: Options) -> Result<()> {
     let Some(store) = take_over(&o, &runtime)? else { return Ok(()) };
     let _in = runtime.enter();
     // A screen of an engine that just died may hold the name for a moment.
-    let until = Instant::now() + Duration::from_secs(10);
+    let until = Instant::now() + before::GET_PIPE;
     let listener = loop {
         match Listener::bind(&o.pipe) {
             Ok(l) => break l,
             Err(e) if Instant::now() > until => return Err(e).with_context(|| format!("another engine listens on {}", o.pipe)),
-            // Or an engine that couldn't run tells why: it ends when this one says hello.
-            Err(_) => { runtime.block_on(before::ask(&o.pipe, &o.version, Duration::ZERO)); std::thread::sleep(Duration::from_millis(20)); }
+            // Or an engine that couldn't run tells why: it ends when this one says hello. One that runs has another history, because ours is free:
+            // it isn't told to quit.
+            Err(_) => { runtime.block_on(before::greet(&o.pipe, &o.version, Duration::ZERO)); std::thread::sleep(Duration::from_millis(20)); }
         }
     };
     let keeper = loaf_keeper::place(&o.data.join("keeper"), &o.keeper).map_err(|e| format!("the program that holds agents can't be used ({}): {e}", o.keeper.display()));

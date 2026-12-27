@@ -3,12 +3,12 @@
 //! What agents do is taken from the queue as it comes and saved together, one write per run. Everything else waits for that write, so whatever a
 //! screen asks or is told, the history is as far as the plug-ins are. Commands are in `commands`, what goes to the agents in `runs`.
 
-use crate::{Options, agents::{self, Told}, before, link::Says, logs, quit::Quitting, runs::{Run, keep_unanswered, next_run, sent_in}, screens::{self, Screen, Seen}};
+use crate::{Options, agents::{Asked, Told}, before, link::Says, logs, quit::Quitting, runs::{Run, keep_unanswered, next_run, sent_in}, screens::{self, Screen, Seen}};
 use loaf_core::{Millis, command::*, event::*, ids::*};
 use loaf_pipe::Listener;
 use loaf_store::{After, SavedAgent, Store, Writer};
 use std::{collections::HashMap, env, path::{Path, PathBuf}, time::{Duration, SystemTime, UNIX_EPOCH}};
-use tokio::sync::mpsc::{Sender, channel};
+use tokio::sync::{mpsc::{Sender, channel}, watch};
 
 /// So many messages are taken together at most.
 const TOGETHER: usize = 500;
@@ -31,6 +31,8 @@ pub(crate) enum Msg {
     Again(RunId),
     /// What an agent said it can do, or why it didn't. `new`: it is to be added.
     Asked { id: CommandId, setup: Box<AgentSetup>, told: Result<Told, String>, new: bool },
+    /// Nothing is left of one that was asked, or (`false`) it may still run.
+    AskOver(RunId, bool),
     /// The public list, for the screen that asked.
     Public { screen: u64, id: CommandId, list: Result<Vec<PublicAgent>, String> },
     /// Which agents' programs are there.
@@ -73,6 +75,10 @@ pub(crate) struct Heart {
     pub quitting: Option<Quitting>,
     /// How long that may take.
     pub stop_within: Duration,
+    /// Agents that are asked what they can do, until nothing is left of them.
+    pub asked: HashMap<RunId, Asked>,
+    /// `true`: those are to end now.
+    pub stop_asking: watch::Sender<bool>,
     version: String,
 }
 
@@ -80,10 +86,10 @@ pub(crate) fn now() -> Millis { SystemTime::now().duration_since(UNIX_EPOCH).map
 
 pub(crate) async fn run(store: Store, Options { data, idle, keep_logs, stop_within, version, .. }: Options, keeper: Result<PathBuf, String>, listener: Listener) -> loaf_store::Result<()> {
     let (tx, mut rx) = channel(256);
-    let mut h = Heart { store, tx: tx.clone(), folder: data.join("runs"), keeper, screens: HashMap::new(), runs: HashMap::new(), asking: HashMap::new(), lines: HashMap::new(), found: HashMap::new(), looked: false, looking: false, want_agents: vec![], idle, links: 0, quitting: None, stop_within, version };
+    let mut h = Heart { store, tx: tx.clone(), folder: data.join("runs"), keeper, screens: HashMap::new(), runs: HashMap::new(), asking: HashMap::new(), lines: HashMap::new(), found: HashMap::new(), looked: false, looking: false, want_agents: vec![], idle, links: 0, quitting: None, stop_within, asked: HashMap::new(), stop_asking: watch::Sender::new(false), version };
     h.take_over()?;
     if let Err(e) = h.give_known_agents() { tracing::error!("Claude and Grok can't be put in the list of agents: {e}"); }
-    agents::end_left_over(&h.asked_in());
+    h.end_left_over();
     h.look_for_agents();
     if let Err(e) = h.store.write(|w| w.tidy(now().saturating_sub(KEEP_ANSWERS))) { tracing::warn!("old answers to commands are still kept: {e}"); }
     let every = (idle / 30).clamp(Duration::from_millis(100), Duration::from_secs(60));
@@ -113,6 +119,8 @@ impl Heart {
     /// `true`: the engine is to end.
     fn take(&mut self, m: Msg) -> bool {
         match m {
+            // Not "I run already": then it would end too, and in a moment there would be none. It tries again until this one is gone.
+            Msg::Screen { screen, .. } if screen.engine && self.quitting.is_some() => { screen.tell(FromEngine::Bye { reason: "all chats are being stopped, and then this engine ends".into() }); }
             Msg::Screen { id, screen } => {
                 // Not "nothing there" when it can't be read, and no reason to end for everybody else.
                 let hello = match self.picture() {
@@ -135,6 +143,7 @@ impl Heart {
             Msg::Again(run) => self.again(run),
             Msg::Asked { id, setup, told, new: true } => self.agent_asked(id, *setup, told),
             Msg::Asked { id, setup, told, new: false } => self.agent_asked_again(id, &setup, told),
+            Msg::AskOver(run, over) => self.ask_over(run, over),
             Msg::Public { screen, id, list } => self.tell(screen, FromEngine::Answer { id, result: list.map(|agents| Reply::PublicAgents { agents }).map_err(|text| Problem::Failed { text }) }),
             Msg::Found(found) => {
                 (self.looking, self.looked) = (false, true);

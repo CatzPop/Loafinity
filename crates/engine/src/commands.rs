@@ -20,6 +20,7 @@ pub(crate) fn name(typed: &str) -> Result<String, Problem> {
     let name = typed.split_whitespace().collect::<Vec<_>>().join(" ");
     if name.is_empty() { Err(failed("the name is empty")) } else { Ok(name.chars().take(TITLE).collect()) }
 }
+pub(crate) const STOPPING: &str = "all chats are being stopped, because the engine was told to quit";
 const UNREACHABLE: &str = "the agent of this chat can't be reached; the engine's log says why";
 
 impl Heart {
@@ -34,8 +35,8 @@ impl Heart {
             }
         }
         let result = match command {
-            // Those that only look, and are answered from the history, may go on.
-            Command::Start { .. } | Command::Send { .. } | Command::Settle { .. } | Command::Resume { .. } | Command::AddAgent { .. } | Command::AskAgent { .. } if self.quitting.is_some() => Err(failed("all chats are being stopped, because the engine was told to quit")),
+            // Those that start an agent. The others may go on: what they ask of an agent that is ending is done, or answered, with its end.
+            Command::Start { .. } | Command::Send { .. } | Command::Settle { .. } | Command::Resume { .. } | Command::AddAgent { .. } | Command::AskAgent { .. } if self.quitting.is_some() => Err(failed(STOPPING)),
             Command::Start { .. } | Command::TrustFolder { .. } if !folder_there => Err(Problem::NotThere { what: "folder".into() }),
             Command::Start { agent, folder, text, attachments, model, effort, permissions, folders } => {
                 let message = text.or_else(|| (!attachments.is_empty()).then(String::new)).map(|t| (t, attachments));

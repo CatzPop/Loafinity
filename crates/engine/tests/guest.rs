@@ -3,7 +3,7 @@
 
 mod world;
 
-use loaf_core::{command::*, event::*, ids::*, status::ChatState};
+use loaf_core::{command::*, event::*, ids::*, keeper::{self, FromKeeper, Record, Said, ToKeeper}, plugin::Env, status::ChatState};
 use loaf_fake_agent::tally::What;
 use serde_json::{Value, json};
 use std::{path::PathBuf, time::Duration};
@@ -130,7 +130,9 @@ async fn an_engine_that_cannot_stop_a_chat_stays_and_says_which() {
     });
     assert!(matches!(&start, Err(Problem::Failed { text }) if text.contains("being stopped")), "{start:?}");
     assert!(matches!(&all, Err(Problem::Failed { text }) if text.contains("the deaf one")), "{all:?}");
-    // It is still there. Quit alone works, and the same command again doesn't end the next engine.
+    // It is still there, and what is sent to the chat now goes to its next agent.
+    assert!(matches!(s.ask(Command::Send { chat, text: "more".into(), attachments: vec![], when: When::Soon }).await, Ok(Reply::Accepted { .. })));
+    // Quit alone works, and the same command again doesn't end the next engine.
     let quit = CommandId::new();
     assert_eq!(s.ask_as(quit, Command::Quit { stop_chats: false }).await, Ok(Reply::Ok));
     assert!(w.wait_engine());
@@ -138,6 +140,174 @@ async fn an_engine_that_cannot_stop_a_chat_stays_and_says_which() {
     let mut s = Screen::new(&w, vec![]).await;
     assert_eq!(s.ask_as(quit, Command::Quit { stop_chats: false }).await, Ok(Reply::Ok));
     assert!(matches!(s.ask(Command::List).await, Ok(Reply::Chats { .. })));
+}
+
+/// A keeper played by the test, once the engine has found it. It has told these records.
+async fn keeper(l: &mut loaf_pipe::Listener, chat: ChatId, run: RunId, said: Vec<Said>) -> (loaf_pipe::Reader, loaf_pipe::Writer, u64) {
+    let (r, mut to) = tokio::time::timeout(Duration::from_secs(60), l.accept()).await.unwrap().unwrap();
+    let last = said.len() as u64;
+    to.send(&FromKeeper::Hello { protocol: keeper::PROTOCOL, run, chat, last, running: true }).await.unwrap();
+    for (i, what) in said.into_iter().enumerate() { to.send(&FromKeeper::Record { record: Record { pos: i as u64 + 1, at: 1, what } }).await.unwrap(); }
+    (r, to, last)
+}
+/// Its agent ends as it was told, and it was told.
+async fn ends((r, to, last): &mut (loaf_pipe::Reader, loaf_pipe::Writer, u64)) {
+    while !matches!(tokio::time::timeout(Duration::from_secs(60), r.next::<ToKeeper>()).await.unwrap().unwrap().unwrap(), ToKeeper::End { .. }) {}
+    to.send(&FromKeeper::Record { record: Record { pos: *last + 1, at: 1, what: Said::Ended { code: Some(0), asked: true } } }).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_engine_that_starts_while_all_chats_are_being_stopped_waits_for_that() {
+    for newer in [true, false] {
+        let mut w = World::asleep(Talk::Claude, json!({}));
+        let (chat, run, _) = w.half_started(&w.setup(), "hello", false);
+        if newer { w.env.push(("LOAF_VERSION".into(), "0.0.9".into())); }
+        let mut l = loaf_pipe::Listener::bind(&format!("loaf-keeper-{run}")).unwrap();
+        w.start_engine();
+        let mut k = keeper(&mut l, chat, run, vec![Said::Started { pid: 1 }]).await;
+        let mut s = Screen::new(&w, vec![]).await;
+        let all = tokio::spawn(async move { s.ask(Command::Quit { stop_chats: true }).await });
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        w.env.clear();
+        let mut before = w.replace_engine(&program("loaf-keeper"));
+        // It has asked the old one by then.
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        assert!(before.try_wait().unwrap().is_none(), "newer: {newer}: it left its agent alone");
+        ends(&mut k).await;
+        assert_eq!(all.await.unwrap(), Ok(Reply::Ok));
+        assert!(before.wait().unwrap().success());
+        assert!(!w.line(&chat.to_string()).running, "newer: {newer}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plain_quit_does_not_wait_for_the_chats_and_whoever_does_is_told() {
+    let mut w = World::asleep(Talk::Claude, json!({}));
+    let (chat, run, _) = w.half_started(&w.setup(), "hello", false);
+    let mut l = loaf_pipe::Listener::bind(&format!("loaf-keeper-{run}")).unwrap();
+    w.start_engine();
+    let _k = keeper(&mut l, chat, run, vec![Said::Started { pid: 1 }]).await;
+    let (mut s, mut other) = (Screen::new(&w, vec![]).await, Screen::new(&w, vec![]).await);
+    let (all, plain) = tokio::join!(s.ask(Command::Quit { stop_chats: true }), async { tokio::time::sleep(Duration::from_secs(1)).await; other.ask(Command::Quit { stop_chats: false }).await });
+    assert_eq!(plain, Ok(Reply::Ok));
+    assert!(matches!(&all, Err(Problem::Failed { text }) if text.contains("may still run")), "{all:?}");
+    assert!(w.wait_engine());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_asked_of_chats_that_are_being_stopped_is_done_with_their_end() {
+    let mut w = World::asleep(Talk::Claude, json!({}));
+    let setup = w.setup();
+    let mut all = vec![];
+    for text in ["set", "close", "delete", "answer"] {
+        let (chat, run, message) = w.half_started(&setup, text, true);
+        let line = |v: Value| v.to_string();
+        // Ready, and it has its message.
+        let mut said = vec![Said::Started { pid: 1 }, Said::Out { id: "init".into(), line: line(json!({ "type": "control_request", "request_id": "init", "request": { "subtype": "initialize" } })) },
+            Said::In { line: line(json!({ "type": "control_response", "response": { "subtype": "success", "request_id": "init", "response": { "models": [] } } })), cut: false },
+            Said::Out { id: format!("message:{message}").as_str().into(), line: line(json!({ "type": "user", "uuid": message })) }];
+        if text == "answer" { said.push(Said::In { line: line(json!({ "type": "control_request", "request_id": "q1", "request": { "subtype": "can_use_tool", "tool_name": "Bash", "input": { "command": "echo hi" }, "tool_use_id": "t1" } })), cut: false }); }
+        all.push((chat, run, said, loaf_pipe::Listener::bind(&format!("loaf-keeper-{run}")).unwrap()));
+    }
+    w.start_engine();
+    let mut keepers = vec![];
+    for (chat, run, said, l) in &mut all { keepers.push(keeper(l, *chat, *run, std::mem::take(said)).await); }
+    let [set, close, delete, answer] = [0, 1, 2, 3].map(|i| all[i].0);
+    wait_for("it asks", || !w.line(&answer.to_string()).asks.is_empty());
+    let mut screens = vec![];
+    for _ in 0..5 { screens.push(Screen::new(&w, vec![]).await); }
+    let commands = [Command::Quit { stop_chats: true }, Command::Set { chat: set, setting: Setting::Model("small".into()) }, Command::Close { chat: close }, Command::Delete { chat: delete },
+        Command::Answer { chat: answer, ask: format!("{}:q1", all[3].1).as_str().into(), answer: Answer::Choice { id: "allow".into(), reason: None } }];
+    let mut asked = vec![];
+    for (mut s, c) in screens.into_iter().zip(commands) { asked.push(tokio::spawn(async move { s.ask(c).await })); tokio::time::sleep(Duration::from_millis(300)).await; }
+    assert!(asked.iter().all(|a| !a.is_finished()), "one was answered before the end");
+    for k in &mut keepers { ends(k).await; }
+    let mut results = vec![];
+    for a in asked { results.push(a.await.unwrap()); }
+    assert_eq!(results, [Ok(Reply::Ok), Ok(Reply::Ok), Ok(Reply::Ok), Ok(Reply::Ok), Err(Problem::AskGone)]);
+    assert!(w.wait_engine());
+    w.start_engine();
+    assert_eq!(w.line(&set.to_string()).model.as_deref(), Some("small"));
+    // Its state is "your turn": nobody knows whether its message arrived.
+    assert_eq!(count(&w.history(&close.to_string()), |e| matches!(e, EventBody::Closed)), 1);
+    let list: Vec<ChatLine> = serde_json::from_value(w.loaf(&["list"])["chats"].clone()).unwrap();
+    assert!(list.len() == 3 && list.iter().all(|c| c.id != delete && !c.running), "{list:#?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_that_is_only_asked_what_it_can_do_is_stopped_with_the_chats() {
+    // Also one whose keeper isn't even there yet.
+    for at_once in [false, true] {
+        let mut w = World::new(Talk::Acp, json!({}));
+        let folder = w.dir.path().join("data/ask");
+        let files = || std::fs::read_dir(&folder).into_iter().flatten().flatten().map(|f| f.path()).filter(|p| p.is_file() && p.extension().is_none_or(|e| e != "ini")).collect::<Vec<_>>();
+        std::fs::create_dir_all(&folder).unwrap();
+        // Nothing of ours, and no reason to wait.
+        std::fs::write(folder.join("desktop.ini"), "").unwrap();
+        // Reads all it is given, and says nothing before its end.
+        let program = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32/sort.exe");
+        let agent = AgentSetup { id: "deaf".into(), name: "Deaf".into(), talk: Talk::Acp, program, args: vec![], env: Env::default() };
+        let (mut s, mut other) = (Screen::new(&w, vec![]).await, Screen::new(&w, vec![]).await);
+        let added = tokio::spawn(async move { s.ask(Command::AddAgent { agent }).await });
+        if at_once { wait_for("it is being asked", || !files().is_empty()); }
+        else { wait_for("it is asked", || files().iter().any(|l| std::fs::read_to_string(l).is_ok_and(|t| t.contains("initialize")))); }
+        let began = std::time::Instant::now();
+        assert_eq!(other.ask(Command::Quit { stop_chats: true }).await, Ok(Reply::Ok), "{}", w.log());
+        assert!(began.elapsed() < Duration::from_secs(25), "it waited to the end");
+        let added = added.await.unwrap();
+        assert!(matches!(&added, Err(Problem::Failed { text }) if text.contains("being stopped")), "{added:?}");
+        assert!(w.wait_engine());
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(files().is_empty(), "at once: {at_once}: {:?}", files());
+    }
+}
+
+#[test]
+fn an_engine_with_another_history_leaves_an_older_one_alone() {
+    let mut w = World::asleep(Talk::Claude, json!({}));
+    w.env.push(("LOAF_VERSION".into(), "0.0.9".into()));
+    w.start_engine();
+    assert_eq!(w.loaf(&["list"])["kind"], "chats");
+    let other = tempfile::tempdir().unwrap();
+    w.env = vec![("LOAF_DATA".into(), other.path().to_str().unwrap().into())];
+    let first = w.replace_engine(&program("loaf-keeper"));
+    let mut second = w.put_engine(first);
+    assert_eq!(second.wait().unwrap().code(), Some(1));
+    assert!(std::fs::read_to_string(other.path().join("engine.log")).unwrap().contains("another engine listens"));
+    assert!(!w.log().contains("makes room") && w.loaf(&["list"])["kind"] == "chats");
+}
+
+#[test]
+fn a_damaged_log_stays_as_long_as_its_chat() {
+    let mut w = World::new(Talk::Claude, json!({}));
+    let chats = ["one", "two"].map(|t| { let c = w.start(t); w.at_rest(&c); w.loaf(&["close", &c]); c });
+    w.kill_engine();
+    let of = |w: &World, chat: &str| { let r = w.store().runs(chat.parse().unwrap()).unwrap(); r[0].log.clone() };
+    let (damaged, whole) = (of(&w, &chats[0]), of(&w, &chats[1]));
+    let mut lines: Vec<String> = std::fs::read_to_string(&damaged).unwrap().lines().map(|l| format!("{l}\n")).collect();
+    lines[1] = "rubbish\n".into();
+    std::fs::write(&damaged, lines.concat()).unwrap();
+    w.env.push(("LOAF_KEEP_LOGS".into(), "1".into()));
+    w.start_engine();
+    wait_for("the whole one goes", || !whole.exists());
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(damaged.exists());
+    assert_eq!(w.loaf(&["delete", &chats[0]]), ok());
+    assert!(!damaged.exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_engine_that_cannot_run_waits_for_the_pipe_to_say_why() {
+    let mut w = World::asleep(Talk::Claude, json!({}));
+    std::fs::write(w.db(), "no history at all, but long enough to be looked at").unwrap();
+    let holds = loaf_pipe::Listener::bind(w.pipe()).unwrap();
+    w.start_engine();
+    wait_for("it can't run", || w.log().contains("the engine can't run"));
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    drop(holds);
+    // Not before it listens: `loaf` gives up after two seconds.
+    drop(loaf_pipe::connect(w.pipe(), Duration::from_secs(20)).await.unwrap());
+    assert!(w.loaf_says(&["list"]).contains("the engine can't run: "));
 }
 
 #[test]

@@ -166,6 +166,24 @@ async fn a_command_is_done_once_when_the_answer_got_lost() {
     assert_eq!((s.asked, s.done.len(), s.events.len()), (2, 1, 1));
 }
 
+/// The last line for people, and all that `--json` gives. The reason comes once before that, for whoever waits.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_engine_that_cannot_run_is_an_error_with_its_reason() {
+    let e = Engine::start();
+    e.state().bye = Some("the history is damaged".into());
+    let r = e.loaf(&["list", "--wait", "1"]).await;
+    assert!(r.code == 3 && r.err.lines().last().unwrap().ends_with("hangs up at once: the history is damaged"), "{r:?}");
+    assert_eq!((r.err.matches("says goodbye").count(), e.state().hellos.len() > 3), (1, true), "{r:?}");
+    let said = &e.json(&["list", "--wait", "1"]).await[0];
+    assert!(said["kind"] == "error" && said["text"].as_str().unwrap().contains("the history is damaged"), "{said}");
+    // Another one may come while it waits.
+    let mut p = e.program(&["list", "--wait", "30"]);
+    let waits = tokio::task::spawn_blocking(move || Ran::of(p.output().unwrap()));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    e.state().bye = None;
+    assert_eq!(end(waits).await.code, 0);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn no_engine() {
     let mut e = Engine::start();

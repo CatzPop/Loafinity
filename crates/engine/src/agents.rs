@@ -3,10 +3,10 @@
 //! It is held by a keeper like any other, so nothing it starts is left behind. It works in an empty folder of ours: it is no project of the
 //! user, and nothing in it can set anything up. The log of that keeper is all there is of it, so an engine that finds one at its start ends it.
 
-use crate::{commands::{failed, name}, heart::{Heart, Msg, now}, link::{self, Says, Start}, public, runs::plugin_for};
+use crate::{commands::{STOPPING, failed, name}, heart::{Heart, Msg, now}, link::{self, Says, Start}, public, runs::plugin_for};
 use loaf_core::{command::*, event::*, ids::*, keeper::*, plugin::*};
-use std::{io, path::{Path, PathBuf}, time::Duration};
-use tokio::{sync::mpsc::channel, time::timeout};
+use std::{collections::HashSet, io, path::{Path, PathBuf}, time::Duration};
+use tokio::{sync::{mpsc::channel, watch}, time::timeout};
 
 /// `loaf` waits a minute for an answer.
 const ANSWER_WITHIN: Duration = Duration::from_secs(45);
@@ -16,6 +16,9 @@ const GIVEN: &str = "given_agents";
 
 /// What a new agent said. `note`: what the user still has to do.
 pub(crate) struct Told { abilities: Abilities, note: Option<String> }
+
+/// An agent that is asked. `left`: it couldn't be ended, and nobody tries any more.
+pub(crate) struct Asked { pub name: String, left: bool }
 
 /// How to start those we know, once they are installed. Everybody signs in to them in their own program.
 fn known() -> [AgentSetup; 2] {
@@ -67,17 +70,39 @@ impl Heart {
         Ok(())
     }
 
-    fn ask(&self, id: CommandId, setup: AgentSetup, new: bool) {
-        let (folder, keeper, tx) = (self.asked_in(), self.keeper.clone(), self.tx.clone());
+    fn ask(&mut self, id: CommandId, setup: AgentSetup, new: bool) {
+        let (folder, keeper, tx, run, stop) = (self.asked_in(), self.keeper.clone(), self.tx.clone(), RunId::new(), self.stop_asking.subscribe());
+        self.asked.insert(run, Asked { name: setup.name.clone(), left: false });
         tokio::spawn(async move {
-            let run = RunId::new();
-            let told = match timeout(ANSWER_WITHIN, ask(&folder, run, keeper, &setup)).await {
+            let told = match timeout(ANSWER_WITHIN, ask(&folder, run, keeper, &setup, stop)).await {
                 Ok(told) => told,
                 Err(_) => Err(format!("it didn't say what it can do within {} seconds; is this the command that starts it for other programs?", ANSWER_WITHIN.as_secs())),
             };
             tx.send(Msg::Asked { id, setup: Box::new(setup), told, new }).await.ok();
-            end(&folder, run).await;
+            let over = end(&folder, run).await;
+            tx.send(Msg::AskOver(run, over)).await.ok();
         });
+    }
+
+    fn end_asked(&mut self, run: RunId, name: String) {
+        let (folder, tx) = (self.asked_in(), self.tx.clone());
+        self.asked.insert(run, Asked { name, left: false });
+        tokio::spawn(async move { let over = end(&folder, run).await; tx.send(Msg::AskOver(run, over)).await.ok(); });
+    }
+
+    pub(crate) fn ask_over(&mut self, run: RunId, over: bool) { if over { self.asked.remove(&run); } else if let Some(a) = self.asked.get_mut(&run) { a.left = true; } }
+
+    /// The engine before this one died while it asked these.
+    pub(crate) fn end_left_over(&mut self) {
+        // By their names: nothing else in the folder is ours.
+        let runs: HashSet<RunId> = std::fs::read_dir(self.asked_in()).into_iter().flatten().flatten().filter_map(|f| f.path().file_stem()?.to_str()?.parse().ok()).collect();
+        for run in runs { self.end_asked(run, "an agent that was asked what it can do".into()); }
+    }
+
+    /// All of them, because the engine is to end with everything it runs. `ask_over` tells of each.
+    pub(crate) fn stop_asked(&mut self) {
+        self.stop_asking.send_replace(true);
+        for (run, name) in self.asked.iter().filter(|(_, a)| a.left).map(|(run, a)| (*run, a.name.clone())).collect::<Vec<_>>() { self.end_asked(run, name); }
     }
 
     pub(crate) fn agent_asked(&mut self, id: CommandId, setup: AgentSetup, told: Result<Told, String>) {
@@ -129,8 +154,8 @@ impl Heart {
 fn log_of(folder: &Path, run: RunId) -> PathBuf { folder.join(format!("{run}.log")) }
 fn pipe_of(run: RunId) -> String { format!("loaf-keeper-{run}") }
 
-/// Starts it and goes on until it is ready for a message.
-async fn ask(folder: &Path, run: RunId, program: Result<PathBuf, String>, setup: &AgentSetup) -> Result<Told, String> {
+/// Starts it and goes on until it is ready for a message, or `stop` says true.
+async fn ask(folder: &Path, run: RunId, program: Result<PathBuf, String>, setup: &AgentSetup, mut stop: watch::Receiver<bool>) -> Result<Told, String> {
     let cwd = folder.join("empty");
     std::fs::create_dir_all(&cwd).map_err(|e| format!("{} can't be made: {e}", cwd.display()))?;
     let spec = RunSpec {
@@ -143,7 +168,10 @@ async fn ask(folder: &Path, run: RunId, program: Result<PathBuf, String>, setup:
     let (tx, mut rx) = channel(256);
     tokio::spawn(link::follow(start, 1, 0, Duration::ZERO, tx));
     let (mut to, mut abilities, mut ready, mut last_error) = (None, None, false, None);
-    while let Some(m) = rx.recv().await {
+    loop {
+        // Not before its keeper is reached: one that is just being started would be missed by `end`, and run on.
+        let m = tokio::select! { m = rx.recv() => m, _ = stop.wait_for(|s| *s), if to.is_some() => return Err(STOPPING.into()) };
+        let Some(m) = m else { break };
         let Msg::Keeper { says, .. } = m else { continue };
         let record = match says {
             Says::Up(t) => { to = Some(t); continue }
@@ -176,8 +204,8 @@ async fn ask(folder: &Path, run: RunId, program: Result<PathBuf, String>, setup:
     Err("the program that holds it is gone".into())
 }
 
-/// Ends an agent that was asked, and leaves nothing of it. What can't be ended now is ended at the next start of the engine.
-async fn end(folder: &Path, run: RunId) {
+/// Ends an agent that was asked, and leaves nothing of it. What can't be ended now (`false`) is ended at the next start of the engine.
+async fn end(folder: &Path, run: RunId) -> bool {
     let log = log_of(folder, run);
     // Without it a late keeper can't start any more.
     std::fs::remove_file(log.with_extension("spec")).ok();
@@ -196,17 +224,7 @@ async fn end(folder: &Path, run: RunId) {
             }).await.unwrap_or(false)
         }
     };
-    if !over { return tracing::warn!(%run, "an agent that was asked what it can do may still run"); }
+    if !over { tracing::warn!(%run, "an agent that was asked what it can do may still run"); return false; }
     for f in [log.with_extension("failed"), log] { std::fs::remove_file(f).ok(); }
-}
-
-/// Whether something is left of one that was asked.
-pub(crate) fn any_asked(folder: &Path) -> bool { std::fs::read_dir(folder).into_iter().flatten().flatten().any(|f| f.path().is_file()) }
-
-/// The engine before this one died while it asked these, or this one is to end.
-pub(crate) fn end_left_over(folder: &Path) {
-    let mut runs: Vec<RunId> = std::fs::read_dir(folder).into_iter().flatten().flatten().filter_map(|f| f.path().file_stem()?.to_str()?.parse().ok()).collect();
-    runs.dedup();
-    let folder = folder.to_path_buf();
-    tokio::spawn(async move { for run in runs { end(&folder, run).await; } });
+    true
 }

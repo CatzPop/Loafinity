@@ -1,6 +1,6 @@
 //! The connections of screens. Each has a queue; one that falls far behind is hung up on, and catches up when it connects again.
 
-use crate::heart::Msg;
+use crate::{before, heart::Msg};
 use loaf_core::{command::*, ids::*};
 use loaf_pipe::{Listener, ReadError, Reader, Writer};
 use loaf_store::After;
@@ -14,6 +14,8 @@ pub(crate) struct Screen {
     to: UnboundedSender<FromEngine>,
     behind: Arc<AtomicUsize>,
     task: AbortHandle,
+    /// It is another engine, that wants to run in place of this one.
+    pub engine: bool,
     pub watching: HashMap<ChatId, Seen>,
 }
 
@@ -47,13 +49,14 @@ pub(crate) async fn listen(mut l: Listener, tx: Sender<Msg>) {
 async fn serve(id: u64, mut r: Reader, w: Writer, tx: Sender<Msg>) {
     let Ok(Ok(Some(ToEngine::Hello { screen, have_pos, watch, .. }))) = timeout(Duration::from_secs(10), r.next()).await else { return };
     tracing::debug!(id, screen, "connected");
+    let engine = before::is_engine(&screen);
     let (to, told) = unbounded_channel();
     let behind = Arc::new(AtomicUsize::new(0));
     let (b, t) = (behind.clone(), tx.clone());
     // Nothing it asks may get to the heart before the heart knows it: the answer would go nowhere.
     let (known, is_known) = tokio::sync::oneshot::channel::<()>();
     let both = tokio::spawn(async move { is_known.await.ok(); tokio::select! { () = write(id, w, told, b, &t) => {} () = read(id, r, &t) => {} } });
-    let screen = Screen { to, behind, task: both.abort_handle(), watching: watch.iter().map(|c| (*c, Seen::Older(After::Pos(have_pos.unwrap_or(0))))).collect() };
+    let screen = Screen { to, behind, task: both.abort_handle(), engine, watching: watch.iter().map(|c| (*c, Seen::Older(After::Pos(have_pos.unwrap_or(0))))).collect() };
     tx.send(Msg::Screen { id, screen }).await.ok();
     known.send(()).ok();
     both.await.ok();

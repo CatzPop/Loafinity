@@ -29,7 +29,7 @@ pub fn default_pipe() -> String {
     format!("loafinity-engine-{user}")
 }
 
-struct Link { from: Reader, to: Writer, /** Came in while waiting for an answer. */ early: VecDeque<FromEngine> }
+struct Link { from: Reader, to: Writer, /** Came in while waiting for an answer. */ early: VecDeque<FromEngine>, /** Why it hung up, if it said so. */ bye: Option<String> }
 
 pub struct Client {
     pipe: String,
@@ -55,12 +55,15 @@ impl Client {
     fn after_loss(&self) -> Instant { Instant::now() + self.wait.unwrap_or(AFTER_LOSS) }
 
     async fn open(&mut self, until: Instant) -> Result<()> {
+        // What an engine said that hung up instead of a hello, for example why it can't run. It may be gone at the next try, or another one there.
+        let mut bye: Option<String> = None;
+        let because = |bye: &Option<String>| bye.as_ref().map_or(String::new(), |b| format!(": {b}"));
         while self.link.is_none() {
             let (from, to) = loaf_pipe::connect(&self.pipe, until.saturating_duration_since(Instant::now())).await.map_err(|e| NoEngine(match e.kind() {
-                io::ErrorKind::NotFound => format!("the engine isn't running (nobody listens on {})", self.pipe),
+                io::ErrorKind::NotFound => format!("the engine isn't running (nobody listens on {}){}", self.pipe, because(&bye)),
                 _ => format!("can't reach the engine on {}: {e}", self.pipe),
             }))?;
-            let mut link = Link { from, to, early: VecDeque::new() };
+            let mut link = Link { from, to, early: VecDeque::new(), bye: None };
             let hello = ToEngine::Hello { protocol: PROTOCOL, screen: concat!("loaf ", env!("CARGO_PKG_VERSION")).into(), have_pos: self.have_pos, watch: self.watching.clone() };
             let greeted = timeout(until.saturating_duration_since(Instant::now()).max(HELLO), link.talk(&hello, |m| match m {
                 FromEngine::Hello { protocol, engine, picture } => Ok((protocol, engine, picture)),
@@ -69,8 +72,12 @@ impl Client {
             match greeted {
                 Some((PROTOCOL, _, picture)) => (self.picture, self.link) = (*picture, Some(link)),
                 Some((other, engine, _)) => return Err(NoEngine(format!("the engine ({engine}) speaks language {other}, this program speaks {PROTOCOL}")).into()),
-                None if Instant::now() >= until => return Err(NoEngine("the engine hangs up at once".into()).into()),
-                None => sleep(PAUSE).await,
+                None => {
+                    // Told once, for whoever waits meanwhile.
+                    if link.bye.is_some() && link.bye != bye { bye = link.bye; say_bye(&bye); }
+                    if Instant::now() >= until { return Err(NoEngine(format!("the engine hangs up at once{}", because(&bye))).into()); }
+                    sleep(PAUSE).await;
+                }
             }
         }
         Ok(())
@@ -84,7 +91,7 @@ impl Client {
             FromEngine::Answer { id: of, result } if of == id => Ok(result),
             other => Err(Box::new(other)),
         }, Some(id))).await.map_err(|_| NoEngine("the engine doesn't answer; it may still do it".into()))??;
-        if answer.is_none() { self.link = None; }
+        if answer.is_none() { say_bye(&link.bye); self.link = None; }
         Ok(answer)
     }
 
@@ -106,8 +113,8 @@ impl Client {
     /// What the engine says next. `None`: the connection is lost.
     pub async fn next(&mut self) -> Result<Option<FromEngine>> {
         let Some(link) = &mut self.link else { return Ok(None) };
-        let m = match link.early.pop_front() { Some(m) => Some(m), None => link.read(None).await? };
-        if m.is_none() { self.link = None; }
+        let m = match link.early.pop_front() { Some(m) => Some(m), None => link.read().await? };
+        if m.is_none() { say_bye(&link.bye); self.link = None; }
         Ok(m)
     }
 }
@@ -115,7 +122,7 @@ impl Client {
 impl Link {
     /// Sends, and reads until `pick` takes a message; the others are kept for later. Reads while it sends: both sides may have a lot to say.
     async fn talk<T>(&mut self, message: &ToEngine, pick: impl Fn(FromEngine) -> Result<T, Box<FromEngine>>, id: Option<CommandId>) -> Result<Option<T>> {
-        let Self { from, to, early } = self;
+        let Self { from, to, early, bye } = self;
         let mut sending = pin!(to.send(message));
         let mut sent = false;
         loop {
@@ -125,7 +132,7 @@ impl Link {
                     Err(e) if e.kind() == io::ErrorKind::InvalidInput => return Err(e.into()),
                     Err(_) => return Ok(None),
                 },
-                m = read(from, id) => match m?.map(&pick) {
+                m = read(from, bye, id) => match m?.map(&pick) {
                     None => return Ok(None),
                     Some(Ok(t)) => return Ok(Some(t)),
                     Some(Err(other)) => early.push_back(*other),
@@ -134,14 +141,16 @@ impl Link {
         }
     }
 
-    async fn read(&mut self, id: Option<CommandId>) -> Result<Option<FromEngine>> { read(&mut self.from, id).await }
+    async fn read(&mut self) -> Result<Option<FromEngine>> { read(&mut self.from, &mut self.bye, None).await }
 }
 
+fn say_bye(reason: &Option<String>) { if let Some(r) = reason { eprintln!("loaf: the engine says goodbye: {r}"); } }
+
 /// The next message, or `None` when the engine is gone or says goodbye. `id`: the command whose answer is waited for.
-async fn read(from: &mut Reader, id: Option<CommandId>) -> Result<Option<FromEngine>> {
+async fn read(from: &mut Reader, bye: &mut Option<String>, id: Option<CommandId>) -> Result<Option<FromEngine>> {
     loop {
         match from.next().await {
-            Ok(Some(FromEngine::Bye { reason })) => { eprintln!("loaf: the engine says goodbye: {reason}"); return Ok(None); }
+            Ok(Some(FromEngine::Bye { reason })) => { *bye = Some(reason); return Ok(None); }
             Ok(m) => return Ok(m),
             Err(ReadError::NotUnderstood { why, line }) => {
                 if id.is_some_and(|id| line.contains(&id.to_string())) { return Err(anyhow!("can't read the engine's answer: {why}")); }

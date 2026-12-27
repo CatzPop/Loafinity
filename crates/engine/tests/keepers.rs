@@ -640,7 +640,8 @@ async fn what_comes_while_an_idle_agent_ends_goes_to_the_next_one() {
         let all = w.history(&name);
         let end = all.iter().position(|e| matches!(e.body, EventBody::RunEnded { end: RunEnd::Asked, .. })).unwrap();
         assert!(matches!(all[end + 1].body, EventBody::RunStarted { resumed: true, .. }), "{all:#?}");
-        assert_eq!(still_waits(&all), 0);
+        // The next one ends soon too, because the fake agent knows no chat "s1": what is told then isn't meant.
+        assert_eq!(still_waits(&all[..=end + 1]), 0);
         w.loaf(&["close", &name]);
     }
 }

@@ -100,7 +100,7 @@ pub(crate) struct Run {
     goes_on: Option<bool>,
     /// When it last did something or was given a line, by its log: so it stays the same when the engine is started again.
     last: Millis,
-    /// It is being ended because it was idle. The next message, or a resume, starts the next one.
+    /// It is being ended because it was idle, or with all others when the engine then stayed. The next message, or a resume, starts the next one.
     resting: bool,
     /// It is being ended together with all others. No next one is started for it, whatever waits.
     pub quitting: bool,
@@ -410,6 +410,9 @@ impl Run {
     pub fn close(&mut self, command: CommandId) { self.end_once(); self.closing.push(command); }
     pub fn delete(&mut self, command: CommandId) { self.end_once(); self.deleting.push(command); }
     pub fn quit(&mut self) { self.end_once(); self.quitting = true; }
+    /// The engine doesn't quit after all. A keeper that was told to end its agent can't be told otherwise: then it is as with an idle one, and
+    /// the next message starts the next. One that wasn't goes on.
+    pub fn stay(&mut self) { if self.quitting { (self.quitting, self.resting, self.stir) = (false, self.resting || self.to.is_some(), true); } }
     pub fn restart(&mut self, command: CommandId, setting: Setting) { self.end_once(); self.restarting.push((command, setting)); }
     fn end_once(&self) { if !self.ending() { self.end(); } }
     /// It is new, so nothing was sent to it before.
@@ -787,6 +790,23 @@ pub(crate) fn busy(s: &Status) -> bool { s.in_turn() || s.open_asks().next().is_
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The engine was to quit with all chats, and stays. Only an agent whose keeper was told to end it can't be used any more.
+    #[test]
+    fn a_chat_goes_on_when_the_engine_stays_after_all() {
+        let agent = Launch { program: "agent".into(), args: vec![], env: Default::default(), cwd: "C:/work".into() };
+        let spec = RunSpec { run: RunId::new(), agent, resume: None, new_session: SessionId("s".into()), folders: vec![], model: None, effort: None, permissions: Permissions::default(), note: None, home: "C:/home".into() };
+        for told in [false, true] {
+            let mut r = Run::new(ChatId::new(), ("a".into(), Talk::Claude), spec.clone(), "x.log".into(), "p".into(), Err("none".into()), 0);
+            let (to, mut keeper) = tokio::sync::mpsc::unbounded_channel();
+            if told { r.hear(Says::Up(to.clone())); }
+            r.quit();
+            r.stay();
+            assert!(!r.ending_for_somebody() && r.resting() == told);
+            if !told { r.hear(Says::Up(to)); }
+            assert_eq!(keeper.try_recv().is_ok(), told);
+        }
+    }
 
     /// Both come in one batch when the engine reads the log of an agent that is dead. The next one is started for the resume, not this one.
     #[test]
