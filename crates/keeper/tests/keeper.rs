@@ -5,7 +5,8 @@ use loaf_keeper::{log::Reader as LogReader, place, start, why_not_started};
 use std::{collections::BTreeMap, env, fs, io::{BufRead, Write}, os::windows::{io::AsRawHandle, process::CommandExt}, path::{Path, PathBuf}, process::{Child, Command, Stdio}, time::{Duration, Instant}};
 use windows_sys::Win32::{Foundation::*, System::{Console::*, JobObjects::*, Threading::*}, UI::WindowsAndMessaging::*};
 
-const SOON: Duration = Duration::from_secs(20);
+/// Only a failure waits this long. On a PC that is busy with other things a program can take many seconds to start.
+const SOON: Duration = Duration::from_secs(60);
 
 // ---- what this program plays when it is started again ----
 
@@ -126,8 +127,13 @@ impl Run {
         std::iter::from_fn(|| r.next().unwrap()).map(|r| r.what).collect()
     }
 }
-/// Whatever a test did, nothing of it stays.
-impl Drop for Run { fn drop(&mut self) { if self.pid != 0 { kill(self.pid); wait_gone(self.pid); } } }
+/// Whatever a test did, nothing of it stays. The agent ends a moment after its keeper, and its folder can't go before that.
+impl Drop for Run {
+    fn drop(&mut self) {
+        if self.pid != 0 { kill(self.pid); wait_gone(self.pid); }
+        for _ in 0..100 { if fs::remove_dir_all(self.dir.path()).is_ok() { return; } std::thread::sleep(Duration::from_millis(20)); }
+    }
+}
 
 struct Line { r: loaf_pipe::Reader, w: loaf_pipe::Writer }
 impl Line {
@@ -171,7 +177,7 @@ fn a_keeper_that_dies_while_it_starts_leaves_no_agent() {
         let keeper = std::mem::take(&mut r.pid);
         // Sooner than its first record is read: the agent is there before that.
         let t = Instant::now();
-        while children(keeper).is_empty() && t.elapsed() < SOON {}
+        while children(keeper).is_empty() { assert!(t.elapsed() < SOON, "try {i}: it starts no agent"); }
         std::thread::sleep(Duration::from_micros(i % 6 * 100));
         kill(keeper);
         assert!(wait_gone(keeper));
@@ -184,6 +190,7 @@ fn children(of: u32) -> Vec<u32> {
     let mut found = vec![];
     unsafe {
         let all = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        assert_ne!(all, INVALID_HANDLE_VALUE);
         let mut e: PROCESSENTRY32W = std::mem::zeroed();
         e.dwSize = size_of::<PROCESSENTRY32W>() as u32;
         let mut more = Process32FirstW(all, &mut e);
@@ -206,7 +213,7 @@ async fn a_hundred_engines_ended_by_force_and_nothing_lost_or_doubled() {
         let mut e = engine();
         // At different moments: some before they are connected, most in the middle of writing.
         let t = Instant::now();
-        if i % 5 != 0 { while size() == before && t.elapsed() < Duration::from_secs(2) { tokio::time::sleep(Duration::from_millis(1)).await; } }
+        if i % 5 != 0 { while size() == before && t.elapsed() < SOON { tokio::time::sleep(Duration::from_millis(1)).await; } }
         tokio::time::sleep(Duration::from_millis(i % 7)).await;
         e.kill().unwrap();
         e.wait().unwrap();

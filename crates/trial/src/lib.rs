@@ -3,6 +3,12 @@
 //! - `world`: an engine with one chat, and what can be seen of it from outside. `procs`: ending and freezing its programs.
 //! - `check`: whether what is left at the end of a run is right.
 //! - Here: the runs side by side, the plan of a run, which follows from its number, and playing it.
+//!
+//! Tried with faults put in on purpose (2026-12-27). Each of these fails in the short run: a sent message isn't handed over again after a
+//! restart; an unclear one is taken for not arrived; one that has gone can be taken back; a line is passed on twice, by the engine and the keeper.
+//! Two do no harm alone, because another part guards the same thing, and so no run can show them: the keeper passing a line on twice (the
+//! engine reads its log first, and never hands over what is in it; the keeper's own test sees it), and the engine saving a record twice (the
+//! store skips what is behind `read_pos`).
 
 mod check;
 pub mod procs;
@@ -85,7 +91,7 @@ impl Spot {
 pub enum Reached { NotSaved, Waiting, Sent, Logged, TakenUp, Answered }
 const STEPS: [Reached; 6] = [Reached::NotSaved, Reached::Waiting, Reached::Sent, Reached::Logged, Reached::TakenUp, Reached::Answered];
 
-/// `early`: a stop that doesn't wait until there is something to stop. `aimed`: the time counts from when the message is saved, not from when `loaf` is
+/// `early`: a stop that doesn't wait until there is something to stop, or a message asked back that has gone to the agent. `aimed`: the time counts from when the message is saved, not from when `loaf` is
 /// started: that alone takes longer than most waits.
 struct Step { spot: Spot, victim: Victim, text: String, when: When, early: bool, aimed: bool, wait: Duration }
 
@@ -98,11 +104,14 @@ fn plan(agent: Agent, seed: u64) -> Vec<Step> {
     for i in (1..spots.len()).rev() { spots.swap(i, rng.random_range(0..=i)); }
     // An agent that dies before it told its session is a new chat to the fake agent, and would crash there each time. An exact spot begins with a whole turn.
     let known = spots.iter().position(|s| !s.at_random()).unwrap_or(spots.len());
+    // In each run one that ends its agent by itself, at one of four steps of the way.
+    let dies = spots.iter().enumerate().position(|(n, s)| n > known && *s == Spot::Sending);
     spots.into_iter().enumerate().map(|(n, spot)| {
         let turn = match spot {
             Spot::InText => "half",
             Spot::Asking => "ask",
             Spot::Saved | Spot::Logged | Spot::InTool | Spot::TakingBack => "plain",
+            Spot::Sending if dies == Some(n) => ["got", "cut", "kept", "die"][rng.random_range(0..4)],
             Spot::Answering => ["ask", "no"][rng.random_range(0..2)],
             Spot::Stopping => ["hang", "half", "tool", "long", "ask"][rng.random_range(0..5)],
             Spot::Sending => ["plain", "half", "tool", "long", "ask", "no", "hang", "got", "cut", "kept", "die"][rng.random_range(0..if n > known { 11 } else { 7 })],
@@ -110,7 +119,11 @@ fn plan(agent: Agent, seed: u64) -> Vec<Step> {
         let most = [1_000, 10_000, 100_000, 400_000][rng.random_range(0..4)];
         let victim = spot.victims()[rng.random_range(0..spot.victims().len())];
         let when = if spot == Spot::Sending { [When::Soon, When::Soon, When::After, When::Now][rng.random_range(0..4)] } else { When::Soon };
-        Step { spot, victim, text: format!("m{n}-{turn}"), when, early: rng.random_range(0..4) == 0, aimed: rng.random_range(0..2) == 0, wait: Duration::from_micros(rng.random_range(0..most)) }
+        let early = rng.random_range(0..4) < if spot == Spot::TakingBack { 2 } else { 1 };
+        let turn = if early && spot == Spot::TakingBack { "tool" } else { turn };
+        // Longer than what fits in the pipe of a frozen keeper: an engine that is ended then leaves half a line, and the next one must hand it over again.
+        let more = if spot == Spot::Saved && rng.random_range(0..4) > 0 { "x".repeat(300_000) } else { String::new() };
+        Step { spot, victim, text: format!("m{n}-{turn}{more}"), when, early, aimed: rng.random_range(0..2) == 0, wait: Duration::from_micros(rng.random_range(0..most)) }
     }).collect()
 }
 
@@ -159,12 +172,13 @@ fn end(w: &mut World, victim: Victim, held: Option<&Proc>, d: &mut Done) -> Resu
     let over = w.over();
     if matches!(victim, Engine | EngineAndKeeper | EngineAndAgent) { w.kill_engine()?; }
     if matches!(victim, Engine) { return Ok(true); }
-    let there = now();
     let killed = other.is_some_and(Proc::kill);
     if killed && !over { d.kills += 1; d.keepers += usize::from(keeper); }
     if let Some(k) = other.filter(|_| keeper) {
         // Nobody would ever end an agent without a keeper.
         k.wait();
+        // Its number isn't given out again while `k` is open, so every child of it is meant, also one it had only just made.
+        let there = now();
         let until = Instant::now() + Duration::from_secs(5);
         while let Some(agent) = Proc::child_of(k.pid, "trial-agent", there) {
             if Instant::now() > until { agent.kill(); anyhow::bail!("an agent outlived its keeper"); }
@@ -176,7 +190,7 @@ fn end(w: &mut World, victim: Victim, held: Option<&Proc>, d: &mut Done) -> Resu
 
 fn play(w: &mut World, plan: Vec<Step>, d: &mut Done) -> Result<()> {
     for (n, s) in plan.into_iter().enumerate() {
-        let at = |what: &str| format!("{what} of {} ({:?}, {:?})", s.text, s.spot, s.victim);
+        let at = |what: &str| format!("{what} of {:.40} ({:?}, {:?})", s.text, s.spot, s.victim);
         // One that has nothing to do. A message that is only sent comes into whatever is left of the steps before it.
         if s.spot != Spot::Sending { finish(w, d).with_context(|| at("before the sending"))?; }
         let killed = if s.spot.at_random() { around(w, &s, n, d) } else { exactly(w, &s, n, d) }.with_context(|| at("the end"))?;
@@ -188,7 +202,7 @@ fn play(w: &mut World, plan: Vec<Step>, d: &mut Done) -> Result<()> {
 }
 
 fn send(w: &World, text: &str, how: &[&str], d: &mut Done) -> Result<String> {
-    let r = w.loaf(&[&["send", &w.chat, text], how].concat())?;
+    let r = w.send(text, how)?;
     let id = r["message"].as_str().with_context(|| format!("not accepted: {r}"))?.to_string();
     d.accepted.push((text.into(), id.clone()));
     Ok(id)
@@ -209,9 +223,11 @@ fn around(w: &mut World, s: &Step, n: usize, d: &mut Done) -> Result<bool> {
             vec!["stop", &chat]
         }
         Spot::TakingBack => {
-            let hold = send(w, &format!("h{n}-wait"), &[], d)?;
-            begun(w, &hold)?;
-            let id = send(w, &s.text, &["--after-turn"], d)?;
+            let id = if s.early { let id = send(w, &s.text, &[], d)?; begun(w, &id)?; id } else {
+                let hold = send(w, &format!("h{n}-wait"), &[], d)?;
+                begun(w, &hold)?;
+                send(w, &s.text, &["--after-turn"], d)?
+            };
             d.back.push((id, None));
             vec!["take-back", &chat, &d.back.last().context("no message")?.0]
         }

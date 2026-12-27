@@ -70,7 +70,7 @@ fn launch(program: &Path, spec: &Path, more: u32) -> io::Result<Started> {
         let known = IsProcessInJob(p.hProcess, null_mut(), &mut in_job) != 0;
         CloseHandle(p.hThread);
         CloseHandle(p.hProcess);
-        Ok(Started { pid: p.dwProcessId, free: known && in_job == 0 })
+        Ok(Started { pid: p.dwProcessId, free: known && (in_job == 0 || crate::job::only_its_own(p.dwProcessId)) })
     }
 }
 

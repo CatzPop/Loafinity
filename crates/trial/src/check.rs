@@ -23,7 +23,12 @@ fn by_death(all: &[Event], id: &str, at: usize) -> bool {
     all[sent..at].iter().any(died) || all[at..].iter().take_while(|e| matches!(e.body, EventBody::MessageMoved { .. } | EventBody::TurnEnded { .. } | EventBody::RunEnded { .. })).any(died)
 }
 /// Taken up, and the agent ended before it was done.
-pub fn cut_off(all: &[Event], id: &str) -> bool { moves(all, id).rfind(|m| m.1 == MessageState::TakenUp).is_some_and(|(at, _)| by_death(all, id, at) || all[at..].iter().any(died)) }
+pub fn cut_off(all: &[Event], id: &str) -> bool {
+    let Some((at, _)) = moves(all, id).rfind(|m| m.1 == MessageState::TakenUp) else { return false };
+    // The agent that took it up, not any later one. Taken up during a turn it may still wait for its own, but the one after that isn't its own any more.
+    let over = all[at..].iter().position(|e| matches!(e.body, EventBody::RunEnded { .. }));
+    by_death(all, id, at) || over.is_some_and(|n| died(&all[at + n]) && all[at..at + n].iter().filter(|e| matches!(e.body, EventBody::TurnStarted)).count() <= 1)
+}
 /// The turn it was answered in was stopped.
 fn stopped(all: &[Event], id: &str) -> bool {
     let at = |s| moves(all, id).rfind(|m| m.1 == s).map(|m| m.0);
@@ -31,10 +36,10 @@ fn stopped(all: &[Event], id: &str) -> bool {
     all.iter().enumerate().skip(from).find(|(_, e)| matches!(e.body, EventBody::TurnEnded { .. })).is_some_and(|(i, e)| i <= to + 1 && matches!(e.body, EventBody::TurnEnded { end: TurnEnd::Stopped, .. }))
 }
 
-/// The turn around it ended because it was stopped, or was broken into.
+/// The turn around it ended because it was stopped, or was broken into. Not one before that, nor one that began later.
 fn by_a_stop(all: &[Event], at: usize) -> bool {
-    let end = |e: &&Event| matches!(e.body, EventBody::TurnEnded { .. });
-    [all[at..].iter().find(end), all[..at].iter().rfind(end)].into_iter().flatten().any(|e| matches!(e.body, EventBody::TurnEnded { end: TurnEnd::Stopped, .. }))
+    let edge = |e: &&Event| matches!(e.body, EventBody::TurnEnded { .. } | EventBody::TurnStarted);
+    [all[at..].iter().find(edge), all[..at].iter().rfind(edge)].into_iter().flatten().any(|e| matches!(e.body, EventBody::TurnEnded { end: TurnEnd::Stopped, .. }))
 }
 
 /// Everything that is counted. It ends the engine at last, to look into its database.
@@ -47,6 +52,7 @@ pub(crate) fn check(w: &mut World, d: &mut Done) -> Result<()> {
     w.wait("the watcher has it all", |w| Ok(w.seen().last().map(|e| e.seq) == all.last().map(|e| e.seq)))?;
     ensure!(w.seen() == all, "`loaf watch` told something else than the history holds");
     let logs = play_again(w, &all)?;
+    if w.agent == Agent::Acp { never_guessed(&all, &logs)?; }
     d.reached = d.sending.iter().map(|(text, when)| reached(&all, &logs, text, *when)).collect();
     Ok(())
 }
@@ -168,6 +174,20 @@ fn play_again(w: &mut World, all: &[Event]) -> Result<Vec<Vec<Record>>> {
         logs.push(log);
     }
     Ok(logs)
+}
+
+/// Plain ACP can't tell whether a message arrived. So one that is in the keeper's log goes again only when the user says so.
+fn never_guessed(all: &[Event], logs: &[Vec<Record>]) -> Result<()> {
+    for (id, text) in added(all) {
+        let way: Vec<_> = moves(all, &id).collect();
+        for w in way.windows(2) {
+            if let [(from, MessageState::Sent), (to, MessageState::Waiting)] = w {
+                let (from, to) = (all[*from].at, all[*to].at);
+                ensure!(!logs.iter().flatten().any(|r| r.at >= from && r.at <= to && matches!(&r.what, Said::Out { id: line, .. } if line.0.contains(&id))), "{text} may have reached the agent, and waits to be sent again without a question");
+            }
+        }
+    }
+    Ok(())
 }
 
 /// By the clock, which is only good enough to see that every step comes up.

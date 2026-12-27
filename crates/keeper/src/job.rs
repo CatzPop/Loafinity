@@ -1,11 +1,11 @@
 //! A Windows "job" holds the agent and all it starts, so they end together, and also when this keeper ends in whatever way.
 
-use std::{ffi::c_void, io, mem::{size_of, zeroed}, os::windows::io::AsRawHandle, process::Child, ptr::null};
+use std::{ffi::c_void, io, mem::{size_of, zeroed}, os::windows::io::AsRawHandle, process::Child, ptr::{null, null_mut}};
 use windows_sys::Win32::{
     Foundation::{CloseHandle, HANDLE},
     System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-        SetInformationJobObject, TerminateJobObject,
+        IsProcessInJob, OpenJobObjectW, SetInformationJobObject, TerminateJobObject,
     },
     System::Threading::GetCurrentProcess,
 };
@@ -18,10 +18,22 @@ impl Drop for Job {
     fn drop(&mut self) { unsafe { CloseHandle(self.0) }; }
 }
 
+/// `JOB_OBJECT_QUERY`: only to see that it is there.
+const QUERY: u32 = 4;
+fn wide(s: &str) -> Vec<u16> { s.encode_utf16().chain([0]).collect() }
+fn own_name(pid: u32) -> String { format!("loaf-keeper-{pid}-was-free") }
+/// Whether the only job of this keeper is the one it made for itself.
+pub(crate) fn only_its_own(pid: u32) -> bool {
+    let job = unsafe { OpenJobObjectW(QUERY, 0, wide(&own_name(pid)).as_ptr()) };
+    !job.is_null() && { unsafe { CloseHandle(job) }; true }
+}
+
 impl Job {
-    pub fn new() -> io::Result<Self> {
+    pub fn new() -> io::Result<Self> { Self::named(None) }
+    fn named(name: Option<&str>) -> io::Result<Self> {
+        let name = name.map(wide);
         unsafe {
-            let job = CreateJobObjectW(null(), null());
+            let job = CreateJobObjectW(null(), name.as_ref().map_or(null(), |n| n.as_ptr()));
             if job.is_null() { return Err(io::Error::last_os_error()); }
             let job = Self(job);
             let mut i: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = zeroed();
@@ -35,7 +47,10 @@ impl Job {
     /// Puts this program itself in one, for as long as it runs. A child is in it from its very beginning, so it ends with this program also when that
     /// is ended before `take`: else the child would wait for its first step for good.
     pub fn hold_this_program() -> io::Result<()> {
-        let job = Self::new()?;
+        // Whoever started it may only now come to ask whether it is in a job. The name says that this one is its only one.
+        let mut in_job = 0;
+        let free = unsafe { IsProcessInJob(GetCurrentProcess(), null_mut(), &mut in_job) } != 0 && in_job == 0;
+        let job = Self::named(free.then(|| own_name(std::process::id())).as_deref())?;
         ok(unsafe { AssignProcessToJobObject(job.0, GetCurrentProcess()) })?;
         // Closing it would end this program.
         std::mem::forget(job);

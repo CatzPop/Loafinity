@@ -4,7 +4,7 @@
 use loaf_core::{command::*, event::*, ids::*, plugin::{Env, RunSpec}};
 use serde_json::Value;
 use std::{io::{BufRead, BufReader}, os::windows::{io::AsRawHandle, process::CommandExt}, path::{Path, PathBuf}, process::{Child, ChildStdout, Command as Program, Stdio}, time::{Duration, Instant}};
-use windows_sys::Win32::{Foundation::CloseHandle, System::{Pipes::GetNamedPipeServerProcessId, Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess}}};
+use windows_sys::Win32::{Foundation::CloseHandle, System::{Pipes::GetNamedPipeServerProcessId, Threading::{OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject}}};
 
 const NO_WINDOW: u32 = 0x0800_0000;
 
@@ -103,6 +103,11 @@ impl Drop for World {
             for c in self.loaf(&["list"])["chats"].as_array().into_iter().flatten() { self.program(&["close", c["id"].as_str().unwrap()]).output().ok(); }
         }
         if let Some(mut e) = self.engine.take() { e.kill().ok(); e.wait().ok(); }
+        // A keeper stays a few seconds after its agent, and its program lies in the folder.
+        for log in std::fs::read_dir(self.runs()).into_iter().flatten().flatten().map(|f| f.path()).filter(|p| p.extension().is_some_and(|e| e == "log")) {
+            if let Some(run) = log.file_stem().and_then(|s| s.to_str()) { end_keeper(run); }
+        }
+        for _ in 0..100 { if std::fs::remove_dir_all(self.dir.path()).is_ok() { return; } std::thread::sleep(Duration::from_millis(20)); }
     }
 }
 
@@ -135,14 +140,19 @@ pub fn wait_for(what: &str, mut f: impl FnMut() -> bool) {
 }
 
 /// By force, and its agent with it.
-pub fn kill_keeper(run: &str) {
-    let pipe = std::fs::File::options().read(true).write(true).open(format!(r"\\.\pipe\loaf-keeper-{run}")).unwrap();
+pub fn kill_keeper(run: &str) { assert!(end_keeper(run), "there is no keeper"); }
+/// Until it is gone. `false`: it wasn't there.
+fn end_keeper(run: &str) -> bool {
+    let Ok(pipe) = std::fs::File::options().read(true).write(true).open(format!(r"\\.\pipe\loaf-keeper-{run}")) else { return false };
     let mut pid = 0;
     unsafe {
-        assert_ne!(GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut pid), 0);
-        let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
-        assert!(!h.is_null() && TerminateProcess(h, 1) != 0);
+        if GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut pid) == 0 { return false; }
+        let h = OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, 0, pid);
+        if h.is_null() { return false; }
+        let ended = TerminateProcess(h, 1) != 0;
+        WaitForSingleObject(h, 5000);
         CloseHandle(h);
+        ended
     }
 }
 

@@ -7,7 +7,7 @@ use loaf_fake_agent::tally::{self, What};
 use loaf_keeper::log::Reader;
 use loaf_store::Store;
 use serde_json::{Value, json};
-use std::{fs::File, io::{BufRead, BufReader}, os::windows::process::CommandExt, path::{Path, PathBuf}, process::{Child, Command as Program, Stdio}, sync::{Arc, Mutex}, time::{Duration, Instant}};
+use std::{fs::File, io::{BufRead, BufReader, Write}, os::windows::process::CommandExt, path::{Path, PathBuf}, process::{Child, Command as Program, Stdio}, sync::{Arc, Mutex}, time::{Duration, Instant}};
 
 pub struct World { pub dir: tempfile::TempDir, /** Its folder stays, for whoever looks into a failure. */ pub keep: bool, pub agent: Agent, programs: PathBuf, pipe: String, engine: Option<Child>, pub chat: String, watch: Option<Child>, pub seen: Arc<Mutex<Vec<Event>>> }
 
@@ -66,7 +66,16 @@ impl World {
         e.wait()?;
         Ok(())
     }
-    pub fn spawn(&self, args: &[&str]) -> Result<Child> { Ok(self.program("trial-loaf.exe").args(["--json", "--wait", "60", "--pipe", &self.pipe]).args(args).stdout(Stdio::piped()).spawn()?) }
+    fn loaf_program(&self, args: &[&str]) -> Program { let mut p = self.program("trial-loaf.exe"); p.args(["--json", "--wait", "60", "--pipe", &self.pipe]).args(args).stdout(Stdio::piped()); p }
+    pub fn spawn(&self, args: &[&str]) -> Result<Child> { Ok(self.loaf_program(args).spawn()?) }
+    /// The text comes in as input: it may be longer than Windows takes in a command.
+    pub fn send(&self, text: &str, how: &[&str]) -> Result<Value> {
+        let mut child = self.loaf_program(&[&["send", &self.chat, "-"], how].concat()).stdin(Stdio::piped()).spawn()?;
+        child.stdin.take().context("no input")?.write_all(text.as_bytes())?;
+        let v = Self::said(child)?.context("send: loaf said nothing")?;
+        Self::done(&v, &[]).context("send")?;
+        Ok(v)
+    }
     /// What it said, also a refusal. `None`: nothing, because it was ended before that.
     pub fn said(child: Child) -> Result<Option<Value>> {
         let out = String::from_utf8(child.wait_with_output()?.stdout)?;
