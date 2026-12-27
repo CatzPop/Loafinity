@@ -1,5 +1,6 @@
 //! For the engine: starting a keeper so that it lives on without the engine.
 
+use crate::job::Together;
 use std::{fs, hash::Hasher, io, mem::{size_of, zeroed}, os::windows::ffi::OsStrExt, path::{Path, PathBuf, absolute}, ptr::{null, null_mut}};
 use windows_sys::Win32::{
     Foundation::{CloseHandle, ERROR_ACCESS_DENIED},
@@ -34,21 +35,31 @@ pub struct Started {
     pub free: bool,
 }
 
+/// How an engine starts its keepers: the program, usually from [`place`], and what their agents share.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Program { pub path: PathBuf, pub together: Option<Together> }
+impl Program {
+    /// As [`start`] does.
+    pub fn start(&self, spec: &Path) -> io::Result<Started> { start_with(&self.path, spec, self.together.as_ref()) }
+}
+
 /// Starts a keeper with a [`loaf_core::keeper::KeeperSpec`] in a file. The keeper deletes the file once it has read it, because it can hold keys.
 ///
 /// Then connect to its pipe. When nobody answers there and there is no log either, [`why_not_started`] tells more.
-pub fn start(program: &Path, spec: &Path) -> io::Result<Started> {
+pub fn start(program: &Path, spec: &Path) -> io::Result<Started> { start_with(program, spec, None) }
+
+fn start_with(program: &Path, spec: &Path, together: Option<&Together>) -> io::Result<Started> {
     let (program, spec) = (absolute(program)?, absolute(spec)?);
     // In a job (of a terminal, or of a program that started the engine) it would end with that job. Not every job lets it go.
-    match launch(&program, &spec, CREATE_BREAKAWAY_FROM_JOB) {
-        Err(e) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => launch(&program, &spec, 0),
+    match launch(&program, &spec, together, CREATE_BREAKAWAY_FROM_JOB) {
+        Err(e) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => launch(&program, &spec, together, 0),
         r => r,
     }
 }
 
 /// Not with Rust's own `Command`: that one hands down every handle that can be inherited. The keeper would then keep, for example, the
 /// pipe of `loaf | more` open for as long as the chat lives.
-fn launch(program: &Path, spec: &Path, more: u32) -> io::Result<Started> {
+fn launch(program: &Path, spec: &Path, together: Option<&Together>, more: u32) -> io::Result<Started> {
     let wide = |s: &std::ffi::OsStr| s.encode_wide().chain([0]).collect::<Vec<u16>>();
     // No path holds a `"`, and neither ends in a `\`.
     let mut line = std::ffi::OsString::from("\"");
@@ -56,6 +67,8 @@ fn launch(program: &Path, spec: &Path, more: u32) -> io::Result<Started> {
     line.push("\" \"");
     line.push(spec);
     line.push("\"");
+    // Without a space or a `"` in the name.
+    if let Some(t) = together { line.push(format!(" {} {} {}", t.name, t.memory, t.engine)); }
     let mut line = wide(&line);
     // Not in a folder of the user, or that one couldn't be deleted.
     let home = program.parent().map(|p| wide(p.as_os_str()));
@@ -70,7 +83,7 @@ fn launch(program: &Path, spec: &Path, more: u32) -> io::Result<Started> {
         let known = IsProcessInJob(p.hProcess, null_mut(), &mut in_job) != 0;
         CloseHandle(p.hThread);
         CloseHandle(p.hProcess);
-        Ok(Started { pid: p.dwProcessId, free: known && (in_job == 0 || crate::job::only_its_own(p.dwProcessId)) })
+        Ok(Started { pid: p.dwProcessId, free: known && in_job == 0 })
     }
 }
 
