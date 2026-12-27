@@ -1,0 +1,83 @@
+//! What only Grok Build does (seen live with 2.0.25, see `docs/agents.md`). If a piece of it changes, only that extra goes missing.
+
+use crate::words::{pretty, text};
+use loaf_core::{event::*, plugin::Model};
+use serde_json::{Value, json};
+
+pub const LIMITS: &str = "_x.ai/account/usage";
+/// Both only from its public source, never seen live. The answers' words are a guess too.
+pub const QUESTION: &str = "_x.ai/ask_user_question";
+pub const PLAN: &str = "_x.ai/exit_plan_mode";
+
+/// From the answer to `initialize`.
+pub fn is_grok(init: &Value) -> bool {
+    init["agentCapabilities"]["_meta"].as_object().is_some_and(|m| m.keys().any(|k| k.starts_with("x.ai/")))
+}
+
+/// A sign-in it already has. `None`: the user must do it in Grok's own program; any other way opens a browser.
+pub fn saved_login(init: &Value) -> Option<&str> { init["_meta"]["defaultAuthMethodId"].as_str() }
+
+/// xAI bills other companies' models on top of the plan. Composer and "Auto" are listed as its own.
+pub fn costs_extra(model: &str) -> bool { !(model == "default" || model.starts_with("grok") || model.starts_with("composer")) }
+
+/// Its list says more than the standard one: a description, and the effort levels of every model.
+pub fn enrich(models: &mut [Model], list: &Value) {
+    for m in models {
+        m.costs_extra = costs_extra(&m.id);
+        let Some(more) = list["availableModels"].as_array().and_then(|l| l.iter().find(|x| x["modelId"] == m.id.as_str())) else { continue };
+        m.about = text(&more["description"]);
+        m.efforts = more["_meta"]["reasoningEfforts"].as_array().into_iter().flatten().filter_map(|e| e["value"].as_str().map(Into::into)).collect();
+    }
+}
+
+pub fn context_size(list: &Value, model: Option<&str>) -> Option<u64> {
+    list["availableModels"].as_array()?.iter().find(|x| x["modelId"].as_str() == model)?["_meta"]["totalContextTokens"].as_u64()
+}
+
+/// The answer to [`LIMITS`].
+pub fn limits(answer: &Value) -> Option<Vec<Limit>> {
+    let window = match answer["period"].as_str()? { "weekly" => "week", "monthly" => "month", other => other };
+    Some(vec![Limit { window: window.into(), used_percent: answer["usedPercent"].as_f64()?, resets_at: answer["resetsAtMs"].as_u64() }])
+}
+
+/// The notices of its own that say nothing for us.
+pub fn is_noise(method: &str, update: &str) -> bool {
+    let Some(m) = method.strip_prefix("_x.ai/") else { return false };
+    match m {
+        "session_notification" | "session/update" => matches!(update, "model_changed" | "response_started" | "reasoning_completed" | "response_completed" | "session_summary_generated" | "interaction_resolved" | "turn_completed" | "turn_usage" | "background_tasks"),
+        _ => m.starts_with("mcp/") || matches!(m, "settings/update" | "announcements/update" | "models/update" | "mcp_initialized" | "queue/changed" | "sessions/changed" | "session/prompt_complete"),
+    }
+}
+
+/// Its own question or finished plan, as something to ask the user.
+pub fn ask(method: &str, p: &Value) -> Option<(String, String, AskWhat)> {
+    match method {
+        QUESTION => {
+            let questions: Vec<_> = p["questions"].as_array()?.iter().map(|q| {
+                let options = q["options"].as_array().into_iter().flatten().map(|o| QuestionOption { id: text(&o["label"]), label: text(&o["label"]), about: text(&o["description"]) }).collect();
+                // The answers are matched by the question's text.
+                Question { id: text(&q["question"]), text: text(&q["question"]), options, several: q["multiSelect"] == true, own_text: true }
+            }).collect();
+            if questions.is_empty() || questions.iter().any(|q| q.id.is_empty()) { return None; }
+            Some((questions[0].text.clone(), String::new(), AskWhat::Questions { questions }))
+        }
+        PLAN => {
+            let choice = |id: &str, what, label: &str| Choice { id: id.into(), what, label: label.into() };
+            let options = vec![choice("approved", ChoiceKind::AllowOnce, "Yes, start"), choice("cancelled", ChoiceKind::DenyOnce, "No, keep planning")];
+            Some(("Start with this plan?".into(), p["planContent"].as_str().map_or_else(|| pretty(p), Into::into), AskWhat::Approval { options, deny_with_reason: true }))
+        }
+        _ => None,
+    }
+}
+
+pub fn answer(answer: &Answer) -> Value {
+    match answer {
+        Answer::Choice { id, reason: Some(r) } => json!({ "outcome": id, "feedback": r }),
+        Answer::Choice { id, reason: None } => json!({ "outcome": id }),
+        Answer::Questions { answers } => {
+            let all: serde_json::Map<_, _> = answers.iter().map(|a| (a.question.clone(), json!(a.options.iter().chain(&a.text).collect::<Vec<_>>()))).collect();
+            json!({ "outcome": "accepted", "answers": all })
+        }
+        Answer::Skipped => json!({ "outcome": "cancelled" }),
+    }
+}
