@@ -1,0 +1,59 @@
+name: Test
+
+# Started by hand: gh workflow run test.yml -f crates="loaf-core loaf-store" -f systems="linux mac"
+on:
+  workflow_dispatch:
+    inputs:
+      crates:
+        description: Packages to test, with spaces between
+        default: loaf-core loaf-agent-claude loaf-agent-acp
+      systems:
+        description: Any of windows, mac, linux
+        default: windows mac linux
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { system: windows, os: windows-latest }
+          - { system: mac, os: macos-latest }
+          - { system: linux, os: ubuntu-latest }
+    name: ${{ matrix.system }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      CRATES: ${{ inputs.crates }}
+      WANTED: ${{ contains(inputs.systems, matrix.system) }}
+    steps:
+      - if: env.WANTED == 'true'
+        uses: actions/checkout@v4
+      - if: env.WANTED == 'true'
+        run: rustup update stable --no-self-update && rustup default stable && rustup component add clippy && rustc --version
+      - if: env.WANTED == 'true'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: ${{ matrix.system }}-${{ hashFiles('Cargo.lock') }}-${{ github.run_id }}
+          restore-keys: |
+            ${{ matrix.system }}-${{ hashFiles('Cargo.lock') }}-
+            ${{ matrix.system }}-
+      - name: Tests
+        if: env.WANTED == 'true'
+        run: |
+          read -ra names <<< "$CRATES"
+          cargo test --locked --no-fail-fast "${names[@]/#/--package=}"
+      - name: Clippy
+        if: env.WANTED == 'true' && !cancelled()
+        run: |
+          read -ra names <<< "$CRATES"
+          cargo clippy --locked --all-targets "${names[@]/#/--package=}" -- -D warnings
