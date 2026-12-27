@@ -314,3 +314,18 @@ fn the_chats_memory_belongs_to_its_model() {
     let all: Vec<_> = events(&outs).into_iter().filter_map(|e| if let EventBody::TokensUsed { tokens: t } = e { Some((t.model.as_deref(), t.context, t.context_size)) } else { None }).collect();
     assert_eq!(all, [(Some("a"), Some(50), Some(200)), (Some("b"), None, None)]);
 }
+
+#[test]
+fn an_approval_keeps_what_was_told_before() {
+    let mut c = plain();
+    c.tell(&message().1);
+    c.update(json!({ "sessionUpdate": "tool_call", "toolCallId": "t1", "title": "Run", "kind": "execute", "rawInput": { "command": "rm -rf build" } }));
+    assert_eq!(asked(&c.say(permission(1, "s1", json!({ "toolCallId": "t1", "rawInput": {} })))).details, "rm -rf build");
+    c.update(json!({ "sessionUpdate": "tool_call", "toolCallId": "t2", "title": "Edit", "kind": "edit", "rawInput": { "path": "a.rs" }, "content": [{ "type": "diff", "path": "a.rs", "oldText": "one", "newText": "two" }] }));
+    let details = |c: &mut Chat, input: Value| asked(&c.say(permission(2, "s1", json!({ "toolCallId": "t2", "rawInput": input })))).details;
+    assert_eq!(details(&mut c, Value::Null), "a.rs\n@@ -1,1 +1,1 @@\n-one\n+two");
+    c.update(json!({ "sessionUpdate": "tool_call", "toolCallId": "t3", "title": "Edit", "kind": "edit", "content": [{ "type": "diff", "path": "a.rs", "oldText": "one", "newText": "two" }] }));
+    assert!(asked(&c.say(permission(3, "s1", json!({ "toolCallId": "t3", "rawInput": { "path": "b.rs" } })))).details.contains("b.rs"), "the input is new");
+    // It may have changed since, so both are shown.
+    assert_eq!(details(&mut c, json!({ "path": "b.rs" })), "a.rs\n@@ -1,1 +1,1 @@\n-one\n+two\n{\n  \"path\": \"b.rs\"\n}");
+}

@@ -57,8 +57,7 @@ impl Tool {
 
     /// Enough is known to show it.
     pub fn is_told(&self, u: &Value) -> bool {
-        let has_input = match &self.input { Value::Null => false, Value::Object(o) => !o.is_empty(), _ => true };
-        self.has_kind && has_input || matches!(u["status"].as_str(), Some("in_progress" | "completed" | "failed"))
+        self.has_kind && has_input(&self.input) || matches!(u["status"].as_str(), Some("in_progress" | "completed" | "failed"))
     }
 
     pub fn started(&self, tool: ToolId) -> EventBody {
@@ -67,18 +66,21 @@ impl Tool {
     }
 }
 
+fn has_input(input: &Value) -> bool { match input { Value::Null => false, Value::Object(o) => !o.is_empty(), _ => true } }
+
 /// What is asked permission for, whole. `call` is the tool as the question tells it: that is what will run, so what was `known` before
 /// only fills in what is missing there.
 pub fn details(known: Option<&Tool>, call: &Value) -> String {
     let mut t = Tool { kind: known.map(|k| k.kind).unwrap_or_default(), ..Tool::default() };
     t.merge(call);
-    let own_input = !t.input.is_null();
+    let own_input = has_input(&t.input);
     if let Some(k) = known.filter(|_| !own_input) { t.input = k.input.clone(); }
     let own_diff = t.files.iter().any(|f| f.diff.is_some());
-    if let Some(k) = known.filter(|_| !own_diff && !own_input) { t.files = k.files.clone(); }
+    if let Some(k) = known.filter(|k| !own_diff && !k.files.is_empty()) { t.files = k.files.clone(); }
     let mut parts: Vec<_> = t.files.iter().map(|f| format!("{}\n{}", f.path, f.diff.as_deref().unwrap_or_default())).collect();
     if !t.input["command"].is_null() { parts.push(command(&t.input)); }
-    else if t.files.iter().all(|f| f.diff.is_none()) {
+    // A diff says it all, unless it is an older one than the input.
+    else if t.files.iter().all(|f| f.diff.is_none()) || own_input && !own_diff && known.is_some_and(|k| k.input != t.input) {
         parts.extend(list(&call["content"]).filter(|c| c["type"] == "content").map(|c| block_text(&c["content"])));
         parts.push(pretty(&t.input));
     }

@@ -253,11 +253,13 @@ impl Acp {
         let (kind, tool, title, details, what) = match method {
             "session/request_permission" => {
                 let call = &p["toolCall"];
-                if ours { self.tool(call, true, out); }
                 let id = text(&call["toolCallId"]);
+                // Before the question becomes part of the tool: `details` tells the two apart.
                 let known = self.tools.get(&id).filter(|_| ours);
                 let title = call["title"].as_str().map_or_else(|| known.map(|t| t.title.clone()).unwrap_or_default(), Into::into);
-                (Kind::Permission, Some(id), title, details(known, call), AskWhat::Approval { options: choices(&p["options"]), deny_with_reason: false })
+                let details = details(known, call);
+                if ours { self.tool(call, true, out); }
+                (Kind::Permission, Some(id), title, details, AskWhat::Approval { options: choices(&p["options"]), deny_with_reason: false })
             }
             "elicitation/create" | grok::MCP_FORM if p["mode"] == "form" && (self.is_grok || method != grok::MCP_FORM) => {
                 let (message, schema) = (text(&p["message"]), p["requestedSchema"].clone());
