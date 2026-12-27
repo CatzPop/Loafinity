@@ -2,14 +2,15 @@
 
 use loaf_core::{Millis, keeper::{Record, Said}};
 use serde::Serialize;
-use std::{fs::{File, OpenOptions}, io::{self, BufRead, BufReader, Seek, SeekFrom, Write}, path::Path, time::{SystemTime, UNIX_EPOCH}};
+use std::{fs::{File, OpenOptions}, io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write}, path::Path, sync::{Arc, atomic::{AtomicU64, Ordering::SeqCst}}, time::{SystemTime, UNIX_EPOCH}};
 
 /// Of every how-manieth record the place in the file is remembered.
 const MARK_EVERY: u64 = 256;
 
 pub(crate) struct Log {
     file: File,
-    len: u64,
+    /// Shared with the readers: they never look at a piece that a failed write left behind it.
+    len: Arc<AtomicU64>,
     last: u64,
     marks: Vec<u64>,
     /// A write failed, so there may be a piece of a record at the end.
@@ -23,7 +24,7 @@ impl Log {
     pub fn create(path: &Path) -> io::Result<Self> {
         if let Some(folder) = path.parent() { std::fs::create_dir_all(folder)?; }
         let file = OpenOptions::new().write(true).create_new(true).open(path)?;
-        Ok(Self { file, len: 0, last: 0, marks: vec![], torn: false, #[cfg(test)] fail_after: None })
+        Ok(Self { file, len: Arc::default(), last: 0, marks: vec![], torn: false, #[cfg(test)] fail_after: None })
     }
 
     /// The position it got. After an error, for example a full disk, nothing of it stays and it can be tried again.
@@ -31,8 +32,9 @@ impl Log {
         #[derive(Serialize)]
         struct Line<'a> { pos: u64, at: Millis, what: &'a Said }
         if self.torn {
-            self.file.set_len(self.len)?;
-            self.file.seek(SeekFrom::Start(self.len))?;
+            let len = self.len.load(SeqCst);
+            self.file.set_len(len)?;
+            self.file.seek(SeekFrom::Start(len))?;
             self.torn = false;
         }
         let at = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as Millis);
@@ -43,8 +45,8 @@ impl Log {
         if let Some(n) = self.fail_after { self.file.write_all(&line[..n])?; return Err(io::ErrorKind::StorageFull.into()); }
         self.file.write_all(&line)?;
         self.torn = false;
-        if self.last.is_multiple_of(MARK_EVERY) { self.marks.push(self.len); }
-        self.len += line.len() as u64;
+        if self.last.is_multiple_of(MARK_EVERY) { self.marks.push(self.len.load(SeqCst)); }
+        self.len.fetch_add(line.len() as u64, SeqCst);
         self.last += 1;
         Ok(self.last)
     }
@@ -52,11 +54,14 @@ impl Log {
     pub fn last(&self) -> u64 { self.last }
 
     /// A known place at or before this position: where in the file, and which record starts there.
-    pub fn mark(&self, pos: u64) -> (u64, u64) {
+    fn mark(&self, pos: u64) -> (u64, u64) {
         let i = (pos.max(1) - 1) / MARK_EVERY;
         let i = i.min((self.marks.len() as u64).saturating_sub(1));
         (self.marks.get(i as usize).copied().unwrap_or(0), i * MARK_EVERY + 1)
     }
+
+    /// Reads this log from a position on while it is being written.
+    pub fn reader(&self, path: &Path, from: u64) -> Result<Reader, LogError> { Reader::open_at(path, self.mark(from), from, Some(self.len.clone())) }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -68,17 +73,27 @@ pub enum LogError {
     Damaged { pos: u64, why: String },
 }
 
+struct Upto { file: File, at: u64, len: Option<Arc<AtomicU64>> }
+impl Read for Upto {
+    fn read(&mut self, to: &mut [u8]) -> io::Result<usize> {
+        let room = self.len.as_ref().map_or(u64::MAX, |l| l.load(SeqCst).saturating_sub(self.at)).min(to.len() as u64) as usize;
+        let n = self.file.read(&mut to[..room])?;
+        self.at += n as u64;
+        Ok(n)
+    }
+}
+
 /// Reads a log, also one that is still being written.
-pub struct Reader { from: BufReader<File>, line: Vec<u8>, next: u64 }
+pub struct Reader { from: BufReader<Upto>, line: Vec<u8>, next: u64 }
 
 impl Reader {
     /// From this position on; 0 and 1 both mean everything.
-    pub fn open(path: &Path, from: u64) -> Result<Self, LogError> { Self::open_at(path, (0, 1), from) }
+    pub fn open(path: &Path, from: u64) -> Result<Self, LogError> { Self::open_at(path, (0, 1), from, None) }
 
-    pub(crate) fn open_at(path: &Path, (offset, pos): (u64, u64), from: u64) -> Result<Self, LogError> {
+    fn open_at(path: &Path, (offset, pos): (u64, u64), from: u64, len: Option<Arc<AtomicU64>>) -> Result<Self, LogError> {
         let mut file = File::open(path)?;
         file.seek(SeekFrom::Start(offset))?;
-        let mut r = Self { from: BufReader::with_capacity(64 << 10, file), line: vec![], next: pos };
+        let mut r = Self { from: BufReader::with_capacity(64 << 10, Upto { file, at: offset, len }), line: vec![], next: pos };
         while r.next < from && r.next()?.is_some() {}
         Ok(r)
     }
@@ -136,7 +151,7 @@ mod tests {
         let (_dir, path, log) = filled(700);
         for from in [0, 1, 2, 256, 257, 258, 513, 700, 701] {
             assert_eq!(all(&path, from), (from.max(1)..=700).collect::<Vec<_>>());
-            let mut r = Reader::open_at(&path, log.mark(from), from).unwrap();
+            let mut r = log.reader(&path, from).unwrap();
             assert_eq!(r.next().unwrap().map(|r| r.pos), (from <= 700).then_some(from.max(1)));
         }
         assert_eq!(log.mark(600), (log.marks[2], 513));
@@ -185,10 +200,14 @@ mod tests {
     #[test]
     fn a_full_disk_leaves_no_half_record() {
         let (_dir, path, mut log) = filled(2);
-        log.fail_after = Some(12);
-        assert!(log.push(&said(3)).is_err() && log.push(&said(3)).is_err());
+        let mut reader = log.reader(&path, 2).unwrap();
+        log.fail_after = Some(50);
+        // What is tried first isn't what is written in the end.
+        assert!(log.push(&said(33_333)).is_err() && log.push(&said(33_333)).is_err());
+        assert_eq!((reader.next().unwrap().map(|r| r.pos), reader.next().unwrap()), (Some(2), None));
         log.fail_after = None;
         assert_eq!((log.push(&said(3)).unwrap(), log.push(&said(4)).unwrap(), log.last()), (3, 4, 4));
+        assert_eq!(reader.next().unwrap().map(|r| r.what), Some(said(3)));
         assert_eq!(all(&path, 1), [1, 2, 3, 4]);
     }
 }

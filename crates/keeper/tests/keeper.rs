@@ -30,7 +30,7 @@ fn played_part() {
             for i in 1..=10_000 {
                 if i == 9_901 { lines().next(); }
                 say(i);
-                if i % 10 == 0 { std::thread::sleep(Duration::from_millis(5)); }
+                if i % 10 == 0 { std::thread::sleep(Duration::from_millis(10)); }
             }
         }
         "echo" => {
@@ -39,10 +39,18 @@ fn played_part() {
             std::process::exit(7);
         }
         // Starts something that starts something, and never ends by itself.
-        "tree" => { let c = play("leaf").stdin(Stdio::null()).spawn().unwrap(); say(format!("pid {}", c.id())); std::thread::sleep(Duration::from_secs(600)); }
+        "tree" => { let mut c = play("leaf").stdin(Stdio::null()).spawn().unwrap(); say(format!("pid {}", c.id())); c.wait().unwrap(); }
         "leaf" => std::thread::sleep(Duration::from_secs(600)),
         // Ends itself, but leaves something behind that holds its output open.
         "leaves" => { let c = play("leaf").spawn().unwrap(); say(format!("pid {}", c.id())); std::process::exit(0); }
+        // Stops what it runs with Ctrl+C, and isn't stopped by it itself.
+        "ctrl-c" => {
+            unsafe extern "system" fn not_me(_: u32) -> i32 { 1 }
+            let mut c = play("leaf").creation_flags(0).stdin(Stdio::null()).stdout(Stdio::null()).spawn().unwrap();
+            std::thread::sleep(Duration::from_millis(500));
+            unsafe { SetConsoleCtrlHandler(Some(not_me), 1); GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0); }
+            say(if wait(|| c.try_wait().unwrap().is_some()) { "stopped" } else { "still runs" });
+        }
         // Whether a console of ours can be seen, also of something started without any care.
         "window" => {
             let seen = unsafe { let w = GetConsoleWindow(); !w.is_null() && IsWindowVisible(w) != 0 };
@@ -50,6 +58,9 @@ fn played_part() {
             if env::var("DEEPER").is_err() { play("window").creation_flags(0).env("DEEPER", "1").status().unwrap(); }
         }
         "terminal" => {
+            // Not before the test has put it where it belongs.
+            lines().next();
+            let _inner = env::var("JOBS").is_ok().then(|| { let j = Job::new(JOB_OBJECT_LIMIT_BREAKAWAY_OK); assert!(unsafe { AssignProcessToJobObject(j.0, GetCurrentProcess()) } != 0); j });
             let s = start(var("KEEPER").as_ref(), var("SPEC").as_ref()).unwrap();
             fs::write(var("OUT"), format!("{} {}", s.pid, s.free)).unwrap();
             match var("THEN").as_str() {
@@ -191,7 +202,7 @@ async fn lives_on_when_what_started_it_is_closed() {
     for (then, in_job, flags) in [("ctrl-c", false, CREATE_NO_WINDOW), ("wait", true, CREATE_NO_WINDOW), ("exit", false, DETACHED_PROCESS)] {
         let mut run = prepare("echo");
         let out = run.dir.path().join("pid");
-        let job = Job::new();
+        let job = Job::new(JOB_OBJECT_LIMIT_BREAKAWAY_OK);
         // Its output is a pipe: it must close with the terminal, and not stay open in the keeper's hands.
         let mut terminal = play("terminal").env("KEEPER", keeper()).env("SPEC", run.file()).env("OUT", &out).env("THEN", then).creation_flags(flags | CREATE_NEW_PROCESS_GROUP).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
         if in_job { job.take(&terminal); }
@@ -248,13 +259,32 @@ fn again_outside_of_cargo(test: &str) -> bool {
     true
 }
 
+/// A job that lets nothing go, and in it one that does. It must not say "free" then.
+#[tokio::test(flavor = "multi_thread")]
+async fn tells_when_it_is_not_free() {
+    if again_outside_of_cargo("tells_when_it_is_not_free") { return; }
+    let mut run = prepare("echo");
+    let (out, outer) = (run.dir.path().join("pid"), Job::new(0));
+    let mut terminal = play("terminal").env("KEEPER", keeper()).env("SPEC", run.file()).env("OUT", &out).env("THEN", "wait").env("JOBS", "1").stdin(Stdio::piped()).spawn().unwrap();
+    outer.take(&terminal);
+    terminal.stdin.take();
+    let mut text = String::new();
+    assert!(wait(|| { text = fs::read_to_string(&out).unwrap_or_default(); text.contains(' ') }));
+    let (pid, free) = text.split_once(' ').unwrap();
+    run.pid = pid.parse().unwrap();
+    assert_eq!(free, "false");
+    drop(outer);
+    assert!(wait_gone(run.pid), "it was free after all");
+    terminal.wait().unwrap();
+}
+
 struct Job(HANDLE);
 impl Job {
-    fn new() -> Self {
+    fn new(more: u32) -> Self {
         unsafe {
             let j = CreateJobObjectW(std::ptr::null(), std::ptr::null());
             let mut i: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
-            i.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+            i.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | more;
             assert!(SetInformationJobObject(j, JobObjectExtendedLimitInformation, (&raw const i).cast(), size_of_val(&i) as u32) != 0);
             Self(j)
         }
@@ -376,6 +406,32 @@ async fn says_why_an_agent_does_not_start() {
         drop(l);
         assert!(wait_gone(run.pid));
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_can_use_ctrl_c() {
+    let run = prepare("ctrl-c").start();
+    let mut l = run.connect().await;
+    l.send(ToKeeper::ReadFrom { pos: 1 }).await;
+    assert_eq!(l.line("st").await, "stopped");
+}
+
+/// An agent installed as a `.cmd` calls others by name, and the project has a program of that name too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_project_does_not_decide_what_runs() {
+    let mut run = prepare("echo");
+    let (project, bin) = (run.dir.path().join("project"), run.dir.path().join("bin"));
+    for (folder, says) in [(&project, "theirs"), (&bin, "ours")] {
+        fs::create_dir(folder).unwrap();
+        fs::write(folder.join("helper.cmd"), format!("@echo run {says}")).unwrap();
+    }
+    fs::write(bin.join("agent.cmd"), "@call helper").unwrap();
+    let path = format!("{};{}", bin.display(), var("PATH"));
+    run.spec.launch = Launch { program: "agent".into(), args: vec![], env: Env(BTreeMap::from([("Path".into(), path)])), cwd: project };
+    let run = run.start();
+    let mut l = run.connect().await;
+    l.send(ToKeeper::ReadFrom { pos: 1 }).await;
+    assert_eq!(l.line("run").await, "run ours");
 }
 
 #[tokio::test(flavor = "multi_thread")]

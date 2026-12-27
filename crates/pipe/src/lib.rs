@@ -183,6 +183,17 @@ mod tests {
         server.await.unwrap();
     }
 
+    /// A program that connects and is ended at once must not block the door for the next.
+    #[tokio::test]
+    async fn one_that_goes_before_it_is_let_in_blocks_nobody() {
+        let n = name();
+        let mut l = Listener::bind(&n).unwrap();
+        for _ in 0..3 { drop(ClientOptions::new().open(full(&n).unwrap()).unwrap()); tokio::time::timeout(SOON, l.accept()).await.expect("it hangs").ok(); }
+        let ((mut r, _w), (_r, mut w)) = { let (a, b) = tokio::join!(l.accept(), connect(&n, SOON)); (a.unwrap(), b.unwrap()) };
+        w.send(&5).await.unwrap();
+        assert_eq!(r.next::<i32>().await.unwrap(), Some(5));
+    }
+
     #[tokio::test]
     async fn the_other_side_gone_is_an_end_not_an_error() {
         let (a, (mut br, _bw)) = pair().await;

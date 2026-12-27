@@ -7,13 +7,15 @@ use loaf_core::{ids::LineId, keeper::*};
 use loaf_pipe::{Listener, ReadError};
 use std::{
     collections::HashSet, env, ffi::OsString, io::{self, BufRead, BufReader, Read, Write}, os::windows::process::CommandExt, path::{Path, PathBuf}, process::{Child, Command, Stdio},
-    sync::{Arc, Mutex, MutexGuard, atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst}, mpsc}, thread, time::{Duration, Instant},
+    sync::{Arc, Mutex, MutexGuard, atomic::{AtomicUsize, Ordering::SeqCst}, mpsc}, thread, time::{Duration, Instant},
 };
 use tokio::sync::{mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel}, watch};
-use windows_sys::Win32::System::{Diagnostics::Debug::{SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SetErrorMode}, Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED}};
+use windows_sys::Win32::System::{Console::SetConsoleCtrlHandler, Diagnostics::Debug::{SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SetErrorMode}, Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED}};
 
 /// The first word of an engine must come within this time.
 const HELLO_WITHIN: Duration = Duration::from_secs(5);
+/// An engine that comes while the agent is being started gets its first answer after this time at the latest.
+const AGENT_WITHIN: Duration = Duration::from_secs(2);
 /// How long to wait for the last output after the agent has ended.
 const LAST_OUTPUT: Duration = Duration::from_secs(5);
 /// After the agent has ended: how long to stay when nobody is connected, and at most.
@@ -32,8 +34,8 @@ struct Keeper {
     /// The how-manieth engine is served now.
     engine: watch::Sender<u64>,
     connected: AtomicUsize,
-    /// The log can't be written at the moment.
-    stuck: AtomicBool,
+    /// How many records wait until the log can be written.
+    waiting: AtomicUsize,
     job: Job,
 }
 
@@ -43,6 +45,7 @@ struct State {
     passed_on: HashSet<LineId>,
     /// `None` once the agent takes no more.
     to_agent: Option<mpsc::Sender<String>>,
+    /// Also while it is being started.
     running: bool,
     asked_to_end: bool,
     /// The last record is written.
@@ -53,6 +56,8 @@ struct State {
 pub fn run(spec: &Path) -> io::Result<()> {
     // Windows would show a message when an agent crashes. The agent inherits this.
     unsafe { SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX) };
+    // Whoever started us may have switched Ctrl+C off. The agent would inherit that too, and couldn't stop what it runs that way.
+    unsafe { SetConsoleCtrlHandler(None, 0) };
     let text = std::fs::read(spec)?;
     std::fs::remove_file(spec).ok();
     let begin = || {
@@ -64,31 +69,36 @@ pub fn run(spec: &Path) -> io::Result<()> {
         Ok::<_, io::Error>((s, runtime, listener, log, Job::new()?))
     };
     let (s, runtime, listener, log, job) = begin().inspect_err(|e| { std::fs::write(failed_file(spec), e.to_string()).ok(); })?;
-    let state = State { log, passed_on: HashSet::new(), to_agent: None, running: false, asked_to_end: false, complete: false };
-    let k = Arc::new(Keeper { spec: s, state: Mutex::new(state), last: watch::channel(0).0, engine: watch::channel(0).0, connected: AtomicUsize::new(0), stuck: AtomicBool::new(false), job });
-    start_agent(&k);
+    let state = State { log, passed_on: HashSet::new(), to_agent: None, running: true, asked_to_end: false, complete: false };
+    let k = Arc::new(Keeper { spec: s, state: Mutex::new(state), last: watch::channel(0).0, engine: watch::channel(0).0, connected: AtomicUsize::new(0), waiting: AtomicUsize::new(0), job });
+    // Beside it: with a full disk the first record has to wait, and an engine must get an answer all the same.
+    let k1 = k.clone();
+    thread::spawn(move || start_agent(&k1));
     runtime.block_on(serve(k, listener));
     Ok(())
 }
 
 fn start_agent(k: &Arc<Keeper>) {
-    let could_not = |reason: String| { k.state().complete = true; k.write(Said::CouldNotStart { reason }); };
+    let could_not = |reason: String| { k.state().running = false; k.write(Said::CouldNotStart { reason }); };
     let l = &k.spec.launch;
     let program = match find(&l.program, l.env.0.iter().find(|(n, _)| n.eq_ignore_ascii_case("path")).map(|(_, v)| v.into()).or_else(|| env::var_os("PATH"))) {
         Some(p) => p,
         None => return could_not(format!("there is no program {}", l.program.display())),
     };
     if !l.cwd.is_dir() { return could_not(format!("there is no folder {}", l.cwd.display())); }
+    let mut command = Command::new(&program);
+    // A `.cmd` starts others by their bare names, and Windows would look for those in the project folder first.
+    if program.extension().is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat")) { command.env("NoDefaultCurrentDirectoryInExePath", "1"); }
     // Waits before its first step, until it is in the job and its first record is written.
-    let child = Command::new(program).args(&l.args).envs(&l.env.0).current_dir(&l.cwd).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED).spawn();
+    let child = command.args(&l.args).envs(&l.env.0).current_dir(&l.cwd).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED).spawn();
     let mut child = match child { Ok(c) => c, Err(e) => return could_not(e.to_string()) };
     let (Some(mut stdin), Some(stdout), Some(stderr)) = (child.stdin.take(), child.stdout.take(), child.stderr.take()) else { unreachable!("all three are pipes") };
     let (tx, rx) = mpsc::channel::<String>();
+    k.write(Said::Started { pid: child.id() });
     {
         let mut s = k.state();
-        (s.running, s.to_agent) = (true, Some(tx));
+        if !s.asked_to_end { s.to_agent = Some(tx); }
     }
-    k.write(Said::Started { pid: child.id() });
     if let Err(e) = k.job.take(&child) {
         child.kill().ok();
         k.write(Said::Err { line: format!("loaf-keeper: {e}") });
@@ -169,18 +179,20 @@ impl Keeper {
 
     /// Waits as long as the log can't be written. The agent waits with it then, and nothing is lost.
     fn write(&self, what: Said) {
+        let mut waits = false;
         loop {
             {
                 let mut s = self.state();
                 // Only something left behind by the agent can still speak after the end.
-                if s.complete && !matches!(what, Said::CouldNotStart { .. }) { return; }
+                if s.complete { return; }
                 if let Ok(pos) = s.log.push(&what) {
-                    s.complete |= matches!(what, Said::Ended { .. });
-                    self.stuck.store(false, SeqCst);
+                    s.complete = matches!(what, Said::Ended { .. } | Said::CouldNotStart { .. });
                     self.last.send_replace(pos);
+                    if waits { self.waiting.fetch_sub(1, SeqCst); }
                     return;
                 }
-                self.stuck.store(true, SeqCst);
+                if !waits { self.waiting.fetch_add(1, SeqCst); }
+                waits = true;
             }
             thread::sleep(TRY_AGAIN);
         }
@@ -195,7 +207,12 @@ impl Keeper {
         };
         // What it started and left behind goes too; it would keep the output open as well.
         self.job.end_all();
-        while let Err(mpsc::RecvTimeoutError::Timeout) = all_read.recv_timeout(LAST_OUTPUT) { if !self.stuck.load(SeqCst) { break; } }
+        loop {
+            let before = *self.last.borrow();
+            // Given up only when nothing came for a while, and nothing that came still waits for a full disk.
+            let Err(mpsc::RecvTimeoutError::Timeout) = all_read.recv_timeout(LAST_OUTPUT) else { break };
+            if self.waiting.load(SeqCst) == 0 && *self.last.borrow() == before { break; }
+        }
         self.write(Said::Ended { code, asked });
     }
 
@@ -204,7 +221,7 @@ impl Keeper {
         if s.passed_on.contains(&id) { return FromKeeper::Delivered { id, again: true }; }
         if line.contains('\n') { return FromKeeper::NotDelivered { id, reason: "it is more than one line".into() }; }
         if fitting(&line, MAX_LINE) < line.len() { return FromKeeper::NotDelivered { id, reason: "it is too long".into() }; }
-        let Some(to_agent) = s.to_agent.clone() else { return FromKeeper::NotDelivered { id, reason: "the agent has ended".into() } };
+        let Some(to_agent) = s.to_agent.clone() else { return FromKeeper::NotDelivered { id, reason: if s.running && !s.asked_to_end { "the agent isn't running yet" } else { "the agent has ended" }.into() } };
         let said = Said::Out { id: id.clone(), line };
         match s.log.push(&said) {
             Err(e) => FromKeeper::NotDelivered { id, reason: format!("the log can't be written: {e}") },
@@ -226,7 +243,11 @@ impl Keeper {
             (s.asked_to_end, s.to_agent) = (true, None);
         }
         let k = self.clone();
-        tokio::spawn(async move { tokio::time::sleep(wait).await; k.job.end_all() });
+        tokio::spawn(async move {
+            tokio::time::sleep(wait).await;
+            // Again and again, because it may only just be starting.
+            while !k.state().complete { k.job.end_all(); tokio::time::sleep(Duration::from_millis(200)).await; }
+        });
     }
 }
 
@@ -260,6 +281,8 @@ async fn connection(k: Arc<Keeper>, mut from: loaf_pipe::Reader, to: loaf_pipe::
     // From here on the engine before is out.
     let mut me = 0;
     k.engine.send_modify(|n| { *n += 1; me = *n });
+    // Usually the agent runs a moment later, and then the engine can send to it at once.
+    tokio::time::timeout(AGENT_WITHIN, k.last.subscribe().wait_for(|&l| l > 0)).await.ok();
     let (tell, told) = unbounded_channel();
     let hello = { let s = k.state(); FromKeeper::Hello { protocol: PROTOCOL, run: k.spec.run, chat: k.spec.chat, last: s.log.last(), running: s.running } };
     tell.send(Tell::Say(hello)).ok();
@@ -305,8 +328,8 @@ async fn answer(k: Arc<Keeper>, me: u64, mut told: UnboundedReceiver<Tell>, mut 
         let sent = match next {
             Some(Tell::Say(m)) => to.send(&m).await.is_ok(),
             Some(Tell::ReadFrom(pos)) => {
-                let mark = k.state().log.mark(pos);
-                log = Reader::open_at(&k.spec.log, mark, pos).ok();
+                let r = k.state().log.reader(&k.spec.log, pos);
+                log = r.ok();
                 // It must not wait for records that never come. It can read the file itself, or connect again.
                 log.is_some()
             }
