@@ -3,7 +3,7 @@
 use crate::{history, words::{self, text}};
 use loaf_core::{Millis, event::*, ids::*, keeper::Said, plugin::*};
 use serde_json::{Value, json};
-use std::{collections::{BTreeMap, BTreeSet}, path::PathBuf};
+use std::{collections::BTreeMap, path::PathBuf};
 
 const ALLOW: &str = "allow";
 const ALWAYS: &str = "always";
@@ -30,17 +30,22 @@ pub struct Claude {
     in_turn: bool,
     /// The user asked to stop this turn.
     stopping: bool,
-    /// The last turn ended by itself; and whether it ended waiting for work in the background.
-    finished: bool,
+    /// How the last turn ended; and whether work in the background went on after it.
+    ended: Option<TurnEnd>,
     waiting: bool,
     /// Why Claude's last message was an error.
     fault: Option<FailWhy>,
-    /// Given to Claude, not taken up yet; and taken up in this turn.
-    sent: BTreeSet<MessageId>,
+    /// When this run began.
+    started: Option<Millis>,
+    /// Given to Claude and when, not taken up yet; how often Claude dropped one unread; and taken up in this turn.
+    sent: BTreeMap<MessageId, Millis>,
+    dropped: BTreeMap<MessageId, u32>,
     taken: Vec<MessageId>,
     asks: Vec<OpenAsk>,
-    /// Running, and whether a helper of Claude's runs it.
-    tools: BTreeMap<ToolId, bool>,
+    /// Running, and for a tool of a helper of Claude's: the tool that is that helper.
+    tools: BTreeMap<ToolId, Option<String>>,
+    /// Which piece of work (its id) a tool started.
+    works: BTreeMap<String, String>,
     /// What we asked Claude, until it answers.
     requests: BTreeMap<String, Value>,
     /// Work that goes on by itself: its id and what it is.
@@ -80,7 +85,7 @@ fn request(id: String, what: Value) -> Vec<SendLine> { let v = json!({ "type": "
 impl Claude {
     pub fn new(spec: RunSpec) -> Self {
         Self { session: spec.resume.clone(), named: false, model: spec.model.clone(), mode: words::mode_of(spec.permissions).into(), spec, version: None, abilities: Abilities::default(), models: BTreeMap::new(), ready: Readiness::No,
-            in_turn: false, stopping: false, finished: false, waiting: false, fault: None, sent: BTreeSet::new(), taken: vec![], asks: vec![], tools: BTreeMap::new(), requests: BTreeMap::new(), background: vec![],
+            in_turn: false, stopping: false, ended: None, waiting: false, fault: None, started: None, sent: BTreeMap::new(), dropped: BTreeMap::new(), taken: vec![], asks: vec![], tools: BTreeMap::new(), works: BTreeMap::new(), requests: BTreeMap::new(), background: vec![],
             message: String::new(), next_block: 0, writing: None, totals: BTreeMap::new(), context: None }
     }
 
@@ -88,24 +93,15 @@ impl Claude {
 
     fn begin(&mut self, out: &mut Vec<Out>) {
         if self.in_turn { return; }
-        (self.in_turn, self.waiting, self.finished, self.fault) = (true, false, false, None);
+        (self.in_turn, self.waiting, self.ended, self.fault) = (true, false, None, None);
         event(out, EventBody::TurnStarted);
         self.be(Readiness::InTurn, out);
     }
 
     fn end(&mut self, end: TurnEnd, out: &mut Vec<Out>) {
-        if end == TurnEnd::Stopped {
-            // Helpers in the background go on after a stop, and so do their questions.
-            let (stay, gone) = std::mem::take(&mut self.asks).into_iter().partition(|a| a.helper.as_ref().is_some_and(|h| self.background.iter().any(|b| b.0 == *h)));
-            self.asks = stay;
-            self.gone(gone, out);
-            for tool in self.tools.iter().filter(|t| !*t.1).map(|t| t.0.clone()).collect::<Vec<_>>() {
-                self.tools.remove(&tool);
-                event(out, EventBody::ToolEnded { tool, ok: false, output: String::new(), files: vec![] });
-            }
-        }
-        (self.in_turn, self.stopping, self.writing) = (false, false, None);
-        self.finished = end == TurnEnd::Finished;
+        self.keep_writing(out);
+        if end != TurnEnd::Finished { self.drop_open(out); }
+        (self.in_turn, self.stopping, self.ended) = (false, false, Some(end.clone()));
         let need = self.background_need();
         self.waiting = need.is_some();
         event(out, EventBody::TurnEnded { end, need });
@@ -113,35 +109,50 @@ impl Claude {
         self.be(Readiness::ForTurn, out);
     }
     fn background_need(&self) -> Option<Need> {
-        (self.finished && !self.background.is_empty()).then(|| Need::Waiting(self.background.iter().map(|b| b.1.as_str()).collect::<Vec<_>>().join(", ")))
+        (!self.background.is_empty()).then(|| Need::Waiting(self.background.iter().map(|b| b.1.as_str()).collect::<Vec<_>>().join(", ")))
+    }
+    /// The user saw this being written, and no finished block comes any more.
+    fn keep_writing(&mut self, out: &mut Vec<Out>) {
+        let Some(w) = self.writing.take().filter(|w| !w.text.is_empty()) else { return };
+        let block = self.block(w.index);
+        event(out, if w.thinking { EventBody::Thinking { block, text: w.text } } else { EventBody::Text { block, text: w.text } });
+    }
+    /// Ends the open questions and tools, but not those of helpers in the background: these go on.
+    fn drop_open(&mut self, out: &mut Vec<Out>) {
+        let goes_on = |work: &String| self.background.iter().any(|b| b.0 == *work);
+        let (stay, gone) = std::mem::take(&mut self.asks).into_iter().partition(|a| a.helper.as_ref().is_some_and(goes_on));
+        let (keep, drop) = std::mem::take(&mut self.tools).into_iter().partition(|t| t.1.as_ref().and_then(|h| self.works.get(h)).is_some_and(goes_on));
+        (self.asks, self.tools) = (stay, keep);
+        self.gone(gone, out);
+        let drop: BTreeMap<ToolId, Option<String>> = drop;
+        for tool in drop.into_keys() { event(out, EventBody::ToolEnded { tool, ok: false, output: String::new(), files: vec![] }); }
     }
     fn gone(&self, asks: Vec<OpenAsk>, out: &mut Vec<Out>) { for a in asks { event(out, EventBody::AskGone { ask: a.ask.id }); } }
 
     /// Claude's program is gone, and all that was open with it.
     fn over(&mut self) -> Vec<Out> {
         let mut out = vec![];
-        // The user saw this being written, and no finished block comes any more.
-        if let Some(w) = self.writing.take().filter(|w| !w.text.is_empty()) { let id = self.block(w.index); event(&mut out, if w.thinking { EventBody::Thinking { block: id, text: w.text } } else { EventBody::Text { block: id, text: w.text } }); }
-        let asks = std::mem::take(&mut self.asks);
-        self.gone(asks, &mut out);
-        if std::mem::take(&mut self.in_turn) { event(&mut out, EventBody::TurnEnded { end: TurnEnd::CutOff, need: None }); }
         self.background.clear();
+        self.keep_writing(&mut out);
+        self.drop_open(&mut out);
+        if std::mem::take(&mut self.in_turn) { event(&mut out, EventBody::TurnEnded { end: TurnEnd::CutOff, need: None }); }
+        self.ended = None;
         self.be(Readiness::No, &mut out);
         out
     }
 
     /// Claude has read this message. Its lines also name messages that are not ours.
     fn take_up(&mut self, id: &Value, out: &mut Vec<Out>) {
-        let Some(message) = id.as_str().and_then(|i| i.parse().ok()).filter(|m| self.sent.remove(m)) else { return };
+        let Some(message) = id.as_str().and_then(|i| i.parse().ok()).filter(|m| self.sent.remove(m).is_some()) else { return };
         self.taken.push(message);
         event(out, EventBody::MessageMoved { message, state: MessageState::TakenUp });
     }
 
     // ---- to Claude
 
-    fn passed_on(&mut self, v: &Value, out: &mut Vec<Out>) {
+    fn passed_on(&mut self, at: Millis, v: &Value, out: &mut Vec<Out>) {
         match text(v, "type") {
-            Some("user") => if let Some(m) = text(v, "uuid").and_then(|i| i.parse().ok()) { self.sent.insert(m); },
+            Some("user") => if let Some(m) = text(v, "uuid").and_then(|i| i.parse().ok()) { self.sent.insert(m, at); },
             Some("control_request") => if let Some(id) = text(v, "request_id") {
                 if text(&v["request"], "subtype") == Some("interrupt") && (self.in_turn || !self.sent.is_empty()) { self.stopping = true; }
                 self.requests.insert(id.into(), v["request"].clone());
@@ -216,9 +227,9 @@ impl Claude {
                 self.background = tasks.iter().filter(|t| t["ambient"] != true).map(|t| (text(t, "task_id").unwrap_or("").into(), text(t, "description").filter(|d| !d.is_empty()).unwrap_or("work in the background").into())).collect();
                 // Between two turns the end of the last one is said again when this changes what it waits for.
                 let need = self.background_need();
-                if !self.in_turn && self.finished && need.is_some() != self.waiting {
+                if !self.in_turn && need.is_some() != self.waiting && let Some(end) = self.ended.clone() {
                     self.waiting = need.is_some();
-                    event(out, EventBody::TurnEnded { end: TurnEnd::Finished, need });
+                    event(out, EventBody::TurnEnded { end, need });
                 }
             }
             Some("compact_boundary") => {
@@ -231,7 +242,8 @@ impl Claude {
             Some("notification") => if let Some(t) = said("text") { notice(out, L::Info, t); },
             Some("model_refusal_fallback" | "model_refusal_no_fallback") => if let Some(t) = said("content") { notice(out, L::Warning, t); },
             Some("mirror_error" | "session_writes_lost") => notice(out, L::Error, "Claude Code couldn't write a part of its own history."),
-            Some("thinking_tokens" | "task_started" | "task_progress" | "task_updated" | "task_notification" | "hook_started" | "hook_progress" | "hook_response" | "permission_denied" | "session_state_changed" | "files_persisted"
+            Some("task_started") => if let (Some(tool), Some(work)) = (text(v, "tool_use_id"), text(v, "task_id")) { self.works.insert(tool.into(), work.into()); },
+            Some("thinking_tokens" | "task_progress" | "task_updated" | "task_notification" | "hook_started" | "hook_progress" | "hook_response" | "permission_denied" | "session_state_changed" | "files_persisted"
                 | "commands_changed" | "plugin_install" | "memory_recall" | "control_request_progress" | "elicitation_complete" | "worker_shutting_down" | "active_goal") => {}
             _ => return false,
         }
@@ -262,7 +274,10 @@ impl Claude {
                 if !self.in_turn { for message in std::mem::take(&mut self.taken) { event(out, EventBody::MessageMoved { message, state: MessageState::Answered }); } }
             }
             // Dropped before Claude read it. Whether it should go again is the user's choice.
-            Some("cancelled") => if let Some(message) = text(v, "command_uuid").and_then(|i| i.parse().ok()).filter(|m| self.sent.remove(m)) { event(out, EventBody::MessageMoved { message, state: MessageState::Unclear }); },
+            Some("cancelled") => if let Some(message) = text(v, "command_uuid").and_then(|i| i.parse().ok()).filter(|m| self.sent.remove(m).is_some()) {
+                *self.dropped.entry(message).or_default() += 1;
+                event(out, EventBody::MessageMoved { message, state: MessageState::Unclear });
+            },
             _ => {}
         }
         // Nothing runs any more, though no result came: a command that Claude Code does by itself.
@@ -326,7 +341,7 @@ impl Claude {
                 Some("redacted_thinking") => {}
                 Some("tool_use" | "server_tool_use") => {
                     let (id, name) = (ToolId::from(text(b, "id").unwrap_or("")), text(b, "name").unwrap_or("?"));
-                    self.tools.insert(id.clone(), !main);
+                    self.tools.insert(id.clone(), text(v, "parent_tool_use_id").map(Into::into));
                     event(out, EventBody::ToolStarted { tool: id, name: name.into(), what: words::tool_kind(name), title: words::title(name, &b["input"], false), input: b["input"].clone() });
                 }
                 Some(t) if t.ends_with("_tool_result") => self.tool_result(b, &Value::Null, out),
@@ -358,7 +373,8 @@ impl Claude {
             let errors = v["errors"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join("\n");
             let reason = [text(v, "result").unwrap_or(""), &errors, why, text(v, "subtype").unwrap_or("")].into_iter().find(|t| !t.trim().is_empty()).unwrap_or("Claude didn't say why").to_string();
             let why = match (why, v["api_error_status"].as_u64()) {
-                ("blocking_limit" | "five_hour_line_reached", _) | (_, Some(429)) => FailWhy::Limit,
+                // (`blocking_limit` is no limit of the account: the chat itself is full.)
+                ("five_hour_line_reached", _) | (_, Some(429)) => FailWhy::Limit,
                 (_, Some(401)) => FailWhy::SignIn,
                 _ => self.fault.unwrap_or_default(),
             };
@@ -425,7 +441,8 @@ impl Claude {
                 if ok { self.introduced(answer, out); }
                 if !self.in_turn { self.be(Readiness::ForTurn, out); }
             }
-            Some("interrupt") if !ok => self.stopping = false,
+            // Refused, or there was nothing to stop: a later turn that fails wasn't stopped by the user.
+            Some("interrupt") if !ok || !self.in_turn => self.stopping = false,
             Some("set_model") if ok => if let Some(m) = text(&asked, "model") {
                 self.model = Some(m.into());
                 event(out, EventBody::SettingChanged { setting: Setting::Model(m.into()) });
@@ -488,7 +505,8 @@ impl Plugin for Claude {
                 };
                 let mut v = json!({ "type": "user", "uuid": message, "message": { "role": "user", "content": content } });
                 if *now { v["priority"] = json!("now"); }
-                line(format!("message:{message}"), v)
+                // One that Claude dropped may go again. How often it did is in the log, so this too is the same id each time.
+                line(self.dropped.get(message).map_or_else(|| format!("message:{message}"), |n| format!("message:{message}:again{n}")), v)
             }
             ToAgent::Answer { ask, answer } => {
                 let a = self.asks.iter().find(|a| a.ask.id == *ask).ok_or_else(|| Refused::NoSuchAsk(ask.clone()))?;
@@ -521,16 +539,16 @@ impl Plugin for Claude {
         })
     }
 
-    fn on_record(&mut self, _: Millis, said: &Said) -> Vec<Out> {
+    fn on_record(&mut self, at: Millis, said: &Said) -> Vec<Out> {
         let mut out = vec![];
         match said {
-            Said::Started { .. } => {}
+            Said::Started { .. } => self.started = Some(at),
             Said::In { line, cut: false } => self.heard(line, &mut out),
             Said::In { line, cut: true } => {
                 event(&mut out, EventBody::Unknown { line: line.clone() });
                 notice(&mut out, NoticeLevel::Warning, "A line of Claude's was too long to read, so something may be missing here.");
             }
-            Said::Out { line, .. } => if let Ok(v) = serde_json::from_str(line) { self.passed_on(&v, &mut out); },
+            Said::Out { line, .. } => if let Ok(v) = serde_json::from_str(line) { self.passed_on(at, &v, &mut out); },
             Said::Err { line } => if !line.trim().is_empty() { notice(&mut out, NoticeLevel::Warning, line.as_str()); },
             Said::Ended { .. } | Said::CouldNotStart { .. } => out = self.over(),
         }
@@ -539,8 +557,13 @@ impl Plugin for Claude {
     fn on_lost(&mut self) -> Vec<Out> { self.over() }
 
     fn history(&self) -> HistoryWay {
-        let own = self.spec.agent.env.0.get("CLAUDE_CONFIG_DIR").filter(|d| !d.is_empty()).map_or_else(|| self.spec.home.join(".claude"), PathBuf::from);
+        // (Windows doesn't care about capitals in these names.)
+        let own = self.spec.agent.env.0.iter().find(|(k, d)| k.eq_ignore_ascii_case("CLAUDE_CONFIG_DIR") && !d.is_empty()).map_or_else(|| self.spec.home.join(".claude"), |(_, d)| PathBuf::from(d));
         HistoryWay::File { under: own.join("projects"), name: format!("{}.jsonl", self.session.as_ref().unwrap_or(&self.spec.new_session)) }
     }
-    fn arrived(&self, text: &str, message: MessageId) -> Arrived { history::arrived(text, message) }
+    fn arrived(&self, text: &str, message: MessageId) -> Arrived {
+        // Sent before the run began: the clock was set back, and times say nothing.
+        let since = self.started.filter(|s| self.sent.get(&message).is_some_and(|sent| sent >= s));
+        history::arrived(text, message, since)
+    }
 }

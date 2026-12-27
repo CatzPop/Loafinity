@@ -25,17 +25,23 @@ Grok chats on Grok 4.7.
 - An approval waits as long as we do. It carries the command, and rules to offer for "always".
 - A message sent while an approval was open was read in the same turn, after the tool ran. The one result named both messages.
 - Every message is reported as `queued`, `started` and `completed`, with our own `uuid` (`command_lifecycle`; not in the docs I read).
-- Stop: the turn ended within 0.1 s, with an error result, and the text so far was kept. That result shows 0 tokens, so token use
-  of a stopped turn must come from elsewhere.
+- Stop: the turn ended within 0.1 s, with an error result, and the text so far was kept. The `usage` of that result shows 0 tokens; the
+  real ones are in its `model_usage_since_last_result`, per model, helpers included.
 - Limits came by themselves in each chat that ran a tool: percent and reset time for 5 hours and week (`unifiedWindows`). The stopped
   chat got none.
 - **Crash** (ended by force while an approval was open), then resumed: it did nothing by itself, and the open approval and its tool
   call were gone. Our message was already in Claude's own history file under our `uuid` right after the crash, before resuming. After
   `--resume` nothing is replayed to us, so that file is the only way to check.
+- **The history file.** A message that started a turn is a `user` line with our id as `uuid`. One that joined a running turn is an
+  `attachment` with our id as `source_uuid`, and then a `queue-operation` / `remove` with our id as `commandUuid`. Every message first
+  gives an `enqueue`, without an id; `dequeue` has none either, and the `user` line came 28 ms after it. So a crash while a message waits
+  leaves an `enqueue` that is never closed. No line always marks a new run: `derived-from` stood at each start in our tests, but it
+  names the Claude chat that started this one, so a normal start may not have it. The times of the `queue-operation` lines do tell the runs apart.
 - **The same message sent again with the same `uuid` was run again.** Claude doesn't stop doubles. But the engine can: look for the
   `uuid` in the history before sending again.
 
 **From docs and Catz Code**
+- **The types of all lines** are public: `sdk.d.ts` in the npm package `@anthropic-ai/claude-agent-sdk` (0.3.358 was read). [docs]
 - Started with `claude -p`, JSON lines in and out, and stays open for more messages. [docs, catz]
 - **Approvals:** arrive as `control_request` / `can_use_tool`, answered with `control_response`. The flag Catz Code uses for it,
   `--permission-prompt-tool stdio`, isn't in the docs, which describe only the Agent SDK and an MCP tool. [catz] It could change

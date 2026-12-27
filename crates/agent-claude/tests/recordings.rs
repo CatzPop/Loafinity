@@ -78,7 +78,7 @@ fn a_crash_closes_what_was_open() {
         let mut p = Claude::new(spec());
         let before = short(&play(&mut p, &recording(name)));
         assert_eq!(before.last().unwrap(), "asked Run a command", "{name}");
-        assert_eq!(short(&p.on_record(0, &DIED)), ["gone", "end CutOff", "ready No"], "{name}");
+        assert_eq!(short(&p.on_record(0, &DIED)), ["gone", "tool ok=false", "end CutOff", "ready No"], "{name}");
         assert!(p.on_record(0, &DIED).is_empty(), "only once");
     }
 }

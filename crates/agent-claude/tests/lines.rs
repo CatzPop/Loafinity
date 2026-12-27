@@ -77,7 +77,7 @@ fn a_stop_ends_the_questions_of_the_turn_but_not_of_a_helper_in_the_background()
     of_helper["request"]["agent_id"] = json!("h1");
     let stays = ask_id(&hear(&mut p, of_helper));
     tell(&mut p, &ToAgent::Stop { command: cmd() });
-    assert_eq!(short(&hear(&mut p, result(json!({ "subtype": "error_during_execution", "is_error": true })))), ["gone", "end Stopped", "message Answered", "ready ForTurn"]);
+    assert_eq!(short(&hear(&mut p, result(json!({ "subtype": "error_during_execution", "is_error": true })))), ["gone", "end Stopped Waiting(\"Look around\")", "message Answered", "ready ForTurn"]);
     assert!(p.compose(&answer(&stays, choice("allow", None))).is_ok());
     assert_eq!(short(&hear(&mut p, json!({ "type": "control_cancel_request", "request_id": "r2" }))), ["gone"]);
 }
@@ -92,6 +92,42 @@ fn work_in_the_background_is_a_wait() {
 }
 
 #[test]
+fn work_in_the_background_goes_on_after_a_stop_or_a_failure() {
+    for (reason, how) in [("aborted_tools", "Stopped"), ("api_error", "Failed Other")] {
+        let mut p = in_turn();
+        hear(&mut p, background(json!([{ "task_id": "b", "description": "Build it" }])));
+        assert_eq!(short(&hear(&mut p, result(json!({ "is_error": true, "terminal_reason": reason }))))[0], format!("end {how} Waiting(\"Build it\")"));
+        assert_eq!(short(&hear(&mut p, background(json!([])))), [format!("end {how}")]);
+    }
+}
+
+#[test]
+fn a_turn_cut_short_closes_its_tools_and_keeps_the_text() {
+    let tool = |id: &str, parent: Value| json!({ "type": "assistant", "parent_tool_use_id": parent, "message": { "id": "m", "content": [{ "type": "tool_use", "id": id, "name": "Bash", "input": {} }] } });
+    let task = |id: &str, tool: &str| json!({ "type": "system", "subtype": "task_started", "task_id": id, "tool_use_id": tool, "description": "x" });
+    for reason in ["aborted_tools", "api_error"] {
+        let mut p = in_turn();
+        for v in [task("h1", "a1"), tool("a1", Value::Null), tool("in-front", json!("a1")), task("h2", "a2"), background(json!([{ "task_id": "h2", "description": "Look" }])), tool("behind", json!("a2")),
+            json!({ "type": "stream_event", "event": { "type": "message_start", "message": { "id": "n" } } }), json!({ "type": "stream_event", "event": { "type": "content_block_start", "index": 0, "content_block": { "type": "text", "text": "" } } }),
+            json!({ "type": "stream_event", "event": { "type": "content_block_delta", "index": 0, "delta": { "type": "text_delta", "text": "Half an" } } })] { hear(&mut p, v); }
+        let out = hear(&mut p, result(json!({ "is_error": true, "terminal_reason": reason })));
+        let ended: Vec<&str> = out.iter().filter_map(|o| if let Out::Event(EventBody::ToolEnded { tool, .. }) = o { Some(tool.0.as_str()) } else { None }).collect();
+        assert_eq!((short(&out)[0].as_str(), ended), ("text Half an", vec!["a1", "in-front"]), "{reason}");
+        assert!(p.on_lost().iter().any(|o| matches!(o, Out::Event(EventBody::ToolEnded { tool, .. }) if tool.0 == "behind")));
+    }
+}
+
+#[test]
+fn a_stop_that_hit_nothing_does_not_hide_a_later_failure() {
+    let mut p = Claude::new(spec());
+    tell(&mut p, &message(M1, "hi"));
+    let (stop, _) = tell(&mut p, &ToAgent::Stop { command: cmd() });
+    hear(&mut p, json!({ "type": "control_response", "response": { "subtype": "success", "request_id": stop["request_id"], "response": {} } }));
+    hear(&mut p, started(M1));
+    assert_eq!(short(&hear(&mut p, result(json!({ "is_error": true, "api_error_status": 429 }))))[0], "end Failed Limit");
+}
+
+#[test]
 fn failures_say_why() {
     for (error, status, why) in [("rate_limit", 429, "Limit"), ("authentication_failed", 401, "SignIn"), ("server_error", 500, "Other")] {
         let mut p = in_turn();
@@ -99,6 +135,11 @@ fn failures_say_why() {
         let out = hear(&mut p, result(json!({ "is_error": true, "result": "Sorry", "api_error_status": status })));
         assert_eq!(short(&out)[0], format!("end Failed {why}"));
     }
+}
+
+#[test]
+fn a_full_chat_is_not_a_reached_limit() {
+    for (reason, why) in [("blocking_limit", "Other"), ("five_hour_line_reached", "Limit")] { assert_eq!(short(&hear(&mut in_turn(), result(json!({ "is_error": true, "terminal_reason": reason }))))[0], format!("end Failed {why}")); }
 }
 
 #[test]
@@ -152,6 +193,21 @@ fn a_message_claude_dropped_unread_is_for_the_user_to_decide() {
     assert_eq!(short(&hear(&mut p, json!({ "type": "command_lifecycle", "command_uuid": M1, "state": "completed", "idle": true }))), ["end Finished", "message Answered", "ready ForTurn"]);
 }
 
+/// The keeper ignores a line id it has passed on, so a message that goes again needs another one: the same one each time it is asked for.
+#[test]
+fn a_dropped_message_can_go_again_in_the_same_run() {
+    let mut p = in_turn();
+    let mut ids = vec![];
+    for _ in 0..3 {
+        let line = p.compose(&message(M2, "more")).unwrap().remove(0);
+        tell(&mut p, &message(M2, "more"));
+        assert_eq!(p.compose(&message(M2, "more")).unwrap()[0].id, line.id, "on its way, it stays the same line");
+        ids.push(line.id.0);
+        hear(&mut p, json!({ "type": "command_lifecycle", "command_uuid": M2, "state": "cancelled" }));
+    }
+    assert_eq!(ids, [format!("message:{M2}"), format!("message:{M2}:again1"), format!("message:{M2}:again2")]);
+}
+
 #[test]
 fn tokens_without_the_newest_field() {
     let used = |input: u64, output: u64| json!({ "modelUsage": { "haiku": { "inputTokens": input, "outputTokens": output, "cacheReadInputTokens": 0, "cacheCreationInputTokens": 0 } }, "usage": { "input_tokens": 1, "output_tokens": 2 } });
@@ -169,8 +225,39 @@ fn did_it_arrive() {
     let user = |u: &str| json!({ "type": "user", "uuid": u, "message": { "role": "user", "content": format!("about {M1}") } }).to_string();
     let queue = |op: &str| json!({ "type": "queue-operation", "operation": op, "content": "hi" }).to_string();
     let joined = json!({ "type": "attachment", "uuid": M2, "attachment": { "type": "queued_command", "prompt": "hi", "source_uuid": M1 } }).to_string();
-    for (lines, want) in [(vec![queue("enqueue"), queue("dequeue"), user(M1)], Arrived::Yes), (vec![user(M2), joined], Arrived::Yes), (vec![user(M2)], Arrived::No), (vec![user(M2), queue("enqueue"), queue("remove")], Arrived::No),
+    let removed = |u: &str| json!({ "type": "queue-operation", "operation": "remove", "reason": "absorbed_mid_turn", "commandUuid": u }).to_string();
+    for (lines, want) in [(vec![queue("enqueue"), queue("dequeue"), user(M1)], Arrived::Yes), (vec![user(M2), joined], Arrived::Yes), (vec![user(M2)], Arrived::No), (vec![user(M2), queue("enqueue"), queue("remove")], Arrived::CannotTell), (vec![queue("enqueue"), queue("remove"), user(M2)], Arrived::No),
+        (vec![queue("enqueue"), removed(M2)], Arrived::No), (vec![queue("enqueue"), removed(M1)], Arrived::Yes), (vec![user(M2), queue("enqueue"), queue("dequeue")], Arrived::CannotTell),
         (vec![user(M2), queue("enqueue")], Arrived::CannotTell), (vec![user(M2), "{\"type\":\"us".into()], Arrived::CannotTell), (vec![], Arrived::CannotTell)] {
         assert_eq!(p.arrived(&lines.join("\n"), id), want, "{lines:?}");
     }
+}
+
+/// 1_800_000_000_000 is 2027-01-15T08:00:00Z.
+#[test]
+fn what_an_earlier_run_left_in_line_is_no_doubt() {
+    let queue = |op: &str, at: &str| json!({ "type": "queue-operation", "operation": op, "timestamp": format!("2027-01-15T{at}Z") }).to_string();
+    let user = json!({ "type": "user", "uuid": M2 }).to_string();
+    let run = |started_at: u64, sent_at: u64| {
+        let mut p = Claude::new(spec());
+        p.on_record(started_at, &Said::Started { pid: 1 });
+        let l = p.compose(&message(M1, "hi")).unwrap().remove(0);
+        p.on_record(sent_at, &Said::Out { id: l.id, line: l.line });
+        p
+    };
+    let (id, start): (MessageId, u64) = (M1.parse().unwrap(), 1_800_000_000_000);
+    let old = [queue("enqueue", "07:59:00.000"), queue("enqueue", "08:00:01.000"), queue("dequeue", "08:00:01.100"), user.clone()].join("\n");
+    assert_eq!(run(start, start + 5000).arrived(&old, id), Arrived::No);
+    assert_eq!(run(start, start - 5000).arrived(&old, id), Arrived::CannotTell, "the clock was set back, so times say nothing");
+    assert_eq!(Claude::new(spec()).arrived(&old, id), Arrived::CannotTell, "a plug-in that never sent it");
+    let new = [old, queue("enqueue", "08:00:05.900")].join("\n");
+    assert_eq!(run(start, start + 5000).arrived(&new, id), Arrived::CannotTell);
+    assert_eq!(run(start + 500, start + 600).arrived(&queue("enqueue", "08:00:00.700"), id), Arrived::CannotTell, "the same second");
+}
+
+#[test]
+fn the_history_folder_can_be_elsewhere() {
+    let mut s = spec();
+    s.agent.env.0.insert("Claude_Config_Dir".into(), "D:/claude".into());
+    assert_eq!(Claude::new(s).history(), HistoryWay::File { under: std::path::Path::new("D:/claude").join("projects"), name: "new-one.jsonl".into() });
 }
