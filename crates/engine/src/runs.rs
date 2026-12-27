@@ -44,8 +44,6 @@ pub(crate) struct Run {
     was_ready: bool,
     /// It couldn't sign in or open its chat, and never gets ready. It is being ended, so that the next message starts a new one.
     pub given_up: bool,
-    /// A message came when it was given up, or when nobody could know yet whether it is. It gets a new agent.
-    pub message_since: bool,
     undelivered: Vec<SendLine>,
     /// All that is in the log as given to the agent.
     passed_on: HashSet<LineId>,
@@ -94,7 +92,7 @@ impl Run {
         let file = log.with_extension("spec");
         let start = Start { program, spec: KeeperSpec { run: spec.run, chat, launch: plugin.launch(), log, pipe }, file, fresh: saved == 0 };
         Self {
-            chat, agent, talk, spec, start, plugin, link: 0, to: None, goal: None, open: false, lost: 0, at: 0, saved, shown: saved, ready: Readiness::No, was_ready: false, given_up: false, message_since: false, undelivered: vec![], passed_on: HashSet::new(), message_out: None, on_way: HashSet::new(),
+            chat, agent, talk, spec, start, plugin, link: 0, to: None, goal: None, open: false, lost: 0, at: 0, saved, shown: saved, ready: Readiness::No, was_ready: false, given_up: false, undelivered: vec![], passed_on: HashSet::new(), message_out: None, on_way: HashSet::new(),
             again: None, stops: vec![], closing: vec![], stopped: vec![], records: vec![], extra: vec![], order: vec![], unfinished: vec![], tools: HashSet::new(), ended: false, abilities: None, stir: false, timer: false,
         }
     }
@@ -102,7 +100,7 @@ impl Run {
     /// The same run from the start of its log, because something of it couldn't be saved. `saved`: up to there it is.
     fn anew(self, saved: u64) -> Self {
         let new = Self::new(self.chat, (self.agent, self.talk), self.spec, self.start.spec.log, self.start.spec.pipe, self.start.program, saved);
-        Self { shown: self.shown.max(saved), undelivered: self.undelivered, stops: self.stops.into_iter().map(|(c, _)| (c, None)).collect(), closing: self.closing, stopped: self.stopped, message_since: self.message_since, ..new }
+        Self { shown: self.shown.max(saved), undelivered: self.undelivered, stops: self.stops.into_iter().map(|(c, _)| (c, None)).collect(), closing: self.closing, stopped: self.stopped, given_up: self.given_up, ..new }
     }
 
     /// The plug-in isn't yet where the screens are, so what is being written now isn't known.
@@ -254,7 +252,6 @@ impl Run {
     /// Every command that waits for something of this run.
     pub fn commands(&self) -> Vec<CommandId> { self.closing.iter().chain(&self.stopped).chain(self.stops.iter().map(|s| &s.0)).copied().collect() }
 
-    pub fn message_came(&mut self) { self.stir = true; self.message_since |= self.given_up || !self.open; }
     pub fn stop(&mut self, command: CommandId) { self.stops.push((command, None)); self.stir = true; }
     pub fn close(&mut self, command: CommandId) {
         if self.closing.is_empty() { self.end(); }

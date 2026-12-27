@@ -7,13 +7,15 @@ use crate::{link::Says, runs::Run, screens::{self, Screen, Seen}};
 use loaf_core::{Millis, command::*, event::*, ids::*};
 use loaf_pipe::Listener;
 use loaf_store::{After, SavedAgent, Store};
-use std::{collections::HashMap, env, path::{Path, PathBuf}, time::{SystemTime, UNIX_EPOCH}};
+use std::{collections::HashMap, env, path::{Path, PathBuf}, time::{Duration, SystemTime, UNIX_EPOCH}};
 use tokio::sync::mpsc::{Sender, channel};
 
 /// So many messages are taken together at most.
 const TOGETHER: usize = 500;
 /// So many older events at once for a screen.
 const PAGE: u32 = 500;
+/// `loaf` waits a minute for an answer.
+const LOOK_WITHIN: Duration = Duration::from_secs(10);
 /// A phone that lost its connection asks again with the same id, maybe days later. 30 days.
 const KEEP_ANSWERS: Millis = 30 * 24 * 60 * 60 * 1000;
 
@@ -29,6 +31,8 @@ pub(crate) enum Msg {
     Again(RunId),
     /// Which agents' programs are there.
     Found(HashMap<AgentId, bool>),
+    /// Whoever asked for the agents has waited long enough.
+    TellAgents,
 }
 
 pub(crate) struct Heart {
@@ -48,7 +52,7 @@ pub(crate) struct Heart {
     found: Option<HashMap<AgentId, bool>>,
     looking: bool,
     /// Who asked for the agents before that. A list that is wrong for a moment would be all that `loaf agents` ever sees.
-    pub want_agents: Vec<(u64, CommandId)>,
+    want_agents: Vec<(u64, CommandId)>,
     /// Counts the connections to keepers.
     pub links: u64,
 }
@@ -109,11 +113,9 @@ impl Heart {
                 let changed: Vec<_> = found.iter().filter(|(a, f)| self.found.as_ref().and_then(|old| old.get(*a)) != Some(f)).map(|(a, _)| a.clone()).collect();
                 self.found = Some(found);
                 for a in changed { self.agent_changed(&a); }
-                for (screen, id) in std::mem::take(&mut self.want_agents) {
-                    let result = self.agents().map(|agents| Reply::Agents { agents }).map_err(Problem::from);
-                    self.tell(screen, FromEngine::Answer { id, result });
-                }
+                self.tell_agents();
             }
+            Msg::TellAgents => self.tell_agents(),
         }
         false
     }
@@ -164,9 +166,8 @@ impl Heart {
         if !behind { for screen in self.screens.iter().filter(|(_, s)| matches!(s.watching.get(&chat), Some(Seen::Events))).map(|(id, _)| *id).collect::<Vec<_>>() { self.unfinished(screen, chat); } }
         if let Some(new) = abilities { self.can_do(&agent, &new); } else if limits { self.agent_changed(&agent); }
         if ended {
-            let again = self.runs.remove(&id).is_some_and(|r| r.given_up && r.message_since && !closed);
+            self.runs.remove(&id);
             for c in commands { self.answer(c, Ok(Reply::Ok)); }
-            if again && let Err(e) = self.start_again(chat) { tracing::error!(%chat, "a message waits, its agent can't be started: {e:?}"); }
         }
     }
 
@@ -247,6 +248,18 @@ impl Heart {
     }
 
     pub(crate) fn looks_for_the_first_time(&self) -> bool { self.looking && self.found.is_none() }
+    /// Answers when it is known which are there, or after a while without that: one drive that sleeps on must not hide them all.
+    pub(crate) fn agents_later(&mut self, screen: u64, id: CommandId) {
+        self.want_agents.push((screen, id));
+        let tx = self.tx.clone();
+        tokio::spawn(async move { tokio::time::sleep(LOOK_WITHIN).await; tx.send(Msg::TellAgents).await.ok(); });
+    }
+    fn tell_agents(&mut self) {
+        for (screen, id) in std::mem::take(&mut self.want_agents) {
+            let result = self.agents().map(|agents| Reply::Agents { agents }).map_err(Problem::from);
+            self.tell(screen, FromEngine::Answer { id, result });
+        }
+    }
     /// Beside the heart: a folder in the search path may be on a sleeping network drive.
     fn look_for_agents(&mut self) {
         if self.looking { return; }
