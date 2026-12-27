@@ -246,6 +246,7 @@ fn did_it_arrive() {
     let removed = |u: &str| json!({ "type": "queue-operation", "operation": "remove", "reason": "absorbed_mid_turn", "commandUuid": u }).to_string();
     for (lines, want) in [(vec![queue("enqueue"), queue("dequeue"), user(M1)], Arrived::Yes), (vec![user(M2), joined], Arrived::Yes), (vec![user(M2)], Arrived::No), (vec![user(M2), queue("enqueue"), queue("remove")], Arrived::CannotTell), (vec![queue("enqueue"), queue("remove"), user(M2)], Arrived::No),
         (vec![queue("enqueue"), queue("enqueue"), queue("dequeue"), queue("dequeue"), user(M2)], Arrived::CannotTell), (vec![queue("enqueue"), queue("dequeue"), json!({ "type": "user", "uuid": M2 }).to_string()], Arrived::CannotTell),
+        (vec![user(M2), queue("enqueue"), queue("dequeue"), json!({ "type": "assistant" }).to_string()], Arrived::CannotTell),
         (vec![queue("enqueue"), removed(M2)], Arrived::No), (vec![queue("enqueue"), removed(M1)], Arrived::Yes), (vec![user(M2), queue("enqueue"), queue("dequeue")], Arrived::CannotTell),
         (vec![user(M2), queue("enqueue")], Arrived::CannotTell), (vec![user(M2), "{\"type\":\"us".into()], Arrived::CannotTell), (vec![], Arrived::CannotTell)] {
         assert_eq!(p.arrived(&lines.join("\n"), id), want, "{lines:?}");

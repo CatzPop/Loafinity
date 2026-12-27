@@ -9,7 +9,8 @@ use serde_json::Value;
 /// taken out of it, a `dequeue` with no `user` line of a prompt after it. Then nobody can tell.
 ///
 /// `since` is when the run began that got the message. What stood in the line before went with an earlier run, and says nothing about this
-/// message. The file itself has no sure mark of a new run, but these lines have a time. Without `since` they all count.
+/// message. (A message sent again under an id that is in the file already gets a `dequeue` and no second `user` line, so until the next run
+/// others get "can't tell". The engine doesn't do that: what is in the file has arrived.) The file itself has no sure mark of a new run, but these lines have a time. Without `since` they all count.
 pub fn arrived(text: &str, message: MessageId, since: Option<Millis>) -> Arrived {
     let id = message.to_string();
     let (mut waiting, mut taken_out, mut doubt) = (0usize, 0usize, text.trim().is_empty());

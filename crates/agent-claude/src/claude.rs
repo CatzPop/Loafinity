@@ -386,7 +386,7 @@ impl Claude {
             let errors = v["errors"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join("\n");
             let reason = [text(v, "result").unwrap_or(""), &errors, why, text(v, "subtype").unwrap_or("")].into_iter().find(|t| !t.trim().is_empty()).unwrap_or("Claude didn't say why").to_string();
             let why = match (why, v["api_error_status"].as_u64()) {
-                // (`blocking_limit` is no limit of the account: the chat itself is full.)
+                // (`blocking_limit` is most likely the chat being full, not the account. The types don't say, so it is not told as a limit.)
                 ("five_hour_line_reached", _) | (_, Some(429)) => FailWhy::Limit,
                 (_, Some(401)) => FailWhy::SignIn,
                 _ => self.fault.unwrap_or_default(),

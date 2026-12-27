@@ -19,7 +19,8 @@
 //! - Folders are refused in a running chat: start the agent again.
 //!
 //! What the lines look like was seen live with 2.1.354 (`docs/agents.md`). What was not seen there comes from the types of Anthropic's
-//! Agent SDK 0.3.358: questions, "send now", changing effort and permissions, background work, subagents.
+//! Agent SDK 0.3.358: questions, "send now", changing effort and permissions, background work, subagents and
+//! helpers of theirs. Also not seen: the same message sent again in the same run after Claude dropped it (after a resume it was run again).
 
 mod claude;
 mod history;

@@ -35,7 +35,7 @@ Grok chats on Grok 4.7.
 - **The history file.** A message that started a turn is a `user` line with our id as `uuid`. One that joined a running turn is an
   `attachment` with our id as `source_uuid`, and then a `queue-operation` / `remove` with our id as `commandUuid`. Every message first
   gives an `enqueue`, without an id; `dequeue` has none either, and the `user` line came 28 ms after it. So a crash while a message waits
-  leaves an `enqueue` that is never closed. No line always marks a new run: `derived-from` stood at each start in our tests, but it
+  leaves an `enqueue` that is never closed. The same message sent again under an `uuid` that is there already gets no second `user` line. No line always marks a new run: `derived-from` stood at each start in our tests, but it
   names the Claude chat that started this one, so a normal start may not have it. The times of the `queue-operation` lines do tell the runs apart.
 - **The same message sent again with the same `uuid` was run again.** Claude doesn't stop doubles. But the engine can: look for the
   `uuid` in the history before sending again.
