@@ -23,5 +23,7 @@ fn main() -> anyhow::Result<()> {
     let programs = std::env::current_exe()?.with_file_name("examples");
     let report = loaf_trial::run(&programs, (0..c.times).flat_map(|_| c.from..c.from + c.runs).collect(), c.jobs);
     println!("{report}");
-    std::process::exit(i32::from(!report.failed.is_empty()));
+    let missing = if c.runs * c.times >= 500 { report.missing() } else { vec![] };
+    if !missing.is_empty() { println!("never came up: {missing:?}"); }
+    std::process::exit(i32::from(!(report.failed.is_empty() && missing.is_empty())));
 }
