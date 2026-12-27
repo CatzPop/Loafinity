@@ -21,9 +21,15 @@ impl Write for LogFile {
     /// Called with whole lines.
     fn write(&mut self, line: &[u8]) -> io::Result<usize> {
         if self.len > self.big {
-            // When it can't be done now, because another program holds the file, it goes on in the old one, and is tried again only after as much again.
+            // Asked of the file itself: another engine, that takes over or ends again, may have put it aside just now.
+            let big = std::fs::metadata(&self.path).is_ok_and(|m| m.len() > self.big);
+            let stays = big && std::fs::rename(&self.path, self.path.with_extension("old.log")).is_err();
+            // What can't be done now, because another program holds the file, is tried again only after as much again.
             self.len = 0;
-            if std::fs::rename(&self.path, self.path.with_extension("old.log")).is_ok() && let Ok(new) = add_to(&self.path) { self.file = new; }
+            if let Ok(new) = add_to(&self.path) {
+                if !stays { self.len = new.metadata().map_or(0, |m| m.len()); }
+                self.file = new;
+            }
         }
         let n = self.file.write(line)?;
         self.len += n as u64;
@@ -49,5 +55,29 @@ mod tests {
         let all = std::fs::read_to_string(&old).unwrap() + &std::fs::read_to_string(&path).unwrap();
         let first: usize = all.lines().next().unwrap().strip_prefix("line ").unwrap().parse().unwrap();
         assert!(first < 995 && all.lines().eq((first..1000).map(|i| format!("line {i}"))), "{all}");
+    }
+
+    #[test]
+    fn two_engines_do_not_throw_away_what_was_just_put_aside() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, old) = (dir.path().join("engine.log"), dir.path().join("engine.old.log"));
+        let mut first = LogFile::up_to(path.clone(), 100).unwrap();
+        first.write_all("x".repeat(200).as_bytes()).unwrap();
+        let mut second = LogFile::up_to(path.clone(), 100).unwrap();
+        second.write_all(b"second\n").unwrap();
+        first.write_all(b"first\n").unwrap();
+        assert_eq!((std::fs::read_to_string(&old).unwrap().len(), std::fs::read_to_string(&path).unwrap().as_str()), (200, "second\nfirst\n"));
+    }
+
+    /// It was put aside, and a new one couldn't be made at once.
+    #[test]
+    fn a_log_that_is_gone_is_made_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("engine.log");
+        let mut log = LogFile::up_to(path.clone(), 100).unwrap();
+        log.write_all("x".repeat(200).as_bytes()).unwrap();
+        std::fs::rename(&path, dir.path().join("engine.old.log")).unwrap();
+        log.write_all(b"new\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new\n");
     }
 }

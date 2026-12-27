@@ -104,6 +104,8 @@ pub(crate) struct Run {
     resting: bool,
     /// It is being ended together with all others. No next one is started for it, whatever waits.
     pub quitting: bool,
+    /// Its keeper was told to end it, maybe over a connection that is lost now.
+    told_to_end: bool,
     pub ended: bool,
     pub abilities: Option<Abilities>,
     /// Something changed that may let a line go out.
@@ -129,14 +131,14 @@ impl Run {
         let start = Start { program, spec: KeeperSpec { run: spec.run, chat, launch: plugin.launch(), log, pipe }, file, fresh: saved == 0 };
         Self {
             chat, agent, talk, spec, start, plugin, link: 0, to: None, goal: None, open: false, lost: 0, at: 0, saved, shown: saved, ready: Readiness::No, was_ready: false, history_has: (HashSet::new(), false), looked_back: false, given_up: false, undelivered: vec![], passed_on: HashSet::new(), not_back: HashSet::new(), on_way: HashSet::new(), taken: HashSet::new(),
-            again: None, orders: vec![], answering: vec![], answered: vec![], resuming: vec![], closing: vec![], deleting: vec![], restarting: vec![], unanswered: vec![], fewer_unanswered: false, unread: false, had: vec![], records: vec![], extra: vec![], order: vec![], unfinished: vec![], tools: HashSet::new(), undone: None, goes_on: None, last: 0, resting: false, quitting: false, ended: false, abilities: None, stir: false, timer: false,
+            again: None, orders: vec![], answering: vec![], answered: vec![], resuming: vec![], closing: vec![], deleting: vec![], restarting: vec![], unanswered: vec![], fewer_unanswered: false, unread: false, had: vec![], records: vec![], extra: vec![], order: vec![], unfinished: vec![], tools: HashSet::new(), undone: None, goes_on: None, last: 0, resting: false, quitting: false, told_to_end: false, ended: false, abilities: None, stir: false, timer: false,
         }
     }
 
     /// The same run from the start of its log, because something of it couldn't be saved. `saved`: up to there it is.
     fn anew(self, saved: u64) -> Self {
         let new = Self::new(self.chat, (self.agent, self.talk), self.spec, self.start.spec.log, self.start.spec.pipe, self.start.program, saved);
-        Self { shown: self.shown.max(saved), undelivered: self.undelivered, orders: self.orders.into_iter().map(|(c, o, _)| (c, o, None)).collect(), closing: self.closing, deleting: self.deleting, restarting: self.restarting, had: self.had, answering: self.answering, answered: self.answered, resuming: self.resuming, unanswered: self.unanswered, fewer_unanswered: self.fewer_unanswered, given_up: self.given_up, resting: self.resting, quitting: self.quitting, ..new }
+        Self { shown: self.shown.max(saved), undelivered: self.undelivered, orders: self.orders.into_iter().map(|(c, o, _)| (c, o, None)).collect(), closing: self.closing, deleting: self.deleting, restarting: self.restarting, had: self.had, answering: self.answering, answered: self.answered, resuming: self.resuming, unanswered: self.unanswered, fewer_unanswered: self.fewer_unanswered, given_up: self.given_up, resting: self.resting, quitting: self.quitting, told_to_end: self.told_to_end, ..new }
     }
 
     /// The plug-in isn't yet where the screens are, so what is being written now isn't known.
@@ -166,7 +168,7 @@ impl Run {
         Next::Nothing
     }
 
-    fn end(&self) { if let Some(to) = &self.to { to.send(ToKeeper::End { wait_ms: END_WITHIN_MS }).ok(); } }
+    fn end(&mut self) { if let Some(to) = &self.to { to.send(ToKeeper::End { wait_ms: END_WITHIN_MS }).ok(); self.told_to_end = true; } }
     fn cut(&mut self) { (self.to, self.goal, self.open) = (None, None, false); }
 
     fn try_open(&mut self) {
@@ -412,9 +414,9 @@ impl Run {
     pub fn quit(&mut self) { self.end_once(); self.quitting = true; }
     /// The engine doesn't quit after all. A keeper that was told to end its agent can't be told otherwise: then it is as with an idle one, and
     /// the next message starts the next. One that wasn't goes on.
-    pub fn stay(&mut self) { if self.quitting { (self.quitting, self.resting, self.stir) = (false, self.resting || self.to.is_some(), true); } }
+    pub fn stay(&mut self) { if self.quitting { (self.quitting, self.resting, self.stir) = (false, self.resting || self.told_to_end, true); } }
     pub fn restart(&mut self, command: CommandId, setting: Setting) { self.end_once(); self.restarting.push((command, setting)); }
-    fn end_once(&self) { if !self.ending() { self.end(); } }
+    fn end_once(&mut self) { if !self.ending() { self.end(); } }
     /// It is new, so nothing was sent to it before.
     pub fn nothing_sent(mut self) -> Self { self.again = Some(VecDeque::new()); self }
 }
@@ -801,6 +803,8 @@ mod tests {
             let (to, mut keeper) = tokio::sync::mpsc::unbounded_channel();
             if told { r.hear(Says::Up(to.clone())); }
             r.quit();
+            // Lost, as by one that can't be ended.
+            r.cut();
             r.stay();
             assert!(!r.ending_for_somebody() && r.resting() == told);
             if !told { r.hear(Says::Up(to)); }
