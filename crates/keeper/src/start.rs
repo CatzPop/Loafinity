@@ -68,7 +68,7 @@ fn launch(program: &Path, spec: &Path, together: Option<&Together>, more: u32) -
     line.push(spec);
     line.push("\"");
     // Without a space or a `"` in the name.
-    if let Some(t) = together { line.push(format!(" {} {}", t.name, t.memory)); }
+    if let Some(t) = together { line.push(format!(" {} {} {}", t.name, t.memory, t.engine)); }
     let mut line = wide(&line);
     // Not in a folder of the user, or that one couldn't be deleted.
     let home = program.parent().map(|p| wide(p.as_os_str()));

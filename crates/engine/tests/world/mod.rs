@@ -15,6 +15,38 @@ pub fn program(name: &str) -> PathBuf {
     p
 }
 
+pub fn is_outside() -> bool { std::env::args().any(|a| a == "outside") }
+/// Runs one test again as a child of the desktop, where an engine and its keepers are in no job, as for a user. `false`: this is that run. The same as in
+/// `crates/keeper/tests/keeper.rs`.
+pub fn again_outside_of_cargo(test: &str) -> bool {
+    use windows_sys::Win32::{Foundation::WAIT_OBJECT_0, System::Threading::*, UI::WindowsAndMessaging::{GetShellWindow, GetWindowThreadProcessId}};
+    if is_outside() { return false; }
+    let line = format!("\"{}\" --exact {test} --skip outside", std::env::current_exe().unwrap().display());
+    let mut line: Vec<u16> = line.encode_utf16().chain([0]).collect();
+    unsafe {
+        let mut pid = 0;
+        GetWindowThreadProcessId(GetShellWindow(), &mut pid);
+        let desktop = OpenProcess(PROCESS_CREATE_PROCESS, 0, pid);
+        assert!(!desktop.is_null(), "this test needs a desktop");
+        let mut size = 0;
+        InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &mut size);
+        let mut list = vec![0usize; size.div_ceil(size_of::<usize>())];
+        let mut start: STARTUPINFOEXW = std::mem::zeroed();
+        start.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+        start.lpAttributeList = list.as_mut_ptr().cast();
+        assert!(InitializeProcThreadAttributeList(start.lpAttributeList, 1, 0, &mut size) != 0);
+        assert!(UpdateProcThreadAttribute(start.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_PARENT_PROCESS as usize, (&raw const desktop).cast(), size_of_val(&desktop), std::ptr::null_mut(), std::ptr::null()) != 0);
+        let mut p: PROCESS_INFORMATION = std::mem::zeroed();
+        let done = CreateProcessW(std::ptr::null(), line.as_mut_ptr(), std::ptr::null(), std::ptr::null(), 0, NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT, std::ptr::null(), std::ptr::null(), &start.StartupInfo, &mut p);
+        assert!(done != 0, "{}", std::io::Error::last_os_error());
+        let mut code = 1;
+        if WaitForSingleObject(p.hProcess, 300_000) == WAIT_OBJECT_0 { GetExitCodeProcess(p.hProcess, &mut code); } else { TerminateProcess(p.hProcess, 1); }
+        for h in [p.hThread, p.hProcess, desktop] { CloseHandle(h); }
+        assert_eq!(code, 0, "it failed outside of cargo; to see why, start {} {test} from a terminal", std::env::current_exe().unwrap().display());
+    }
+    true
+}
+
 pub struct World { pub dir: tempfile::TempDir, /** Added to the environment of an engine that is started. */ pub env: Vec<(String, String)>, pipe: String, engine: Option<Child> }
 
 impl World {
@@ -22,7 +54,7 @@ impl World {
     pub fn new(talk: Talk, script: Value) -> Self { let mut w = Self::asleep(talk, script); w.start_engine(); w }
     /// The engine isn't started yet, so the history can be prepared.
     pub fn asleep(talk: Talk, script: Value) -> Self {
-        loaf_keeper::hold_all_for_a_test();
+        if !is_outside() { loaf_keeper::hold_all_for_a_test(); }
         let dir = tempfile::tempdir().unwrap();
         for d in ["data", "agent", "shop"] { std::fs::create_dir(dir.path().join(d)).unwrap(); }
         let script_file = dir.path().join("script.json");

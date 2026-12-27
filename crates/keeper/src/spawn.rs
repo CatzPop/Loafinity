@@ -4,7 +4,7 @@
 use crate::job::ok;
 use std::{
     collections::BTreeMap, env, ffi::{OsStr, OsString}, fs::File, io, mem::{size_of, size_of_val, zeroed}, os::windows::{ffi::{OsStrExt, OsStringExt}, io::{AsRawHandle, FromRawHandle, OwnedHandle}},
-    path::Path, ptr::{null, null_mut},
+    path::{Path, absolute}, ptr::{null, null_mut},
 };
 use windows_sys::Win32::{
     Foundation::{HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation, WAIT_OBJECT_0},
@@ -41,8 +41,8 @@ pub(crate) fn is_script(file: &Path) -> bool { file.extension().is_some_and(|e| 
 
 impl Program<'_> {
     pub fn start(&self, jobs: &[HANDLE]) -> io::Result<(Agent, Lines)> {
-        let (program, mut line) = if is_script(self.file) { (system_folder()?.join("cmd.exe").into_os_string(), for_script(self.file, self.args)?) } else { (self.file.into(), for_program(self.file, self.args)) };
-        let (program, cwd, env) = (wide(&program)?, wide(self.cwd.as_os_str())?, environment(&self.env)?);
+        let (program, mut line) = if is_script(self.file) { (system_folder()?.join("cmd.exe").into_os_string(), for_script(self.file, self.args)?) } else { (long(self.file), for_program(self.file, self.args)) };
+        let (program, cwd, env) = (wide(&program)?, wide(&plain(self.cwd))?, environment(&self.env)?);
         no_zero(&line)?;
         line.push(0);
         let ((its_in, our_in), (our_out, its_out), (our_err, its_err)) = (pipe()?, pipe()?, pipe()?);
@@ -109,6 +109,23 @@ fn wide(s: &OsStr) -> io::Result<Vec<u16>> {
     Ok(w)
 }
 
+/// Without the `\\?\` that some programs put before a path: no folder to work in may have it, and `cmd` doesn't know it. As it is where that would name
+/// something else.
+fn plain(path: &Path) -> OsString {
+    let text = path.to_string_lossy();
+    let short = match text.strip_prefix(r"\\?\UNC\") { Some(p) => format!(r"\\{p}"), None => text.strip_prefix(r"\\?\").unwrap_or_default().into() };
+    if Path::new(&short).is_absolute() && absolute(&short).is_ok_and(|p| p.as_os_str() == OsStr::new(&short)) { short.into() } else { path.into() }
+}
+/// Windows starts a program with a long path only with the `\\?\`.
+fn long(path: &Path) -> OsString {
+    let text = path.to_string_lossy();
+    if path.as_os_str().encode_wide().count() < 248 || text.starts_with(r"\\?\") { return path.into(); }
+    let Ok(full) = absolute(path) else { return path.into() };
+    let mut out = OsString::from(r"\\?\");
+    match full.to_string_lossy().strip_prefix(r"\\") { Some(server) => { out.push(r"UNC\"); out.push(server); } None => out.push(full) }
+    out
+}
+
 /// Windows takes `Path` and `PATH` for the same, and wants them in order.
 fn environment(more: &BTreeMap<String, String>) -> io::Result<Vec<u16>> {
     let mut all: BTreeMap<OsString, (OsString, OsString)> = env::vars_os().map(|(n, v)| (n.to_ascii_uppercase(), (n, v))).collect();
@@ -139,11 +156,8 @@ fn for_program(file: &Path, args: &[String]) -> Vec<u16> {
 
 /// A script is read by `cmd`, which takes many characters for orders.
 fn for_script(file: &Path, args: &[String]) -> io::Result<Vec<u16>> {
-    // `cmd` knows no `\\?\`.
-    let path = file.to_string_lossy();
-    let short = path.strip_prefix(r"\\?\").filter(|p| p.as_bytes().get(1) == Some(&b':')).map(OsStr::new);
     let mut line = OsString::from("cmd.exe /e:ON /v:OFF /d /c \"\"");
-    line.push(short.unwrap_or(file.as_os_str()));
+    line.push(plain(file));
     line.push("\"");
     for a in args {
         // It would end there.
@@ -167,4 +181,16 @@ fn quoted(arg: &str, quote: bool, before: impl Fn(char, usize) -> String) -> Str
     }
     if quote { out += &"\\".repeat(behind); out.push('"'); }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paths_as_windows_wants_them() {
+        for (path, is) in [(r"\\?\C:\a b", r"C:\a b"), (r"\\?\UNC\server\share\a", r"\\server\share\a"), (r"C:\a", r"C:\a"), (r"\\?\C:\a.", r"\\?\C:\a."), (r"\\?\pipe\a", r"\\?\pipe\a")] { assert_eq!(plain(path.as_ref()), is); }
+        let deep = "x".repeat(250);
+        for (path, is) in [(r"C:\a".to_string(), r"C:\a".to_string()), (format!(r"C:\{deep}"), format!(r"\\?\C:\{deep}")), (format!(r"\\s\a\{deep}"), format!(r"\\?\UNC\s\a\{deep}")), (format!(r"\\?\C:\{deep}"), format!(r"\\?\C:\{deep}"))] { assert_eq!(long(path.as_ref()), *is); }
+    }
 }

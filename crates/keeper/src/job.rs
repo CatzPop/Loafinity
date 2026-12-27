@@ -19,19 +19,19 @@ use windows_sys::Win32::{
 
 /// What all agents of an engine share, also after it was started again: the job goes on as long as one of its keepers does.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Together { pub name: String, /** In bytes, all of them together. The newest keeper's counts. */ pub memory: u64 }
+pub struct Together { pub name: String, /** In bytes, all of them together. The newest keeper's counts. */ pub memory: u64, /** Its process. */ pub engine: u32 }
 
 impl Together {
-    /// For the engine that keeps its history in `data`. Another folder, another job.
+    /// For this program, an engine that keeps its history in `data`. Another folder, another job.
     pub fn new(data: &Path, memory: u64) -> Self {
         // However it is written. The sum is written out here, because another version of the engine must come to the same name: Rust's own may change.
         let data = fs::canonicalize(data).unwrap_or_else(|_| data.into()).to_string_lossy().to_lowercase();
         let sum = data.bytes().fold(0xcbf2_9ce4_8422_2325, |h: u64, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3));
-        Self { name: format!("loaf-agents-{sum:016x}"), memory }
+        Self { name: format!("loaf-agents-{sum:016x}"), memory, engine: std::process::id() }
     }
     /// The job's name. `held`: the keeper is in a job itself. The first one of these puts the shared job inside of that, for good, and whoever joins it
-    /// would end with that job. So the free ones stay among themselves.
-    pub fn job(&self, held: bool) -> String { format!("{}{}", self.name, if held { "-held" } else { "" }) }
+    /// would end with that job. So the free ones stay among themselves, and so do the held ones of each engine: only those are in the same jobs for sure.
+    pub fn job(&self, held: bool) -> String { if held { format!("{}-{}", self.name, self.engine) } else { self.name.clone() } }
 }
 
 /// Three quarters of the PC's memory, and at least 4 GB.

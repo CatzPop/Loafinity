@@ -67,6 +67,7 @@ fn agents(w: &World) -> Vec<u32> {
 
 #[test]
 fn agents_from_before_and_after_a_restart_share_one_limit() {
+    if again_outside_of_cargo("agents_from_before_and_after_a_restart_share_one_limit") { return; }
     for talk in BOTH {
         let mut w = World::asleep(talk, json!({}));
         w.env.push(("LOAF_MEMORY".into(), "4000".into()));
@@ -79,8 +80,8 @@ fn agents_from_before_and_after_a_restart_share_one_limit() {
         w.at_rest(&second);
         let pids = agents(&w);
         assert_eq!(pids.len(), 2);
-        // The size isn't part of the name. A test holds its keepers in a job.
-        let name: Vec<u16> = Together::new(&w.dir.path().join("data"), 0).job(true).encode_utf16().chain([0]).collect();
+        // The size isn't part of the name.
+        let name: Vec<u16> = Together::new(&w.dir.path().join("data"), 0).job(false).encode_utf16().chain([0]).collect();
         unsafe {
             let job = OpenJobObjectW(4, 0, name.as_ptr());
             assert!(!job.is_null(), "there is no such job");

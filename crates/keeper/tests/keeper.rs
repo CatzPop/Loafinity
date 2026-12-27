@@ -91,7 +91,7 @@ fn played_part() {
             // Not before the test has put it where it belongs.
             lines().next();
             let _inner = env::var("JOBS").is_ok().then(|| { let j = Job::new(JOB_OBJECT_LIMIT_BREAKAWAY_OK); assert!(unsafe { AssignProcessToJobObject(j.0, GetCurrentProcess()) } != 0); j });
-            let together = Together { name: var("TOGETHER"), memory: 1 << 30 };
+            let together = Together { name: var("TOGETHER"), memory: 1 << 30, engine: std::process::id() };
             let s = Program { path: var("KEEPER").into(), together: Some(together) }.start(var("SPEC").as_ref()).unwrap();
             fs::write(var("OUT"), format!("{} {}", s.pid, s.free)).unwrap();
             match var("THEN").as_str() {
@@ -403,7 +403,7 @@ async fn a_free_chat_does_not_end_with_one_that_is_not() {
         r.read().await.line("").await;
         assert!(is_in(&r.agent(), &t.job(false)) && !is_in(r.keeper(), &t.job(false)));
     }
-    assert!(is_in(&held.agent(), &t.job(true)));
+    assert!(is_in(&held.agent(), &Together { engine: terminal.id(), ..t }.job(true)));
     let agent = held.agent();
     drop(outer);
     assert!(held.is_gone() && agent.is_gone());
@@ -415,6 +415,24 @@ async fn a_free_chat_does_not_end_with_one_that_is_not() {
     let mut line = second.read().await;
     line.deliver("a", "still there").await;
     assert_eq!(line.line("got").await, "got still there");
+}
+
+/// One was started from a terminal inside of another, the second from the outer one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chat_ends_only_with_what_it_was_started_from() {
+    let (mut first, mut second) = (prepare("echo"), prepare("echo"));
+    let (t, outer, inner) = (Together::new(first.dir.path(), 1 << 30), Job::new(0), Job::new(0));
+    let mut terminals = [&first, &second].map(|r| r.terminal(&t).spawn().unwrap());
+    for c in &terminals { outer.take(c); }
+    inner.take(&terminals[0]);
+    for (r, c) in [&mut first, &mut second].into_iter().zip(&mut terminals) { r.go(c); r.read().await.line("").await; }
+    let mut line = second.read().await;
+    drop(inner);
+    assert!(first.is_gone());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    line.deliver("a", "still there").await;
+    assert_eq!(line.line("got").await, "got still there");
+    for mut c in terminals { c.kill().ok(); c.wait().unwrap(); }
 }
 
 /// Whether it is in the job with this name.
@@ -483,12 +501,21 @@ async fn an_agent_gets_what_it_is_started_with() {
         l.env.0.extend([("LOAF_Test".into(), "ä=1 ".into()), ("userDOMAIN".into(), "mine".into())]);
         l.cwd = run.dir.path().join("Zoë's folder");
         fs::create_dir(&l.cwd).unwrap();
+        let cwd = l.cwd.clone();
+        // This way of writing it is no folder to work in.
+        l.cwd = fs::canonicalize(&cwd).unwrap();
+        assert!(l.cwd.to_str().unwrap().starts_with(r"\\?\"));
         if script {
             let file = run.dir.path().join("a script & more.cmd");
             fs::write(&file, format!("@\"{}\" %*", l.program.display())).unwrap();
-            l.program = file;
+            l.program = fs::canonicalize(file).unwrap();
+        } else {
+            // Longer than Windows takes without further ado.
+            let deep = run.dir.path().join("d".repeat(120)).join("e".repeat(120));
+            fs::create_dir_all(&deep).unwrap();
+            fs::copy(&l.program, deep.join("agent.exe")).unwrap();
+            l.program = deep.join("agent.exe");
         }
-        let cwd = run.spec.launch.cwd.clone();
         let run = run.start();
         let mut l = run.read().await;
         for a in args { assert_eq!(l.line("arg").await, format!("arg {a:?}"), "script: {script}"); }
