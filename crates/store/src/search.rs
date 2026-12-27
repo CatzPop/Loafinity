@@ -1,0 +1,71 @@
+//! Search in what was said: the user's messages, the agent's text, and its questions. Not in thinking or in what tools print: that would
+//! bury the finds. (The titles of the chats are in the list already.)
+
+use crate::{Result, Store, events};
+use loaf_core::{command::Hit, event::*, ids::*};
+
+/// How much text around a find is shown, in letters.
+const BEFORE: usize = 60;
+const SHOWN: usize = 240;
+
+/// What of an event can be found.
+pub(crate) fn said(e: &EventBody) -> Option<String> {
+    match e {
+        EventBody::MessageAdded { text, .. } | EventBody::Text { text, .. } => Some(text.clone()),
+        EventBody::Asked { ask: Ask { what: AskWhat::Questions { questions }, .. } } => Some(questions.iter().map(|q| q.text.as_str()).collect::<Vec<_>>().join("\n")),
+        _ => None,
+    }.filter(|t| !t.trim().is_empty())
+}
+
+pub(crate) fn chat_word(chat: ChatId) -> String { chat.0.simple().to_string() }
+
+impl Store {
+    /// The newest texts that have all these words, or words that begin with them. Capitals and accents don't matter.
+    pub fn search(&self, text: &str, chat: Option<ChatId>, limit: u32) -> Result<Vec<Hit>> {
+        let words: Vec<String> = text.split_whitespace().filter(|w| w.chars().any(char::is_alphanumeric)).map(|w| w.replace('\0', "")).collect();
+        if words.is_empty() { return Ok(vec![]); }
+        // In quotes nothing in a word has a meaning of its own. The star: it may go on. Not after a single letter, half of all words would do.
+        let mut find = format!("said : ({})", words.iter().map(|w| format!("\"{}\"{}", w.replace('"', "\"\""), if w.chars().count() > 1 { " *" } else { "" })).collect::<Vec<_>>().join(" AND "));
+        if let Some(chat) = chat { find += &format!(" AND chat : \"{}\"", chat_word(chat)); }
+        self.look(|c| {
+            let mut ask = c.prepare_cached(&format!("SELECT {} JOIN (SELECT rowid AS at_pos FROM words WHERE words MATCH ? ORDER BY rowid DESC LIMIT ?) ON at_pos = e.pos ORDER BY e.pos DESC", events::EVENT))?;
+            let mut rows = ask.query((&find, limit))?;
+            let mut hits = Vec::new();
+            while let Some(r) = rows.next()? {
+                let (e, _) = events::event(r)?;
+                hits.push(Hit { chat: e.chat, seq: e.seq, at: e.at, text: around(&said(&e.body).unwrap_or_default(), &words) });
+            }
+            Ok(hits)
+        })
+    }
+}
+
+/// The text around the first find, on one line. The beginning when it isn't found here, which happens with accents.
+fn around(text: &str, words: &[String]) -> String {
+    let chars: Vec<char> = text.chars().map(|c| if c.is_whitespace() || c.is_control() { ' ' } else { c }).collect();
+    let small = |c: char| c.to_lowercase().next().unwrap_or(c);
+    let words: Vec<Vec<char>> = words.iter().map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()).chars().map(small).collect()).collect();
+    let starts = |i: usize| i == 0 || !chars[i - 1].is_alphanumeric();
+    let found = (0..chars.len()).find(|&i| starts(i) && words.iter().any(|w| chars.len() - i >= w.len() && w.iter().zip(&chars[i..]).all(|(a, b)| *a == small(*b)))).unwrap_or(0);
+    let from = found.saturating_sub(BEFORE);
+    let to = (from + SHOWN).min(chars.len());
+    let middle: String = chars[from..to].iter().collect();
+    format!("{}{}{}", if from > 0 { "…" } else { "" }, middle.split_whitespace().collect::<Vec<_>>().join(" "), if to < chars.len() { "…" } else { "" })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_text_around_a_find() {
+        let words = |w: &str| vec![w.to_string()];
+        assert_eq!(around("a short\ntext", &words("text")), "a short text");
+        let long = format!("{}The Needle is here {}", "hay ".repeat(100), "hay ".repeat(100));
+        let shown = around(&long, &words("\"needle\""));
+        assert!(shown.starts_with('…') && shown.ends_with('…') && shown.contains("The Needle is here"), "{shown}");
+        assert!(around(&long, &words("nothere")).starts_with("hay"));
+        // The part "eed" is in it, but no word begins with it.
+        assert!(around(&long, &words("eed")).starts_with("hay"));
+    }
+}

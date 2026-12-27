@@ -1,0 +1,262 @@
+//! Opening: look first, change later. Nothing is written to a file before it is known to be ours, whole, and not newer than this app.
+
+use crate::{Error, Result, Store, line};
+use rusqlite::{Connection, ErrorCode, OpenFlags, Transaction, TransactionBehavior, backup::Backup, config::DbConfig};
+use std::{cell::Cell, ffi::OsString, fs::{self, File, TryLockError}, io::{self, Read}, path::{Path, PathBuf}, time::{Duration, Instant}};
+
+/// Brings the tables from one version to the next.
+pub(crate) type Step = fn(&Connection) -> Result<()>;
+
+/// Step 0 makes version 1, step 1 makes version 2 of it, and so on. Only ever add to the end. Also add a (maybe empty) step when a type of
+/// `loaf-core` changes so that an older app can't read what a newer one saved: the number is what makes the older app refuse the file.
+pub(crate) const STEPS: &[Step] = &[|c| Ok(c.execute_batch(include_str!("schema.sql"))?)];
+
+/// "Loaf", in the file's header.
+const OURS: i32 = 0x4C6F_6166;
+
+/// How long the whole file is looked through at the start: about half a GB. Damage further on shows when that part is read, and from then on
+/// nothing is written any more.
+const PATIENCE: Duration = Duration::from_secs(3);
+
+pub(crate) fn open(file: &Path, steps: &[Step]) -> Result<Store> {
+    if let Some(folder) = file.parent() { fs::create_dir_all(folder)?; }
+    let lock = lock(file)?;
+    if !file.try_exists()? { make(file, steps)?; }
+    let conn = check(file, steps.len() as i64, PATIENCE)?;
+    let version = version(&conn)?;
+    if version < steps.len() as i64 {
+        copy(&conn, file, version)?;
+        change(&conn, steps, version)?;
+    }
+    // Now it is ours to write.
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)?;
+    conn.pragma_update(None, "foreign_keys", true)?;
+    // A saved message must also survive a power cut, so Windows is told to really write it.
+    conn.pragma_update(None, "synchronous", "FULL")?;
+    conn.pragma_update(None, "journal_size_limit", 64 << 20)?;
+    let mode: String = conn.pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get(0))?;
+    if mode != "wal" { return Err(Error::Refused(format!("the history file can't be used here (journal mode {mode})"))); }
+    conn.set_prepared_statement_cache_capacity(64);
+    let mut store = Store { conn, file: file.into(), broken: Cell::new(false), _lock: lock };
+    line::renew(&mut store)?;
+    Ok(store)
+}
+
+fn beside(file: &Path, end: &str) -> PathBuf {
+    let mut name: OsString = file.into();
+    name.push(end);
+    name.into()
+}
+
+/// A second engine would read on from the same place, so only one may have the file.
+fn lock(file: &Path) -> Result<File> {
+    let lock = File::options().create(true).truncate(false).write(true).open(beside(file, ".lock"))?;
+    for _ in 0..40 {
+        match lock.try_lock() {
+            Ok(()) => return Ok(lock),
+            // Windows may take a moment to let go of what a dead engine held.
+            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(25)),
+            Err(TryLockError::Error(e)) => return Err(e.into()),
+        }
+    }
+    Err(Error::InUse)
+}
+
+/// Made under another name first, so a file with the real name is always whole. That is why an empty one means damage.
+fn make(file: &Path, steps: &[Step]) -> Result<()> {
+    let wal = beside(file, "-wal");
+    if wal.try_exists()? && fs::metadata(&wal)?.len() > 0 {
+        return Err(Error::Damaged(format!("{} is gone, but the last changes to it are still in {}", file.display(), wal.display())));
+    }
+    let new = fresh(file, ".new")?;
+    let conn = Connection::open(&new)?;
+    change(&conn, steps, 0)?;
+    conn.pragma_update_and_check(None, "journal_mode", "WAL", |_| Ok(()))?;
+    conn.close().map_err(|(_, e)| e)?;
+    Ok(fs::rename(new, file)?)
+}
+
+/// The name of a file to build something in; what an earlier try left there goes.
+fn fresh(file: &Path, end: &str) -> Result<PathBuf> {
+    let new = beside(file, end);
+    for f in [new.clone(), beside(&new, "-wal"), beside(&new, "-shm"), beside(&new, "-journal")] {
+        match fs::remove_file(f) { Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()), _ => {} }
+    }
+    Ok(new)
+}
+
+fn check(file: &Path, known: i64, patience: Duration) -> Result<Connection> {
+    let mut head = Vec::new();
+    File::open(file)?.take(100).read_to_end(&mut head)?;
+    if head.is_empty() { return Err(Error::Damaged("it is empty".into())); }
+    if head.len() < 100 || !head.starts_with(b"SQLite format 3\0") { return Err(Error::Damaged("its beginning is not that of a database".into())); }
+
+    let mut conn = Connection::open_with_flags(file, OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+    // Else closing it again would already move the last changes of an earlier run into the file.
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+    conn.busy_timeout(Duration::from_secs(5))?;
+    let ours: i32 = conn.pragma_query_value(None, "application_id", |r| r.get(0))?;
+    if ours != OURS { return Err(Error::NotOurs); }
+    let version = version(&conn)?;
+    if version > known { return Err(Error::Newer { file: version, known }); }
+    if version < 1 { return Err(Error::Damaged("its version is missing".into())); }
+    let from = Instant::now();
+    conn.progress_handler(10_000, Some(move || from.elapsed() > patience))?;
+    let found = conn.query_row("PRAGMA quick_check(1)", [], |r| r.get::<_, String>(0));
+    conn.progress_handler(0, None::<fn() -> bool>)?;
+    match found {
+        Ok(found) if found == "ok" => {}
+        Ok(found) => return Err(Error::Damaged(found)),
+        Err(e) if e.sqlite_error_code() == Some(ErrorCode::OperationInterrupted) => tracing::info!(file = %file.display(), "too big to check all of it at the start"),
+        Err(e) => return Err(e.into()),
+    }
+    Ok(conn)
+}
+
+fn version(conn: &Connection) -> Result<i64> { Ok(conn.pragma_query_value(None, "user_version", |r| r.get(0))?) }
+
+/// The file as it is, beside it as `<file>.v<version>`. One from an earlier try is replaced only when the new copy is complete.
+fn copy(conn: &Connection, file: &Path, version: i64) -> Result<()> {
+    let new = fresh(file, ".copy")?;
+    let made = (|| {
+        let mut to = Connection::open(&new)?;
+        Backup::new(conn, &mut to)?.run_to_completion(4096, Duration::ZERO, None)?;
+        to.close().map_err(|(_, e)| e)?;
+        Ok(fs::rename(&new, beside(file, &format!(".v{version}")))?)
+    })();
+    // Half a copy on a full disk only makes things worse.
+    if made.is_err() { let _ = fresh(file, ".copy"); }
+    made
+}
+
+/// All steps and the new number at once, or nothing.
+fn change(conn: &Connection, steps: &[Step], from: i64) -> Result<()> {
+    // A step may have to build a table anew, and what points to it must not be deleted by that. Checked at the end instead.
+    conn.pragma_update(None, "foreign_keys", false)?;
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    for step in &steps[from as usize..] { step(&tx)?; }
+    if tx.prepare("PRAGMA foreign_key_check")?.exists([])? { return Err(Error::Refused("the change of the history file left loose ends, so it was undone".into())); }
+    tx.pragma_update(None, "application_id", OURS)?;
+    tx.pragma_update(None, "user_version", steps.len() as i64)?;
+    Ok(tx.commit()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{NewChat, Writer, full_disk};
+    use loaf_core::{event::EventBody, ids::*};
+    use std::collections::BTreeMap;
+
+    const TWO: &[Step] = &[STEPS[0], |c| Ok(c.execute_batch("ALTER TABLE projects ADD COLUMN colour TEXT NOT NULL DEFAULT 'none'; CREATE TABLE extra (x);")?)];
+    const BAD: &[Step] = &[STEPS[0], |c| Ok(c.execute_batch("CREATE TABLE extra (x); DELETE FROM events; INSERT INTO nowhere VALUES (1);")?)];
+    const LOOSE: &[Step] = &[STEPS[0], |c| Ok(c.execute_batch("DELETE FROM projects")?)];
+
+    fn fill(w: &Writer, text: &str) -> Result<ChatId> {
+        let chat = NewChat { id: ChatId::new(), project: w.project_for(Path::new(r"C:\work\demo"))?.id, agent: "fake".into(), at: 1 };
+        w.add_chat(&chat)?;
+        w.add_events(chat.id, 1, vec![EventBody::Unknown { line: text.repeat(3000) }, EventBody::Closed])?;
+        Ok(chat.id)
+    }
+    /// Without what only helps SQLite: an empty `-wal` is one it made just now.
+    fn files(dir: &Path) -> BTreeMap<String, Vec<u8>> {
+        fs::read_dir(dir).unwrap().map(|f| f.unwrap()).map(|f| (f.file_name().into_string().unwrap(), fs::read(f.path()).unwrap())).filter(|(name, _)| !name.ends_with("-shm") && !name.ends_with(".lock")).filter(|(name, held)| !(name.ends_with("-wal") && held.is_empty())).collect()
+    }
+    fn lines(s: &Store, c: ChatId) -> usize { s.history(c, None, 10).unwrap().0.len() }
+
+    /// A folder with a file of version 1, as an engine leaves it that was ended by force: the last changes are still beside it.
+    fn old() -> (tempfile::TempDir, PathBuf, ChatId) {
+        let (from, dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let file = from.path().join("l.db");
+        let mut s = open(&file, STEPS).unwrap();
+        let c = s.write(|w| fill(w, "hello")).unwrap();
+        for f in ["l.db", "l.db-wal"] { fs::copy(from.path().join(f), dir.path().join(f)).unwrap(); }
+        assert!(fs::metadata(dir.path().join("l.db-wal")).unwrap().len() > 0);
+        let file = dir.path().join("l.db");
+        (dir, file, c)
+    }
+
+    #[test]
+    fn a_copy_is_made_before_the_tables_change() {
+        let (dir, file, c) = old();
+        let s = open(&file, TWO).unwrap();
+        assert_eq!((lines(&s, c), version(&s.conn).unwrap()), (2, 2));
+        drop(s);
+        assert_eq!(files(dir.path()).into_keys().collect::<Vec<_>>(), ["l.db", "l.db.v1"]);
+        // The old app refuses the new file and leaves it alone, and can go on with the copy.
+        let before = files(dir.path());
+        assert!(matches!(open(&file, STEPS), Err(Error::Newer { file: 2, known: 1 })));
+        assert!(files(dir.path()) == before);
+        let copy = open(&beside(&file, ".v1"), STEPS).unwrap();
+        assert_eq!((lines(&copy, c), version(&copy.conn).unwrap()), (2, 1));
+        // No change, no copy.
+        drop(copy);
+        fs::remove_file(beside(&file, ".v1")).unwrap();
+        drop(open(&file, TWO).unwrap());
+        assert!(!files(dir.path()).contains_key("l.db.v1"));
+    }
+
+    #[test]
+    fn a_change_that_fails_leaves_the_old_file() {
+        for steps in [BAD, LOOSE] {
+            let (_dir, file, c) = old();
+            assert!(open(&file, steps).is_err());
+            let s = open(&file, STEPS).unwrap();
+            assert_eq!((lines(&s, c), version(&s.conn).unwrap()), (2, 1));
+            assert_eq!(s.projects().unwrap().len(), 1);
+        }
+    }
+
+    #[test]
+    fn a_full_disk_while_the_tables_change_leaves_the_old_file() {
+        let mut fails = 0;
+        for left in (0..).map(|i| i * 40_000) {
+            let (dir, file, c) = old();
+            let before = files(dir.path());
+            full_disk::after(Some(left));
+            let got = open(&file, TWO);
+            full_disk::after(None);
+            match got {
+                Ok(s) => { assert_eq!((lines(&s, c), version(&s.conn).unwrap()), (2, 2)); break; }
+                Err(e) => assert!(matches!(e, Error::DiskFull), "{left}: {e}"),
+            }
+            fails += 1;
+            // Nothing half is left behind; the copy is there only if it is whole.
+            let now = files(dir.path());
+            assert_eq!(now["l.db"], before["l.db"], "{left}");
+            assert!(now.keys().all(|k| ["l.db", "l.db-wal", "l.db.v1"].contains(&k.as_str())), "{left}: {:?}", now.keys());
+            if now.contains_key("l.db.v1") { assert_eq!(lines(&open(&beside(&file, ".v1"), STEPS).unwrap(), c), 2); }
+            assert_eq!(lines(&open(&file, STEPS).unwrap(), c), 2);
+        }
+        assert!(fails > 2, "only {fails}");
+    }
+
+    #[test]
+    fn a_file_too_big_to_check_at_once_is_opened_all_the_same() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("l.db");
+        let mut s = open(&file, STEPS).unwrap();
+        s.write(|w| { for i in 0..3000 { w.set_setting(&format!("key{i}"), &"x".repeat(500))?; } Ok(()) }).unwrap();
+        drop(s);
+        let from = Instant::now();
+        let conn = check(&file, 1, Duration::ZERO).unwrap();
+        assert!(from.elapsed() < Duration::from_secs(2));
+        // And it can be used as always.
+        assert_eq!(conn.query_row("SELECT count(*) FROM settings", [], |r| r.get::<_, i64>(0)).unwrap(), 3000);
+    }
+
+    #[test]
+    fn lines_are_made_again_when_their_rules_change() {
+        let (_dir, file, c) = old();
+        let mut s = open(&file, STEPS).unwrap();
+        let line = s.chat(c).unwrap().unwrap();
+        // One this app can't read is made from the events at once.
+        s.write(|w| w.run("UPDATE chats SET line = '{\"status\":1}'", [])).unwrap();
+        assert_eq!(s.chat(c).unwrap().unwrap(), line);
+        // One that can be read, but follows older rules, at the next start.
+        s.write(|w| { w.run("UPDATE chats SET line = ?", [serde_json::to_string(&line::Line::default()).unwrap()])?; w.run("UPDATE about SET value = 0", []) }).unwrap();
+        assert_ne!(s.chat(c).unwrap().unwrap(), line);
+        drop(s);
+        assert_eq!(open(&file, STEPS).unwrap().chat(c).unwrap().unwrap(), line);
+    }
+}

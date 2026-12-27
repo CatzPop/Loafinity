@@ -1,0 +1,188 @@
+//! Saving and reading events: the heart of it.
+
+use crate::{Error, Result, Store, Writer, line, n, search, u, word};
+use loaf_core::{Millis, event::*, ids::*};
+use rusqlite::{Connection, OptionalExtension, Row, params};
+use uuid::Uuid;
+
+/// Longer than this as JSON, and an event is kept apart and compressed.
+const BIG: usize = 8 << 10;
+/// A page of events ends early after about this much, so it always fits in one message to a screen. Unless a single event is bigger.
+const PAGE: usize = 16 << 20;
+
+/// What one record of a keeper's log led to.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FromRecord {
+    /// [`loaf_core::keeper::Record::pos`].
+    pub pos: u64,
+    pub at: Millis,
+    /// All of them, in order. May be none: then only the position is noted.
+    pub events: Vec<EventBody>,
+}
+
+/// From where to read on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum After {
+    /// [`Event::seq`]. 0 = from the start.
+    Seq(u64),
+    /// [`Event::pos`], for a screen that lost its connection.
+    Pos(u64),
+}
+
+impl Store {
+    /// The position of the last event there ever was.
+    pub fn last_pos(&self) -> Result<u64> {
+        self.look(|c| Ok(u(c.query_row("SELECT seq FROM sqlite_sequence WHERE name = 'events'", [], |r| r.get(0)).optional()?.unwrap_or(0))))
+    }
+
+    /// The next events of a chat, oldest first, at most `limit`. `true`: there are more.
+    pub fn events_after(&self, chat: ChatId, from: After, limit: u32) -> Result<(Vec<Event>, bool)> { self.look(|c| after(c, chat, from, limit)) }
+
+    /// The last events before `before_seq` (`None` = the end), oldest first, at most `limit`. `true`: there are older ones.
+    pub fn history(&self, chat: ChatId, before_seq: Option<u64>, limit: u32) -> Result<(Vec<Event>, bool)> {
+        self.look(|c| {
+            let (mut events, more) = page(c, "e.seq < ? ORDER BY e.seq DESC", chat, before_seq.map_or(i64::MAX, n), limit)?;
+            events.reverse();
+            Ok((events, more))
+        })
+    }
+}
+
+impl Writer<'_> {
+    /// Saves events that no line of an agent caused: what the user or the engine did.
+    pub fn add_events(&self, chat: ChatId, at: Millis, events: Vec<EventBody>) -> Result<Vec<Event>> {
+        self.whole(|| self.put(chat, events.into_iter().map(|e| (at, None, e)).collect()))
+    }
+
+    /// Saves what these records of a run's log led to, and "read up to here", in one step. Records that were saved before are skipped, so after a
+    /// restart the whole log can be played again. Gives back what is new, for the screens. A record without events may be left out.
+    pub fn add_records(&self, run: RunId, records: Vec<FromRecord>) -> Result<Vec<Event>> {
+        let (chat, before): (Uuid, i64) = self.conn().prepare_cached("SELECT chat, read_pos FROM runs WHERE id = ?")?
+            .query_row([run.0.as_bytes()], |r| Ok((uuid(r, 0)?, r.get(1)?))).optional()?.ok_or(Error::NotThere("run"))?;
+        let mut upto = u(before);
+        let mut new = Vec::new();
+        for r in records {
+            if r.pos <= upto { continue; }
+            upto = r.pos;
+            new.extend(r.events.into_iter().enumerate().map(|(part, e)| (r.at, Some(Origin { run, pos: r.pos, part: part as u32 }), e)));
+        }
+        if n(upto) == before { return Ok(vec![]); }
+        self.whole(|| {
+            self.run("UPDATE runs SET read_pos = ? WHERE id = ?", params![n(upto), run.0.as_bytes()])?;
+            self.put(ChatId(chat), new)
+        })
+    }
+
+    fn put(&self, chat: ChatId, new: Vec<(Millis, Option<Origin>, EventBody)>) -> Result<Vec<Event>> {
+        let c = self.conn();
+        let (mut seq, line, agent, project): (i64, String, String, Uuid) = c.prepare_cached("SELECT last_seq, line, agent, project FROM chats WHERE id = ?")?
+            .query_row([chat.0.as_bytes()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, uuid(r, 3)?))).optional()?.ok_or(Error::NotThere("chat"))?;
+        if new.is_empty() { return Ok(vec![]); }
+        let mut line = line::read(c, chat, &line)?;
+        let id = chat.0.as_bytes();
+        let mut saved = Vec::with_capacity(new.len());
+        let mut changed = 0;
+        for (at, origin, body) in new {
+            seq += 1;
+            let json = serde_json::to_string(&body)?;
+            let big = json.len() > BIG;
+            self.run("INSERT INTO events (chat, seq, at, run, record, part, body) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                params![id, seq, n(at), origin.map(|o| *o.run.0.as_bytes()), origin.map(|o| n(o.pos)), origin.map(|o| o.part), (!big).then_some(&json)])?;
+            let pos = c.last_insert_rowid();
+            if big { self.run("INSERT INTO big VALUES (?, ?)", params![pos, zstd::encode_all(json.as_bytes(), 3)?])?; }
+            if let Some(text) = search::said(&body) {
+                self.run("INSERT INTO words (rowid, chat, said) VALUES (?, ?, ?)", params![pos, search::chat_word(chat), text])?;
+            }
+            self.note(chat, &agent, project, pos, at, &body)?;
+            line.apply(&body);
+            changed = changed.max(at);
+            saved.push(Event { pos: u(pos), chat, seq: u(seq), at, origin, body });
+        }
+        self.run("UPDATE chats SET last_seq = ?, line = ?, changed = max(changed, ?) WHERE id = ?", params![seq, serde_json::to_string(&line)?, n(changed), id])?;
+        Ok(saved)
+    }
+
+    /// Keeps the tables beside the events up to date. Nothing in here may fail because of what an agent said: its line could then never be
+    /// saved, and the chat would be stuck.
+    fn note(&self, chat: ChatId, agent: &str, project: Uuid, pos: i64, at: Millis, body: &EventBody) -> Result<()> {
+        use EventBody as E;
+        let id = chat.0.as_bytes();
+        match body {
+            E::MessageAdded { message, attachments, .. } => {
+                self.run("INSERT INTO messages VALUES (?, ?, ?, ?, 'soon') ON CONFLICT DO NOTHING", params![message.0.as_bytes(), id, pos, word(&MessageState::Waiting)?])?;
+                for a in attachments {
+                    let Attachment::Image { name, .. } = a else { continue };
+                    self.run("INSERT OR IGNORE INTO image_uses SELECT name, ? FROM images WHERE name = ?", params![id, name])?;
+                }
+            }
+            E::MessageMoved { message, state } => { self.run("UPDATE messages SET state = ? WHERE id = ? AND chat = ?", params![word(state)?, message.0.as_bytes(), id])?; }
+            E::Asked { ask } => {
+                self.run("INSERT INTO asks (chat, id, state, ask) VALUES (?, ?, 'open', ?) ON CONFLICT DO UPDATE SET state = 'open', ask = excluded.ask, answer = NULL",
+                    params![id, ask.id.0, serde_json::to_string(ask)?])?;
+            }
+            E::AskAnswered { ask, answer } => { self.run("UPDATE asks SET state = 'answered', answer = ? WHERE chat = ? AND id = ?", params![serde_json::to_string(answer)?, id, ask.0])?; }
+            E::AskGone { ask } => { self.run("UPDATE asks SET state = 'gone' WHERE chat = ? AND id = ? AND state != 'answered'", params![id, ask.0])?; }
+            E::RunEnded { run, .. } => {
+                self.run("UPDATE runs SET ended = 1 WHERE id = ? AND chat = ?", params![run.0.as_bytes(), id])?;
+                self.run("UPDATE asks SET state = 'gone' WHERE chat = ? AND state IN ('open', 'given')", [id])?;
+            }
+            E::TokensUsed { tokens: t } => {
+                // Far above anything real, and still safe to add up.
+                let cap = |v: Option<u64>| v.map(|v| n(v.min(1 << 40)));
+                self.run("INSERT INTO tokens VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    params![pos, id, project.as_bytes(), agent, n(at), t.model, cap(t.input), cap(t.output), cap(t.cache_read), cap(t.cache_write), cap(t.thinking)])?;
+            }
+            E::LimitsSeen { limits } => for l in limits {
+                // Two chats of one account: what was seen last counts, also when it is saved first.
+                if !l.used_percent.is_finite() { continue; }
+                self.run("INSERT INTO limits VALUES (?, ?, ?, ?, ?) ON CONFLICT DO UPDATE SET used_percent = excluded.used_percent, resets_at = excluded.resets_at, seen_at = excluded.seen_at WHERE excluded.seen_at >= seen_at",
+                    params![agent, l.window, l.used_percent, l.resets_at.map(n), n(at)])?;
+            },
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn uuid(r: &Row, i: usize) -> rusqlite::Result<Uuid> { Ok(Uuid::from_bytes(r.get(i)?)) }
+
+pub(crate) fn after(c: &Connection, chat: ChatId, from: After, limit: u32) -> Result<(Vec<Event>, bool)> {
+    match from {
+        After::Seq(seq) => page(c, "e.seq > ? ORDER BY e.seq", chat, n(seq), limit),
+        After::Pos(pos) => page(c, "e.pos > ? ORDER BY e.seq", chat, n(pos), limit),
+    }
+}
+
+fn page(c: &Connection, which: &str, chat: ChatId, from: i64, limit: u32) -> Result<(Vec<Event>, bool)> {
+    let mut find = c.prepare_cached(&format!("SELECT {EVENT} WHERE e.chat = ? AND {which}"))?;
+    let mut rows = find.query(params![chat.0.as_bytes(), from])?;
+    let (mut events, mut size) = (Vec::new(), 0);
+    while let Some(r) = rows.next()? {
+        if events.len() >= limit as usize || (size > PAGE && !events.is_empty()) { return Ok((events, true)); }
+        let (event, bytes) = event(r)?;
+        size += bytes;
+        events.push(event);
+    }
+    Ok((events, false))
+}
+
+/// The columns and tables [`event`] reads.
+pub(crate) const EVENT: &str = "e.pos, e.chat, e.seq, e.at, e.run, e.record, e.part, e.body, b.data FROM events e LEFT JOIN big b ON b.pos = e.pos";
+
+/// The event, and how long it is as JSON.
+pub(crate) fn event(r: &Row) -> Result<(Event, usize)> {
+    let pos: i64 = r.get(0)?;
+    let json: String = match r.get(7)? {
+        Some(json) => json,
+        None => {
+            let bad = |e: String| Error::Unreadable(format!("event {pos}: {e}"));
+            let data: Option<Vec<u8>> = r.get(8)?;
+            let data = zstd::decode_all(&data.ok_or_else(|| bad("it is missing".into()))?[..]).map_err(|e| bad(e.to_string()))?;
+            String::from_utf8(data).map_err(|e| bad(e.to_string()))?
+        }
+    };
+    let run: Option<[u8; 16]> = r.get(4)?;
+    let origin = match run { Some(run) => Some(Origin { run: RunId(Uuid::from_bytes(run)), pos: u(r.get(5)?), part: r.get(6)? }), None => None };
+    let body = serde_json::from_str(&json).map_err(|e| Error::Unreadable(format!("event {pos}: {e}")))?;
+    Ok((Event { pos: u(pos), chat: ChatId(uuid(r, 1)?), seq: u(r.get(2)?), at: u(r.get(3)?), origin, body }, json.len()))
+}
