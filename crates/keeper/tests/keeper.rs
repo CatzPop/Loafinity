@@ -52,8 +52,10 @@ fn played_part() {
         // Stops what it runs with Ctrl+C, and isn't stopped by it itself.
         "ctrl-c" => {
             unsafe extern "system" fn not_me(_: u32) -> i32 { 1 }
-            let mut c = play("leaf").creation_flags(0).stdin(Stdio::null()).stdout(Stdio::null()).spawn().unwrap();
-            std::thread::sleep(Duration::from_millis(500));
+            let mut c = play("leaf").creation_flags(0).stdin(Stdio::null()).stdout(Stdio::piped()).spawn().unwrap();
+            // Its first line: before it runs, Ctrl+C doesn't reach it.
+            let mut says = std::io::BufReader::new(c.stdout.take().unwrap());
+            says.read_line(&mut String::new()).unwrap();
             unsafe { SetConsoleCtrlHandler(Some(not_me), 1); GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0); }
             say(if wait(|| c.try_wait().unwrap().is_some()) { "stopped" } else { "still runs" });
         }
@@ -96,8 +98,13 @@ async fn engine() {
     w.send(&ToKeeper::ReadFrom { pos: have + 1 }).await.unwrap();
     // Sent by every engine; only the first may arrive.
     w.send(&ToKeeper::Deliver { id: "early".into(), line: "early".into() }).await.unwrap();
+    // The last one ends it, and only once it has caught up: a keeper doesn't stay long after its agent.
+    let mut go = env::var_os("GO").is_some();
+    let mut last = 0;
     while let Ok(Some(m)) = r.next::<FromKeeper>().await {
+        if let FromKeeper::Hello { last: l, .. } = m { last = l; }
         if let FromKeeper::Record { record } = m {
+            if go && record.pos >= last { w.send(&ToKeeper::Deliver { id: "go".into(), line: "go".into() }).await.unwrap(); go = false; }
             let what = match record.what { Said::In { line, .. } => line, Said::Out { id, .. } => format!("out {id}"), Said::Ended { .. } => "ended".into(), _ => "-".into() };
             f.write_all(format!("{} {what}\n", record.pos).as_bytes()).unwrap();
         }
@@ -232,12 +239,12 @@ fn a_keeper_that_dies_while_it_starts_leaves_no_agent() {
 async fn a_hundred_engines_ended_by_force_and_nothing_lost_or_doubled() {
     let run = prepare("count").start();
     let book = run.dir.path().join("book");
-    let engine = || play("engine").env("PIPE", &run.spec.pipe).env("OUT", &book).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+    let engine = || { let mut c = play("engine"); c.env("PIPE", &run.spec.pipe).env("OUT", &book).stdout(Stdio::null()).stderr(Stdio::null()); c };
     let size = || fs::metadata(&book).map_or(0, |m| m.len());
     let mut wrote_something = 0;
     for i in 0..100u64 {
         let before = size();
-        let mut e = engine();
+        let mut e = engine().spawn().unwrap();
         // At different moments: some before they are connected, most in the middle of writing.
         let t = Instant::now();
         if i % 5 != 0 { while size() == before && t.elapsed() < SOON { tokio::time::sleep(Duration::from_millis(1)).await; } }
@@ -247,11 +254,7 @@ async fn a_hundred_engines_ended_by_force_and_nothing_lost_or_doubled() {
         wrote_something += u32::from(size() > before);
     }
     assert!(wrote_something >= 50, "only {wrote_something} engines got to work, so this proves little");
-    let mut l = run.connect().await;
-    l.deliver("go", "go").await;
-    assert_eq!(l.answer().await, FromKeeper::Delivered { id: "go".into(), again: false });
-    drop(l);
-    let mut e = engine();
+    let mut e = engine().env("GO", "1").spawn().unwrap();
     assert!(wait(|| fs::read_to_string(&book).is_ok_and(|b| b.ends_with(" ended\n"))), "the last engine doesn't get to the end");
     e.kill().unwrap();
     e.wait().unwrap();

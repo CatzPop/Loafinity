@@ -201,12 +201,23 @@ async fn screens_do_not_wait_until_the_agents_are_looked_for() {
     w.store().write(|w| w.save_agent(&setup)).unwrap();
     w.start_engine();
     let (mut screen, mut say) = connect(&w, vec![]).await;
+    let asked = std::time::Instant::now();
     say.send(&ToEngine::Do { id: CommandId::new(), command: Command::Agents }).await.unwrap();
     let FromEngine::Hello { picture, .. } = next(&mut screen).await else { panic!("no hello") };
     assert!(!picture.agents[0].found, "it was looked for first");
-    loop { if let FromEngine::Agent { agent } = next(&mut screen).await { assert!(agent.found); break; } }
-    // Who asks only once gets no wrong answer.
-    loop { if let FromEngine::Answer { result, .. } = next(&mut screen).await { assert!(matches!(result, Ok(Reply::Agents { agents }) if agents[0].found)); break; } }
+    // Who asks only once gets no wrong answer, unless it takes longer than ten seconds: then the answer comes first.
+    let (mut found, mut answered) = (false, false);
+    while !found || !answered {
+        match next(&mut screen).await {
+            FromEngine::Agent { agent } => { assert!(agent.found); found = true; }
+            FromEngine::Answer { result, .. } => {
+                let Ok(Reply::Agents { agents }) = result else { panic!("{result:?}") };
+                assert!(agents[0].found == found && (found || asked.elapsed() > Duration::from_secs(9)), "a wrong answer after {:?}", asked.elapsed());
+                answered = true;
+            }
+            _ => {}
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
