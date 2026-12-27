@@ -59,6 +59,12 @@ jobs:
           restore-keys: |
             ${{ matrix.system }}-${{ hashFiles('Cargo.lock') }}-
             ${{ matrix.system }}-
+      # The keeper's tests stop a systemd service of this user.
+      - name: A systemd for this user
+        if: runner.os == 'Linux'
+        run: |
+          sudo loginctl enable-linger "$USER"
+          echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
       - name: Tests
         run: |
           read -ra names <<< "$CRATES"

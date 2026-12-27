@@ -4,7 +4,7 @@
 use crate::job::ok;
 use std::{
     collections::BTreeMap, env, ffi::{OsStr, OsString}, fs::File, io, mem::{size_of, size_of_val, zeroed}, os::windows::{ffi::{OsStrExt, OsStringExt}, io::{AsRawHandle, FromRawHandle, OwnedHandle}},
-    path::{Path, absolute}, ptr::{null, null_mut},
+    path::{Path, PathBuf, absolute}, ptr::{null, null_mut},
 };
 use windows_sys::Win32::{
     Foundation::{HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation, WAIT_OBJECT_0},
@@ -19,7 +19,7 @@ use windows_sys::Win32::{
 };
 
 /// `file` is a full path with its ending. `env` is added to what this program has itself.
-pub(crate) struct Program<'a> { pub file: &'a Path, pub args: &'a [String], pub env: BTreeMap<String, String>, pub cwd: &'a Path }
+pub(crate) struct Program<'a> { pub file: &'a Path, pub args: &'a [String], pub env: &'a BTreeMap<String, String>, pub cwd: &'a Path }
 
 /// Waits before its first step, until `go`.
 pub(crate) struct Agent { pub pid: u32, process: OwnedHandle, thread: OwnedHandle }
@@ -29,20 +29,37 @@ pub(crate) type Lines = (File, File, File);
 impl Agent {
     pub fn go(&self) -> io::Result<()> { if unsafe { ResumeThread(self.thread.as_raw_handle()) } == u32::MAX { Err(io::Error::last_os_error()) } else { Ok(()) } }
     pub fn kill(&self) { unsafe { TerminateProcess(self.process.as_raw_handle(), 1) }; }
-    /// Until it has ended, and with which code.
-    pub fn wait(&self) -> Option<i32> {
+    /// Until it has ended.
+    pub fn wait(&self) { unsafe { WaitForSingleObject(self.process.as_raw_handle(), INFINITE) }; }
+    /// Only after its end.
+    pub fn code(&self) -> Option<i32> {
         let mut code = 0;
-        let known = unsafe { WaitForSingleObject(self.process.as_raw_handle(), INFINITE) == WAIT_OBJECT_0 && GetExitCodeProcess(self.process.as_raw_handle(), &mut code) != 0 };
+        let known = unsafe { WaitForSingleObject(self.process.as_raw_handle(), 0) == WAIT_OBJECT_0 && GetExitCodeProcess(self.process.as_raw_handle(), &mut code) != 0 };
         known.then_some(code.cast_signed())
     }
 }
 
-pub(crate) fn is_script(file: &Path) -> bool { file.extension().is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat")) }
+/// Windows takes `Path` and `PATH` for the same.
+pub(crate) fn is_path(name: &str) -> bool { name.eq_ignore_ascii_case("path") }
+
+/// The program in the first of these folders that has it. A name without an ending gets those that can be started.
+pub(crate) fn find_in(folders: &[PathBuf], program: &Path) -> Option<PathBuf> {
+    let endings: &[&str] = if program.extension().is_some_and(|e| ["exe", "com", "cmd", "bat"].iter().any(|k| e.eq_ignore_ascii_case(k))) { &[""] } else { &[".exe", ".com", ".cmd", ".bat"] };
+    folders.iter().flat_map(|f| endings.iter().map(move |e| { let mut p = f.join(program).into_os_string(); p.push(e); PathBuf::from(p) })).find(|p| p.is_file())
+}
+
+/// On Mac and Linux a file must be allowed to.
+pub(crate) fn may_run(_: &Path) -> bool { true }
+
+fn is_script(file: &Path) -> bool { file.extension().is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat")) }
 
 impl Program<'_> {
     pub fn start(&self, jobs: &[HANDLE]) -> io::Result<(Agent, Lines)> {
+        let mut more = self.env.clone();
+        // A `.cmd` starts others by their bare names, and Windows would look for those in the project folder first.
+        if is_script(self.file) { more.entry("NoDefaultCurrentDirectoryInExePath".into()).or_insert_with(|| "1".into()); }
         let (program, mut line) = if is_script(self.file) { (system_folder()?.join("cmd.exe").into_os_string(), for_script(self.file, self.args)?) } else { (long(self.file), for_program(self.file, self.args)) };
-        let (program, cwd, env) = (wide(&program)?, wide(&plain(self.cwd))?, environment(&self.env)?);
+        let (program, cwd, env) = (wide(&program)?, wide(&plain(self.cwd))?, environment(&more)?);
         no_zero(&line)?;
         line.push(0);
         let ((its_in, our_in), (our_out, its_out), (our_err, its_err)) = (pipe()?, pipe()?, pipe()?);
