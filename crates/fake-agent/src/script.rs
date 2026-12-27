@@ -24,6 +24,8 @@ pub struct Script {
     /// It ends at once with this text as its error.
     pub wont_start: Option<String>,
     pub version: Option<String>,
+    /// Claude: it is paid with an API key, not with a plan. Told when a turn begins.
+    pub key: bool,
     /// The first one is the one in use.
     pub models: Vec<String>,
     /// Percent used, by window: `five_hour`, `week`.

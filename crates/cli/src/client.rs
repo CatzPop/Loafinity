@@ -11,7 +11,6 @@ const FIRST: Duration = Duration::from_secs(5);
 const AFTER_LOSS: Duration = Duration::from_secs(60);
 /// The least time an engine that is there gets to say hello, also with `--wait 0`.
 const HELLO: Duration = Duration::from_secs(2);
-const ANSWER: Duration = Duration::from_secs(60);
 /// Between two tries, so an engine that drops everybody isn't hammered.
 const PAUSE: Duration = Duration::from_millis(100);
 
@@ -87,7 +86,7 @@ impl Client {
     pub async fn ask_once(&mut self, id: CommandId, command: &Command) -> Result<Option<Result<Reply, Problem>>> {
         let Some(link) = &mut self.link else { return Ok(None) };
         let message = ToEngine::Do { id, command: command.clone() };
-        let answer = timeout(ANSWER, link.talk(&message, |m| match m {
+        let answer = timeout(command.answer_within(), link.talk(&message, |m| match m {
             FromEngine::Answer { id: of, result } if of == id => Ok(result),
             other => Err(Box::new(other)),
         }, Some(id))).await.map_err(|_| NoEngine("the engine doesn't answer; it may still do it".into()))??;

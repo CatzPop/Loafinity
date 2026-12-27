@@ -3,14 +3,12 @@
 //! It is held by a keeper like any other, so nothing it starts is left behind. It works in an empty folder of ours: it is no project of the
 //! user, and nothing in it can set anything up. The log of that keeper is all there is of it, so an engine that finds one at its start ends it.
 
-use crate::{commands::{STOPPING, failed, name}, heart::{Heart, Msg, now}, link::{self, Says, Start}, public, runs::plugin_for};
+use crate::{commands::{STOPPING, failed, name}, heart::{Heart, Msg, mark_chats, now}, link::{self, Says, Start}, public, runs::plugin_for};
 use loaf_core::{command::*, event::*, ids::*, keeper::*, plugin::*};
 use loaf_keeper::Program;
 use std::{collections::HashSet, io, path::{Path, PathBuf}, time::Duration};
 use tokio::{sync::{mpsc::channel, watch}, time::timeout};
 
-/// `loaf` waits a minute for an answer.
-const ANSWER_WITHIN: Duration = Duration::from_secs(45);
 const END_WITHIN_MS: u64 = 2000;
 /// The known agents that were put in the list once. One the user has removed doesn't come back.
 const GIVEN: &str = "given_agents";
@@ -75,9 +73,9 @@ impl Heart {
         let (folder, keeper, tx, run, stop) = (self.asked_in(), self.keeper.clone(), self.tx.clone(), RunId::new(), self.stop_asking.subscribe());
         self.asked.insert(run, Asked { name: setup.name.clone(), left: false });
         tokio::spawn(async move {
-            let told = match timeout(ANSWER_WITHIN, ask(&folder, run, keeper, &setup, stop)).await {
+            let told = match timeout(setup.tells_within(), ask(&folder, run, keeper, &setup, stop)).await {
                 Ok(told) => told,
-                Err(_) => Err(format!("it didn't say what it can do within {} seconds; is this the command that starts it for other programs?", ANSWER_WITHIN.as_secs())),
+                Err(_) => Err(too_late(&setup)),
             };
             tx.send(Msg::Asked { id, setup: Box::new(setup), told, new }).await.ok();
             let over = end(&folder, run).await;
@@ -110,9 +108,10 @@ impl Heart {
         // Things may have changed meanwhile.
         let told = told.map_err(|why| Problem::Failed { text: format!("the agent wasn't saved: {why}") }).and_then(|t| self.may_save(&setup).map(|()| t));
         let Told { abilities, note } = match told { Ok(t) => t, Err(e) => return self.finish(id, Err(e)) };
+        let abilities = match self.store.agent(&setup.id) { Ok(Some(a)) if a.setup == setup => abilities.after(&a.abilities), _ => abilities };
         let reply = Reply::AgentAdded { agent: setup.id.clone(), note };
-        let saved = self.store.write(|w| { w.save_agent(&setup)?; w.set_abilities(&setup.id, &abilities)?; w.command_done(id, now(), &Ok(reply.clone())) });
-        if let Err(e) = saved { return self.finish(id, Err(e.into())); }
+        let saved = self.store.write(|w| { w.save_agent(&setup)?; w.set_abilities(&setup.id, &abilities)?; w.command_done(id, now(), &Ok(reply.clone()))?; mark_chats(w, &setup.id) });
+        match saved { Ok(marked) => for c in marked { self.line_changed(c); }, Err(e) => return self.finish(id, Err(e.into())) }
         self.found.insert(setup.id.clone(), true);
         self.agent_changed(&setup.id);
         self.answer(id, Ok(reply));
@@ -121,16 +120,15 @@ impl Heart {
     /// Only what it can do is saved, and only when it told: one that wants a sign-in first keeps what is known of it.
     pub(crate) fn agent_asked_again(&mut self, id: CommandId, setup: &AgentSetup, told: Result<Told, String>) {
         let abilities = match told { Ok(Told { note: None, abilities }) => abilities, Ok(Told { note: Some(why), .. }) | Err(why) => return self.finish(id, Err(Problem::Failed { text: why })) };
-        match self.store.agent(&setup.id) {
-            Ok(Some(a)) if a.setup == *setup => {}
+        let abilities = match self.store.agent(&setup.id) {
+            Ok(Some(a)) if a.setup == *setup => abilities.after(&a.abilities),
             Ok(_) => return self.finish(id, Err(failed("the agent was changed or removed meanwhile"))),
             Err(e) => return self.finish(id, Err(e.into())),
-        }
-        let result = self.done(id, |w| w.set_abilities(&setup.id, &abilities)).map(|()| Reply::Ok);
-        if result.is_err() { return self.finish(id, result); }
+        };
+        match self.done(id, |w| { w.set_abilities(&setup.id, &abilities)?; mark_chats(w, &setup.id) }) { Ok(marked) => for c in marked { self.line_changed(c); }, Err(e) => return self.finish(id, Err(e)) }
         self.found.insert(setup.id.clone(), true);
         self.agent_changed(&setup.id);
-        self.answer(id, result);
+        self.answer(id, Ok(Reply::Ok));
     }
 
     /// Beside the heart: the internet can be slow.
@@ -150,6 +148,12 @@ impl Heart {
         self.tell_all(&FromEngine::AgentRemoved { agent: agent.clone() });
         Ok(Reply::Ok)
     }
+}
+
+fn too_late(setup: &AgentSetup) -> String {
+    let (within, program) = (setup.tells_within().as_secs(), setup.program.display());
+    if setup.may_download() { format!("it didn't say what it can do within {} minutes; maybe {program} was still downloading it. Run its start command once in a terminal, end it when it is there, and try again", within / 60) }
+    else { format!("it didn't say what it can do within {within} seconds; is this the command that starts it for other programs?") }
 }
 
 fn log_of(folder: &Path, run: RunId) -> PathBuf { folder.join(format!("{run}.log")) }
@@ -228,4 +232,16 @@ async fn end(folder: &Path, run: RunId) -> bool {
     if !over { tracing::warn!(%run, "an agent that was asked what it can do may still run"); return false; }
     for f in [log.with_extension("failed"), log] { std::fs::remove_file(f).ok(); }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_download_that_takes_too_long_is_not_blamed_on_the_command() {
+        let why = |program: &str| too_late(&AgentSetup { id: "x".into(), name: "X".into(), talk: Talk::Acp, program: program.into(), args: vec![], env: Env::default() });
+        assert!(why("npx").contains("within 5 minutes; maybe npx was still downloading"), "{}", why("npx"));
+        assert!(why("claude").contains("within 45 seconds; is this the command"), "{}", why("claude"));
+    }
 }

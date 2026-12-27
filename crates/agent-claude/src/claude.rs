@@ -245,9 +245,11 @@ impl Claude {
                 if let Some(m) = text(v, "model") { self.model_is(m, out); }
                 if let Some(m) = text(v, "permissionMode") { self.mode_is(m, out); }
                 // An API key is paid per use, a plan is not.
-                if text(v, "apiKeySource").is_some_and(|k| !matches!(k, "none" | "oauth")) && self.abilities.models.iter().any(|m| !m.costs_extra) {
-                    self.abilities.models.iter_mut().for_each(|m| m.costs_extra = true);
-                    out.push(Out::Abilities(Box::new(self.abilities.clone())));
+                if let Some(key) = text(v, "apiKeySource").map(|k| !matches!(k, "none" | "oauth")).filter(|k| self.abilities.by_key != Some(*k)) {
+                    self.abilities.by_key = Some(key);
+                    self.abilities.models.iter_mut().for_each(|m| m.costs_extra = key);
+                    // Before Claude has introduced itself nothing else is known, and this would pass for all it can do.
+                    if self.abilities.resume { out.push(Out::Abilities(Box::new(self.abilities.clone()))); }
                 }
             }
             Some("status") => if let Some(m) = text(v, "permissionMode") { self.mode_is(m, out); },
@@ -497,7 +499,8 @@ impl Claude {
         self.models = list.iter().filter_map(|m| Some((text(m, "value")?.into(), text(m, "resolvedModel")?.into()))).collect();
         let mut permissions = vec![Permissions::AskFirst, Permissions::EditsOk, Permissions::PlanOnly];
         if list.iter().any(|m| m["supportsAutoMode"] == true) { permissions.insert(2, Permissions::Auto); }
-        self.abilities = Abilities { version: self.version.clone(), models: words::models(&a["models"]), permissions, resume: true, joins_turn: true, send_now: true, images: true, ask_limits: true, folders_live: false, tells_background: true };
+        self.abilities = Abilities { version: self.version.clone(), models: words::models(&a["models"]), permissions, resume: true, joins_turn: true, send_now: true, images: true, ask_limits: true, folders_live: false, tells_background: true, by_key: self.abilities.by_key };
+        if self.abilities.by_key == Some(true) { self.abilities.models.iter_mut().for_each(|m| m.costs_extra = true); }
         out.push(Out::Abilities(Box::new(self.abilities.clone())));
     }
 }

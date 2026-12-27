@@ -231,7 +231,7 @@ async fn the_public_list_only_shows_how_to_add_one() {
         let setup = AgentSetup { id: id.into(), name: name.into(), talk: Talk::Acp, program: "npx".into(), args: args.iter().map(|a| a.to_string()).collect(), env: Env(env.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()) };
         PublicAgent { id: id.into(), name: name.into(), about: "Writes code".into(), version: "1.2".into(), page: Some("https://example.com/x".into()), setup: Some(setup), gets: Gets::AtStart { with: "npx".into() } }
     };
-    let tool = agent("made-up", "Made Up", &["-y", "@made-up/tool@1.2", "--acp"], &[("MADE_UP", "1")]);
+    let tool = agent("made-up", "Made Up", &["-y", "@made-up/tool@1.2", "--acp", "-model=a.b"], &[("MADE_UP", "1")]);
     let mut by_hand = agent("made-up-too", "Made Up Too", &[], &[]);
     by_hand.gets = Gets::ByHand;
     let nowhere = PublicAgent { setup: None, ..agent("nowhere", "Nowhere", &[], &[]) };
@@ -241,10 +241,10 @@ async fn the_public_list_only_shows_how_to_add_one() {
     assert!(r.out.contains("made-up  Made Up: Writes code\nmade-up-too  Made Up Too: Writes code\n"), "{}", r.out);
     // A whole name goes before those that only have it in them.
     let r = e.loaf(&["agent", "public", "Made-Up"]).await;
-    let line = r#"loaf agent add --env MADE_UP=1 "Made Up" npx -y "@made-up/tool@1.2" --acp"#;
+    let line = r#"loaf agent add --env MADE_UP=1 "Made Up" npx -y "@made-up/tool@1.2" --acp "-model=a.b""#;
     for part in ["version 1.2", "https://example.com/x", "npx downloads it", line] { assert!(r.out.contains(part), "{part}: {}", r.out); }
-    // And that line does add it.
-    let Command::AddAgent { agent: added } = e.does(&["agent", "add", "--env", "MADE_UP=1", "Made Up", "npx", "-y", "@made-up/tool@1.2", "--acp"]).await else { panic!() };
+    // And that line does add it. (Without the quotes PowerShell 5.1 makes two words of the last one, `-model=a` and `.b`.)
+    let Command::AddAgent { agent: added } = e.does(&["agent", "add", "--env", "MADE_UP=1", "Made Up", "npx", "-y", "@made-up/tool@1.2", "--acp", "-model=a.b"]).await else { panic!() };
     assert_eq!(Some(added), tool.setup);
     assert!(e.loaf(&["agent", "public", "too"]).await.out.contains("install it first"));
     assert!(e.loaf(&["agent", "public", "nowhere"]).await.out.contains("none for this system"));

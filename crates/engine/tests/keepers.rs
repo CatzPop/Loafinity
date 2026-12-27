@@ -249,6 +249,7 @@ async fn an_agent_that_could_not_sign_in_takes_no_message_while_it_ends() {
 async fn the_last_setting_counts_also_when_the_agent_ends_before_it_answers() {
     for folders in [false, true] {
         let mut w = World::asleep(Talk::Claude, json!({}));
+        for f in ["a", "b"] { w.trust(f); }
         let (chat, run, first) = w.half_started(&w.setup(), "one", false);
         let mut l = loaf_pipe::Listener::bind(&format!("loaf-keeper-{run}")).unwrap();
         w.start_engine();
@@ -314,6 +315,7 @@ async fn an_answer_behind_two_stops_of_which_one_did_not_arrive() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_agent_that_has_read_a_message_is_not_idle_until_it_drops_it() {
     let mut w = World::asleep(Talk::Claude, json!({}));
+    w.trust("C:/more");
     let (chat, run, first) = w.half_started(&w.setup(), "one", false);
     let mut l = loaf_pipe::Listener::bind(&format!("loaf-keeper-{run}")).unwrap();
     w.start_engine();
@@ -619,6 +621,7 @@ async fn a_message_that_may_go_out_again_is_not_at_rest_and_not_stopped() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_setting_that_ends_the_agent_waits_until_the_log_is_read() {
     let mut w = World::asleep(Talk::Claude, json!({}));
+    w.trust("C:/more");
     let (chat, run, first) = w.half_started(&w.setup(), "one", true);
     let mut l = loaf_pipe::Listener::bind(&format!("loaf-keeper-{run}")).unwrap();
     w.start_engine();

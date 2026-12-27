@@ -105,7 +105,8 @@ OpenCode). With "send now" the user can choose to break into the turn where the 
 
 ## Safe on other people's PCs
 - Only the user's own settings say which program is started, never a file in a project.
-- A new project folder asks once "do you trust this folder?", because agents run things a project sets up.
+- A new project folder asks once "do you trust this folder?", because agents run things a project sets up. So does an extra folder: Claude
+  loads skills, commands, helpers and plugins from it, and doesn't ask by itself when we start it.
 - We never read, show or store an agent's login. Sign-in happens in the agent's own program.
 - The app says it when a chat costs extra money, as far as the agent tells: another company's model inside Grok, or an API key.
 - Nothing is sent anywhere by the app itself.

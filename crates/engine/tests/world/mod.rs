@@ -75,6 +75,8 @@ impl World {
 
     /// The history itself. Only while no engine runs.
     pub fn store(&self) -> loaf_store::Store { loaf_store::Store::open(self.db()).unwrap() }
+    /// The user trusts this folder, whether it is there or not. Only while no engine runs.
+    pub fn trust(&self, folder: &str) { self.store().write(|w| { let p = w.project_for(Path::new(folder))?; w.trust(p.id, true) }).unwrap(); }
     pub fn db(&self) -> PathBuf { self.dir.path().join("data/history.db") }
     /// A chat as an engine leaves it that died before it started the keeper, or (`sent`) before the keeper got the message.
     pub fn half_started(&self, setup: &AgentSetup, text: &str, sent: bool) -> (ChatId, RunId, MessageId) {

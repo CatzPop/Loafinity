@@ -82,6 +82,7 @@ async fn a_name_and_settings() {
         assert_eq!(count(&w.history(&chat), |e| matches!(e, EventBody::RunEnded { .. })), 0);
         // Folders need a new start: not in a turn, and else with the next message.
         let folder = w.dir.path().join("agent");
+        w.loaf(&["trust", folder.to_str().unwrap()]);
         let set = || w.loaf(&["set", &chat, "--add-folder", folder.to_str().unwrap()]);
         w.loaf(&["send", &chat, "count"]);
         assert!(set().to_string().contains("between two turns"));

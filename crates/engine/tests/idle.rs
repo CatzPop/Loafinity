@@ -80,6 +80,7 @@ fn one_that_may_have_something_to_do_is_left_alone() {
     rests(&w, &wake);
     assert!(w.line(&cron).running);
     // Nothing starts the next one by itself, so who ends it for a setting is told.
+    w.loaf(&["trust", w.dir.path().join("agent").to_str().unwrap()]);
     assert_eq!(w.loaf(&["set", &cron, "--add-folder", w.dir.path().join("agent").to_str().unwrap()])["kind"], "ok");
     assert_eq!(count(&w.history(&cron), |e| matches!(e, EventBody::Notice { level: NoticeLevel::Warning, text } if text.contains("what it planned for later"))), 1);
 }
@@ -100,6 +101,7 @@ fn one_that_was_allowed_something_for_now_is_left_alone() {
     std::thread::sleep(std::time::Duration::from_secs(4));
     assert!(w.line(&always).running, "{:#?}", w.history(&always));
     // The user may end it all the same, and is told.
+    w.loaf(&["trust", w.dir.path().join("agent").to_str().unwrap()]);
     assert_eq!(w.loaf(&["set", &always, "--add-folder", w.dir.path().join("agent").to_str().unwrap()])["kind"], "ok");
     assert_eq!(count(&w.history(&always), |e| matches!(e, EventBody::Notice { level: NoticeLevel::Warning, text } if text.contains("only for this session"))), 1);
 }
@@ -130,6 +132,7 @@ fn a_program_it_started_keeps_it() {
     let warned = || w.history(&chat).iter().filter_map(|e| match &e.body { EventBody::Notice { level: NoticeLevel::Warning, text } => Some(text.clone()), _ => None }).collect::<Vec<_>>();
     assert_eq!(warned(), [""; 0]);
     std::fs::remove_file(w.dir.path().join("agent/serve")).unwrap();
+    w.loaf(&["trust", w.dir.path().join("agent").to_str().unwrap()]);
     assert_eq!(w.loaf(&["set", &chat, "--add-folder", w.dir.path().join("agent").to_str().unwrap()])["kind"], "ok");
     let told = warned();
     assert!(told.len() == 1 && told[0].contains("a program it started ("), "{told:?}");

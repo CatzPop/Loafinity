@@ -808,7 +808,8 @@ impl Heart {
 
 pub(crate) fn plugin_for(talk: Talk, spec: RunSpec) -> Box<dyn Plugin> { match talk { Talk::Claude => Box::new(Claude::new(spec)), Talk::Acp => Box::new(Acp::new(spec)) } }
 
-/// Agents run things a project sets up, so the user is asked about each folder once.
+/// Agents run things a project sets up, so the user is asked about each folder once. An extra folder too: by its docs (December 2026) Claude loads
+/// skills, commands, helpers and plugins from one, which can run programs, and asks nobody when it is started with `-p`.
 pub(crate) fn trusted(store: &Store, folder: &Path) -> Result<(), Problem> {
     if store.project_of(folder)?.is_some_and(|p| p.trusted) { Ok(()) } else { Err(Problem::NotTrusted { folder: folder.into() }) }
 }
@@ -816,7 +817,7 @@ pub(crate) fn trusted(store: &Store, folder: &Path) -> Result<(), Problem> {
 /// A run that isn't saved yet, and not started. `logs`: their folder.
 pub(crate) fn new_run(store: &Store, logs: &Path, keeper: &Result<Program, String>, w: Want) -> Result<Run, Problem> {
     let setup = store.agent(&w.agent)?.ok_or_else(|| Problem::NotThere { what: "agent".into() })?.setup;
-    trusted(store, &w.folder)?;
+    for f in std::iter::once(&w.folder).chain(&w.folders) { trusted(store, f)?; }
     let mut agent = setup.launch(w.folder);
     // The agent gets the engine's own environment, but its plug-in sees only this one, and must know where Claude keeps its history.
     const FOLDER: &str = "CLAUDE_CONFIG_DIR";

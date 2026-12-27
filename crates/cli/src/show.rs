@@ -158,7 +158,9 @@ pub fn public(all: &[PublicAgent]) -> String {
 fn typed_add(s: &AgentSetup) -> Option<String> {
     let word = |w: &str| {
         let plain = |c: char| c.is_ascii_alphanumeric() || "._/=:+-".contains(c);
-        if w.is_empty() || !w.chars().all(|c| plain(c) || c.is_alphanumeric() || " @,()".contains(c)) { None } else if w.chars().all(plain) { Some(w.to_string()) } else { Some(format!("\"{w}\"")) }
+        // An option with a dot in it is two words for PowerShell 5.1, and one with a colon may be.
+        let option = w.starts_with('-') && !w.chars().all(|c| c.is_ascii_alphanumeric() || "-_=/".contains(c));
+        if w.is_empty() || !w.chars().all(|c| plain(c) || c.is_alphanumeric() || " @,()".contains(c)) { None } else if w.chars().all(plain) && !option { Some(w.to_string()) } else { Some(format!("\"{w}\"")) }
     };
     // The name comes before the command, so there it could be taken for an option.
     if s.name.starts_with('-') || s.program.to_string_lossy().starts_with('-') { return None; }

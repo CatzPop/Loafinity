@@ -328,3 +328,16 @@ fn the_history_folder_can_be_elsewhere() {
     s.agent.env.0.insert("Claude_Config_Dir".into(), "D:/claude".into());
     assert_eq!(Claude::new(s).history(), HistoryWay::File { under: std::path::Path::new("D:/claude").join("projects"), name: "new-one.jsonl".into() });
 }
+
+#[test]
+fn a_key_is_told_when_a_turn_begins_and_every_time_it_changes() {
+    let mut p = Claude::new(spec());
+    let init = |key: &str| json!({ "type": "system", "subtype": "init", "session_id": "new-one", "apiKeySource": key });
+    let told = |out: Vec<Out>| out.into_iter().find_map(|o| if let Out::Abilities(a) = o { Some((a.by_key, a.models.iter().all(|m| m.costs_extra))) } else { None });
+    // Before Claude has said what it can do, this would pass for all of it.
+    assert_eq!(told(hear(&mut p, init("ANTHROPIC_API_KEY"))), None);
+    for l in p.opening() { p.on_record(0, &Said::Out { id: l.id, line: l.line }); }
+    let hello = json!({ "type": "control_response", "response": { "subtype": "success", "request_id": "init", "response": { "models": [{ "value": "haiku" }] } } });
+    assert_eq!(told(hear(&mut p, hello)), Some((Some(true), true)));
+    for (key, is) in [("ANTHROPIC_API_KEY", None), ("none", Some((Some(false), false))), ("oauth", None), ("user", Some((Some(true), true)))] { assert_eq!(told(hear(&mut p, init(key))), is, "{key}"); }
+}

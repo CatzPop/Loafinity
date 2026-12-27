@@ -386,6 +386,7 @@ async fn run(cli: Cli) -> Result<()> {
         What::Agent(AgentWhat::Add { name, talk, env, change, command }) => {
             let agent = find::new_agent(name, match talk { How::Acp => Talk::Acp, How::Claude => Talk::Claude }, &env, command)?;
             ensure!(change || !c.picture.agents.iter().any(|a| a.id == agent.id), "there is an agent {} already; --change gives it this start command", agent.id);
+            if agent.may_download() { eprintln!("loaf: {} may have to download it first, which can take some minutes", show::clean(&agent.program.display().to_string())); }
             Command::AddAgent { agent }
         }
         What::Models { agent, ask } => {

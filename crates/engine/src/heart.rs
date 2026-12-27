@@ -193,18 +193,21 @@ impl Heart {
             }
         }
         // Told again each time a log is played.
-        let (new, abilities) = (new, run.abilities.take().filter(|new| !matches!(self.store.agent(&agent), Ok(Some(a)) if a.abilities == *new)));
+        let told = run.abilities.take();
+        // Of this agent only: another chat may be paid otherwise.
+        let key = told.as_ref().and_then(|a| a.by_key);
+        let abilities = match (told, self.store.agent(&agent)) { (Some(new), Ok(Some(a))) => Some(new.after(&a.abilities)).filter(|new| *new != a.abilities), (new, _) => new };
         // Its end is what those wait for.
         let (answers, left_over) = if ended { (run.answers(), run.left_over()) } else { (vec![], vec![]) };
         let limits = new.records.iter().flat_map(|r| &r.events).any(|e| matches!(e, EventBody::LimitsSeen { .. }));
         // Else one that was refused could come back for the next agent.
         let unanswered = if ended { Some(vec![]) } else { run.fewer_unanswered.then(|| run.unanswered.clone()) };
-        let (mut events, mut next) = (vec![], None);
+        let (mut events, mut next, mut marked) = (vec![], None, vec![]);
         // The user asked for the next one, and only a later close or delete takes that back.
         let go_on = !resuming.is_empty() && !closed && !deleted;
         let mut resumed = if go_on { Ok(Reply::Ok) } else { Err(Problem::Failed { text: "the agent of this chat was just being ended".into() }) };
         let to_save = !new.records.is_empty() || !new.extra.is_empty();
-        if to_save || abilities.is_some() {
+        if to_save || abilities.is_some() || key.is_some() {
             let (folder, keeper) = (&self.folder, &self.keeper);
             let saved = self.store.write(|w| {
                 let mut events = w.add_records(id, new.records)?;
@@ -231,7 +234,8 @@ impl Heart {
                     events.extend(w.add_events(chat, at, what.into_iter().collect())?);
                 }
                 if closed { events.extend(w.add_events(chat, at, vec![EventBody::Closed])?); }
-                mark_costs(w, chat)?;
+                mark_costs(w, chat, key)?;
+                if abilities.is_some() { marked = mark_chats(w, &agent)?; }
                 for (c, result) in &answers { w.command_done(*c, at, result)?; }
                 if ended { for c in &resuming { w.command_done(*c, at, &resumed)?; } }
                 Ok(events)
@@ -249,7 +253,8 @@ impl Heart {
         let mut told: Vec<FromEngine> = new.order.into_iter().filter_map(|o| match o { Some(live) => Some(FromEngine::Live { chat, live }), None => events.next() }).collect();
         told.extend(events);
         self.show(chat, &told);
-        if changed || abilities.is_some() { self.line_changed(chat); }
+        if changed || abilities.is_some() || key.is_some() { self.line_changed(chat); }
+        for c in marked { self.line_changed(c); }
         // They have every event, but came before it was known what is being written.
         if !behind { for screen in self.screens.iter().filter(|(_, s)| matches!(s.watching.get(&chat), Some(Seen::Events))).map(|(id, _)| *id).collect::<Vec<_>>() { self.unfinished(screen, chat); } }
         if limits || abilities.is_some() { self.agent_changed(&agent); }
@@ -360,18 +365,34 @@ impl Heart {
     }
 }
 
-/// Marks a chat that costs extra money, by the model it uses and what its agent told of that one.
-pub(crate) fn mark_costs(w: &Writer, chat: ChatId) -> loaf_store::Result<()> {
-    let Some(c) = w.chat(chat)? else { return Ok(()) };
-    // Removed, or it can't be read: the mark stays as it is.
-    let Ok(Some(a)) = w.agent(&c.line.agent) else { return Ok(()) };
-    let models = &a.abilities.models;
-    let any = models.iter().any(|m| m.costs_extra);
-    // Claude names a model otherwise than its list does. With an API key all of the list cost extra, and so does any other name.
-    let extra = models.iter().find(|m| Some(&m.id) == c.line.model.as_ref()).map_or_else(|| any && models.iter().all(|m| m.costs_extra), |m| m.costs_extra);
-    // Claude tells of an API key only when a turn begins. Until then a list without a mark says nothing, and the old one stays.
-    if extra == c.line.costs_extra || !extra && !any && !c.status.in_turn() { return Ok(()); }
-    w.set_costs_extra(chat, extra)
+/// Marks a chat that costs extra money. `key`: whether its own agent told just now that it is paid with an API key. `true`: the mark is another one now.
+pub(crate) fn mark_costs(w: &Writer, chat: ChatId, key: Option<bool>) -> loaf_store::Result<bool> {
+    let Some(c) = w.chat(chat)? else { return Ok(false) };
+    let extra = match (key, w.agent(&c.line.agent)) {
+        (Some(key), _) => Some(key),
+        // Claude has no models that cost extra by themselves, and its list says how the last chat was paid that told, not this one. (Of its key it
+        // tells only when a turn begins.)
+        (None, Ok(Some(a))) if a.setup.talk != Talk::Claude => a.abilities.models.iter().find(|m| Some(&m.id) == c.line.model.as_ref()).map(|m| m.costs_extra),
+        // Or it is removed, or can't be read.
+        _ => None,
+    };
+    // Not known: the mark stays as it is.
+    let Some(extra) = extra.filter(|e| *e != c.line.costs_extra) else { return Ok(false) };
+    w.set_costs_extra(chat, extra)?;
+    Ok(true)
+}
+
+/// The same for all chats of an agent, after it told of its models. Gives those with another mark.
+pub(crate) fn mark_chats(w: &Writer, agent: &AgentId) -> loaf_store::Result<Vec<ChatId>> {
+    let chats = match w.chats() {
+        Ok(c) => c,
+        // What the agent told is saved all the same.
+        Err(loaf_store::Error::Unreadable(why)) => { tracing::error!("the chats can't be marked by what they cost: {why}"); return Ok(vec![]) }
+        Err(e) => return Err(e),
+    };
+    let mut marked = vec![];
+    for c in chats.into_iter().filter(|c| c.agent == *agent) { if mark_costs(w, c.id, None)? { marked.push(c.id); } }
+    Ok(marked)
 }
 
 fn look_for(agents: &[SavedAgent]) -> HashMap<AgentId, bool> {
@@ -399,9 +420,8 @@ mod tests {
     use loaf_core::plugin::{Abilities, Env, Model};
     use loaf_store::NewChat;
 
-    /// Claude tells of an API key when a turn begins, forgets it at each start, and calls the model otherwise than its list.
     #[test]
-    fn a_chat_paid_with_a_key_stays_marked_until_a_turn_shows_that_it_is_not() {
+    fn only_its_own_agent_tells_whether_a_chat_of_claude_costs_extra() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = Store::open(dir.path().join("history.db")).unwrap();
         let (chat, agent) = (ChatId::new(), AgentId::from("claude"));
@@ -409,22 +429,17 @@ mod tests {
             w.save_agent(&AgentSetup { id: agent.clone(), name: "Claude".into(), talk: Talk::Claude, program: "claude".into(), args: vec![], env: Env::default() })?;
             let project = w.project_for(dir.path())?.id;
             w.add_chat(&NewChat { id: chat, project, agent: agent.clone(), at: 1 })?;
-            w.add_events(chat, 1, vec![EventBody::SettingChanged { setting: Setting::Model("claude-long-name".into()) }])
+            w.add_events(chat, 1, vec![EventBody::SettingChanged { setting: Setting::Model("small".into()) }])
         }).unwrap();
-        let mut after = |key: bool, events: Vec<EventBody>| {
-            let models = ["default", "small"].map(|id| Model { id: id.into(), costs_extra: key, ..Model::default() }).to_vec();
-            store.write(|w| { w.set_abilities(&agent, &Abilities { models, ..Abilities::default() })?; w.add_events(chat, 1, events)?; mark_costs(w, chat) }).unwrap();
+        // `list`: how the agent's models are marked.
+        let mut after = |list: bool, key: Option<bool>| {
+            let models = vec![Model { id: "small".into(), costs_extra: list, ..Model::default() }];
+            store.write(|w| { w.set_abilities(&agent, &Abilities { models, ..Abilities::default() })?; w.add_events(chat, 1, vec![EventBody::TurnStarted])?; mark_costs(w, chat, key)?; mark_chats(w, &agent) }).unwrap();
             store.chat(chat).unwrap().unwrap().line.costs_extra
         };
-        let ends = || EventBody::TurnEnded { end: TurnEnd::Finished, need: None };
-        assert!(!after(false, vec![]));
-        assert!(after(true, vec![EventBody::TurnStarted]));
-        assert!(after(true, vec![ends()]));
-        assert!(after(false, vec![]), "its agent was started again and hasn't told yet");
-        assert!(!after(false, vec![EventBody::TurnStarted]), "a turn on a plan");
+        for (list, key, extra) in [(false, None, false), (true, None, false), (true, Some(true), true), (false, None, true), (true, Some(false), false), (false, Some(true), true)] { assert_eq!(after(list, key), extra, "{list} {key:?}"); }
         // An agent that is gone says nothing.
-        assert!(after(true, vec![ends()]));
-        store.write(|w| { w.remove_agent(&agent)?; mark_costs(w, chat) }).unwrap();
+        store.write(|w| { w.remove_agent(&agent)?; mark_costs(w, chat, None) }).unwrap();
         assert!(store.chat(chat).unwrap().unwrap().line.costs_extra);
     }
 }

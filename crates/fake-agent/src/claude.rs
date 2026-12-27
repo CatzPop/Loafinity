@@ -24,6 +24,7 @@ pub struct Claude {
     /// `--replay-user-messages`
     replay: bool,
     limits: BTreeMap<String, f64>,
+    key: bool,
     history: File,
     /// Message ids in the history. A message that came twice is in it once, but is done twice. [seen]
     known: HashSet<String>,
@@ -65,7 +66,7 @@ impl Claude {
         let parent = old.iter().rev().find(|l| l["type"] == "user" || l["type"] == "assistant").map_or(Value::Null, |l| l["uuid"].clone());
         Ok(Self {
             cwd: o.cwd.to_string_lossy().into_owned(), version: s.version.clone().unwrap_or_else(|| "2.1.354".into()), models: s.models.clone(), model: o.value("--model").unwrap_or_else(|| s.models[0].clone()),
-            mode: o.value("--permission-mode").unwrap_or_else(|| "default".into()), pieces: o.has("--include-partial-messages"), replay: o.has("--replay-user-messages"), limits: s.limits.clone(),
+            mode: o.value("--permission-mode").unwrap_or_else(|| "default".into()), pieces: o.has("--include-partial-messages"), replay: o.has("--replay-user-messages"), limits: s.limits.clone(), key: s.key,
             history: out::open_to_add(&path)?, known, parent, used: Tokens { input: 0, output: 0, cache_read: 0, cache_write: 0, thinking: 0 }, results: 0, turn: Turn::default(), session,
         })
     }
@@ -298,7 +299,7 @@ impl Talk for Claude {
     fn begin(&mut self, m: &Msg, _: &VecDeque<Msg>, tokens: Tokens) {
         self.turn = Turn { messages: m.id.iter().cloned().collect(), tokens, began: Some(Instant::now()), ..Turn::default() };
         if let Some(id) = &m.id { self.lifecycle(id, "started"); }
-        self.line(json!({ "type": "system", "subtype": "init", "cwd": self.cwd, "tools": ["Bash", "Read", "Edit", "AskUserQuestion"], "mcp_servers": [], "model": self.model, "permissionMode": self.mode, "slash_commands": [], "apiKeySource": "none", "claude_code_version": self.version, "output_style": "default", "user_message_uuids": self.turn.messages, "written_at": now_text() }));
+        self.line(json!({ "type": "system", "subtype": "init", "cwd": self.cwd, "tools": ["Bash", "Read", "Edit", "AskUserQuestion"], "mcp_servers": [], "model": self.model, "permissionMode": self.mode, "slash_commands": [], "apiKeySource": if self.key { "ANTHROPIC_API_KEY" } else { "none" }, "claude_code_version": self.version, "output_style": "default", "user_message_uuids": self.turn.messages, "written_at": now_text() }));
         self.line(json!({ "type": "system", "subtype": "status", "status": "requesting", "user_message_uuids": self.turn.messages, "written_at": now_text() }));
         self.echo(m);
     }

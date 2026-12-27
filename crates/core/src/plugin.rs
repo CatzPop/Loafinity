@@ -126,6 +126,20 @@ pub struct Abilities {
     #[serde(default)] pub folders_live: bool,
     /// The agent tells when work goes on in the background after a turn.
     #[serde(default)] pub tells_background: bool,
+    /// It is paid per use with an API key, so every model costs extra. `None`: it hasn't told, or never does.
+    #[serde(default)] pub by_key: Option<bool>,
+}
+
+impl Abilities {
+    /// What an agent tells when it is started, with what it can't know yet as it was told before.
+    pub fn after(mut self, old: &Self) -> Self {
+        if self.version.is_none() { self.version.clone_from(&old.version); }
+        if self.by_key.is_none() {
+            self.by_key = old.by_key;
+            if self.by_key == Some(true) { self.models.iter_mut().for_each(|m| m.costs_extra = true); }
+        }
+        self
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -187,6 +201,16 @@ pub trait Plugin: Send {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_an_agent_has_not_told_yet_stays_as_it_was() {
+        let told = |key, version: Option<&str>, extra| Abilities { by_key: key, version: version.map(Into::into), models: vec![Model { id: "m".into(), costs_extra: extra, ..Model::default() }], ..Abilities::default() };
+        let old = told(Some(true), Some("1"), true);
+        assert_eq!(told(None, None, false).after(&old), old);
+        assert_eq!(told(Some(false), Some("2"), false).after(&old), told(Some(false), Some("2"), false));
+        // Marked for another reason than a key.
+        assert_eq!(told(None, None, false).after(&told(None, None, true)), told(None, None, false));
+    }
 
     // The engine keeps plug-ins of different kinds side by side.
     #[test]

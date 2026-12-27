@@ -8,7 +8,7 @@
 
 use crate::{Millis, event::*, ids::*, plugin::{Abilities, Env, ImageData, Launch}, status::ChatState};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::{path::PathBuf, time::Duration};
 
 pub const PROTOCOL: u32 = 1;
 
@@ -102,6 +102,14 @@ pub enum Command {
     /// End the engine. Running chats go on, unless `stop_chats`.
     Quit { #[serde(default)] stop_chats: bool },
 }
+
+impl Command {
+    /// How long a screen waits for the answer before it takes the engine for stuck. Longer than an agent gets that is asked what it can do.
+    pub fn answer_within(&self) -> Duration { match self { Command::AddAgent { .. } | Command::AskAgent { .. } => WITH_DOWNLOAD + Duration::from_secs(15), _ => Duration::from_secs(60) } }
+}
+
+/// How long an agent gets to tell what it can do, when it may have to be downloaded first.
+const WITH_DOWNLOAD: Duration = Duration::from_secs(300);
 
 /// When a message goes to an agent that is working.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -207,6 +215,10 @@ pub struct AgentSetup { pub id: AgentId, pub name: String, pub talk: Talk, pub p
 
 impl AgentSetup {
     pub fn launch(&self, cwd: PathBuf) -> Launch { Launch { program: self.program.clone(), args: self.args.clone(), env: self.env.clone(), cwd } }
+    /// Whether its start command is a program that downloads the agent when it isn't there.
+    pub fn may_download(&self) -> bool { self.program.file_stem().and_then(|p| p.to_str()).is_some_and(|p| ["npx", "uvx", "bunx", "pnpx"].iter().any(|d| p.eq_ignore_ascii_case(d))) }
+    /// How long it gets to tell what it can do.
+    pub fn tells_within(&self) -> Duration { if self.may_download() { WITH_DOWNLOAD } else { Duration::from_secs(45) } }
 }
 
 /// An agent of the public list. Everything in it was written by strangers.
@@ -261,3 +273,18 @@ pub struct AgentUsage { pub agent: AgentId, pub tokens: Tokens, #[serde(default)
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Hit { pub chat: ChatId, pub seq: u64, pub at: Millis, /** The text around the find. */ pub text: String }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_agent_that_is_downloaded_first_gets_the_time_for_it() {
+        for (program, long) in [("npx", true), ("NPX.cmd", true), ("tools/uvx.exe", true), ("claude", false), ("my-npx", false)] {
+            let agent = AgentSetup { id: "x".into(), name: "X".into(), talk: Talk::Acp, program: program.into(), args: vec![], env: Env::default() };
+            assert_eq!((agent.may_download(), agent.tells_within() > Duration::from_secs(120)), (long, long), "{program}");
+            // Else the screen gives up before the engine can say why.
+            for c in [Command::AskAgent { agent: "x".into() }, Command::AddAgent { agent: agent.clone() }] { assert!(c.answer_within() > agent.tells_within()); }
+        }
+    }
+}

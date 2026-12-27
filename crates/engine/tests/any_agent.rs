@@ -45,6 +45,35 @@ async fn no_agent_starts_in_a_folder_before_it_is_trusted() {
     w.loaf(&["close", &chat]);
 }
 
+/// Claude loads skills, commands and plugins from these too, and with `-p` it never asks.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_extra_folder_must_be_trusted_too() {
+    let mut w = World::new(Talk::Claude, json!({}));
+    let at = |p: &str| { let f = w.dir.path().join(p); std::fs::create_dir_all(&f).unwrap(); f.to_str().unwrap().to_string() };
+    let (shop, one, two) = (at("shop"), at("one"), at("two"));
+    let refused = |r: &serde_json::Value, folder: &str| assert_eq!(*r, json!({ "kind": "problem", "problem": { "kind": "not_trusted", "folder": folder } }));
+    for text in [&["hello"][..], &[]] { refused(&w.loaf(&[&["start", "fake", "--folder", &shop, "--add-folder", &one], text].concat()), &one); }
+    assert!(w.loaf(&["list"])["chats"].as_array().unwrap().is_empty());
+    w.loaf(&["trust", &one]);
+    let chat = w.loaf(&["start", "fake", "hello", "--folder", &shop, "--add-folder", &one])["chat"].as_str().unwrap().to_string();
+    w.at_rest(&chat);
+    // While its agent runs, and without one.
+    for ends in [false, true] {
+        if ends { w.loaf(&["close", &chat]); }
+        refused(&w.loaf(&["set", &chat, "--add-folder", &two]), &two);
+        assert_eq!((w.line(&chat).folders.len(), w.line(&chat).running), (1, !ends));
+    }
+    // Chats from before there was such a question: asked before the agent starts, and the folder can be taken out without a yes.
+    w.kill_engine();
+    rusqlite::Connection::open(w.db()).unwrap().execute("UPDATE projects SET trusted = 0 WHERE name = 'one'", []).unwrap();
+    w.start_engine();
+    refused(&w.loaf(&["send", &chat, "more"]), &one);
+    assert_eq!(w.loaf(&["set", &chat, "--remove-folder", &one])["kind"], "ok");
+    assert_eq!(w.loaf(&["send", &chat, "more"])["kind"], "accepted");
+    w.at_rest(&chat);
+    w.loaf(&["close", &chat]);
+}
+
 /// Answers every request with this, and gives its address.
 fn serve(status: &'static str, body: String) -> String {
     let l = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -140,4 +169,59 @@ fn a_chat_is_marked_while_its_model_costs_extra() {
     let shop = w.dir.path().join("shop");
     let chat = w.loaf(&["start", "fake", "--model", "claude-fake", "--folder", shop.to_str().unwrap()])["chat"].as_str().unwrap().to_string();
     assert!(w.line(&chat).costs_extra);
+}
+
+/// Claude tells of a key only when a turn begins, and each chat may have another one.
+#[test]
+fn a_chat_paid_with_a_key_is_marked_by_what_its_own_agent_told() {
+    let w = World::new(Talk::Claude, json!({ "key": true, "version": "7.8.9" }));
+    let says = |chat: &str, text: &str| { assert_eq!(w.loaf(&["send", chat, text])["kind"], "accepted"); w.at_rest(chat); };
+    let list = || { let a = w.loaf(&["models", "fake"])["agents"][0]["abilities"].clone(); (a["version"].as_str().map(String::from), a["models"].as_array().unwrap().iter().all(|m| m["costs_extra"] == true)) };
+    let key = w.start("hello");
+    w.at_rest(&key);
+    assert!(w.line(&key).costs_extra);
+    // To ask the agent takes no turn, so it doesn't tell of the key: what was known stays.
+    assert_eq!(w.loaf(&["models", "fake", "--ask"])["kind"], "agents");
+    assert_eq!(list(), (Some("7.8.9".into()), true), "asked again");
+    says(&key, "more");
+    assert!(w.line(&key).costs_extra, "the agent was asked again");
+    // A second chat on a plan.
+    w.script(json!({ "version": "7.8.9" }));
+    let plan = w.start("hello");
+    w.at_rest(&plan);
+    assert!(!w.line(&plan).costs_extra);
+    assert_eq!(list(), (Some("7.8.9".into()), false), "what was told last");
+    says(&key, "more");
+    assert!(w.line(&key).costs_extra, "the other chat is on a plan");
+    // And a third with the key: the list is marked again.
+    w.script(json!({ "key": true, "version": "7.8.9" }));
+    let third = w.start("hello");
+    w.at_rest(&third);
+    assert!(w.line(&third).costs_extra && list().1);
+    w.loaf(&["rename", &plan, "On a plan"]);
+    says(&plan, "more");
+    assert!(!w.line(&plan).costs_extra, "the other chat has a key");
+    // Started again with the plan now: known when its turn begins.
+    w.script(json!({ "version": "7.8.9" }));
+    w.loaf(&["close", &key]);
+    assert!(w.line(&key).costs_extra);
+    says(&key, "again");
+    assert!(!w.line(&key).costs_extra);
+    for c in [&key, &plan, &third] { w.loaf(&["close", c]); }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_empty_chat_is_marked_as_soon_as_the_models_of_its_agent_are_known() {
+    for asked in [true, false] {
+        let w = World::new(Talk::Acp, json!({ "grok": true, "models": ["grok-fake", "claude-fake"] }));
+        let shop = w.dir.path().join("shop");
+        let empty = w.loaf(&["start", "fake", "--model", "claude-fake", "--folder", shop.to_str().unwrap()])["chat"].as_str().unwrap().to_string();
+        assert!(!w.line(&empty).costs_extra);
+        let mut s = Screen::new(&w, vec![]).await;
+        if asked { assert_eq!(w.loaf(&["models", "fake", "--ask"])["kind"], "agents"); } else { let other = w.start("hello"); w.at_rest(&other); w.loaf(&["close", &other]); }
+        assert!(w.line(&empty).costs_extra, "asked: {asked}");
+        // Screens are told too.
+        s.ask(Command::List).await.unwrap();
+        assert!(s.told.iter().any(|m| matches!(m, FromEngine::Chat { chat } if chat.costs_extra && chat.id.to_string() == empty)), "{:?}", s.told);
+    }
 }

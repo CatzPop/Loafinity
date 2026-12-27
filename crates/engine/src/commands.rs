@@ -115,7 +115,7 @@ impl Heart {
     fn start(&mut self, id: CommandId, w: Want, message: Option<(String, Vec<Attachment>)>) -> Result<Reply, Problem> {
         if self.store.agent(&w.agent)?.is_none() { return Err(Problem::NotThere { what: "agent".into() }); }
         // Also for an empty chat: the user is asked when it is made, not at its first message.
-        trusted(&self.store, &w.folder)?;
+        for f in std::iter::once(&w.folder).chain(&w.folders) { trusted(&self.store, f)?; }
         if let Some((_, a)) = &message { self.can_send(&w.agent, a, When::Soon)?; }
         let (chat, agent, folder, at) = (w.chat, w.agent.clone(), w.folder.clone(), now());
         let mut events: Vec<EventBody> = [w.model.clone().map(Setting::Model), w.effort.clone().map(Setting::Effort), (w.permissions != Permissions::default()).then_some(Setting::Permissions(w.permissions)), (!w.folders.is_empty()).then(|| Setting::Folders(w.folders.clone()))]
@@ -132,7 +132,7 @@ impl Heart {
             w.add_chat(&NewChat { id: chat, project: project.id, agent, at })?;
             if let Some(r) = &run { w.add_run(chat, &r.spec, &r.start.spec.log, &r.start.spec.pipe, at)?; }
             let events = w.add_events(chat, at, events)?;
-            mark_costs(w, chat)?;
+            mark_costs(w, chat, None)?;
             w.command_done(id, at, &Ok(reply.clone()))?;
             Ok(events)
         })?;
@@ -282,6 +282,8 @@ impl Heart {
     pub(crate) fn set(&mut self, id: CommandId, chat: ChatId, setting: Setting) -> Result<bool, Problem> {
         let c = self.chat(chat)?;
         let l = &c.line;
+        // Only new ones, so that one can always be taken out.
+        if let Setting::Folders(all) = &setting { for f in all.iter().filter(|f| !l.folders.contains(f)) { trusted(&self.store, f)?; } }
         let same = match &setting { Setting::Model(m) => l.model.as_ref() == Some(m), Setting::Effort(e) => l.effort.as_ref() == Some(e), Setting::Permissions(p) => l.permissions == *p, Setting::Folders(f) => l.folders == *f };
         let Some(r) = self.run_of(chat) else {
             if c.status.running { return Err(failed(UNREACHABLE)); }
@@ -327,7 +329,7 @@ impl Heart {
 
     /// Saves events of a command that is done with that.
     fn add(&mut self, id: CommandId, chat: ChatId, events: Vec<EventBody>) -> Result<(), Problem> {
-        let events = self.done(id, |w| { let e = w.add_events(chat, now(), events)?; mark_costs(w, chat)?; Ok(e) })?;
+        let events = self.done(id, |w| { let e = w.add_events(chat, now(), events)?; mark_costs(w, chat, None)?; Ok(e) })?;
         self.saved(chat, events);
         Ok(())
     }
