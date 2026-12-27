@@ -82,12 +82,14 @@ fn an_agent_that_dies_while_a_message_comes_in() {
 #[test]
 fn an_agent_that_dies_while_the_engine_is_away() {
     each(ALL, |agent| {
-        let mut w = world(agent, json!({ "turns": [{ "when": "slow", "do": [{ "tool": { "name": "Bash", "while_running": [{ "wait_ms": 1500 }, { "crash": {} }] } }] }] }));
+        let mut w = world(agent, json!({ "turns": [{ "when": "slow", "do": [{ "tool": { "name": "Bash", "while_running": [{ "wait_for": "die" }, { "crash": {} }] } }] }] }));
         let chat = w.start("slow");
         wait_for("the turn begins", || w.line(&chat).state == ChatState::Working && got(&w, "slow").1 == 1);
         let m = send(&w, &chat, "later", &["--after-turn"]);
+        let log = w.runs().join(format!("{}.log", run_of(&w, &chat)));
         w.kill_engine();
-        std::thread::sleep(std::time::Duration::from_millis(2500));
+        w.go("die");
+        wait_for("its keeper sees it end", || std::fs::read_to_string(&log).unwrap().contains(r#""kind":"ended""#));
         w.start_engine();
         dead(&w, &chat);
         // It never left the engine, so nobody needs to look for it.
@@ -132,13 +134,17 @@ fn a_screen_that_dies_changes_nothing() {
 fn the_three_ways_to_send_into_a_turn() {
     each(ALL, |agent| {
         let w = world(agent, json!({ "turns": [
-            { "when": "tool", "do": [{ "tool": { "name": "Bash", "while_running": [{ "wait_ms": 1500 }] } }, { "text": "the end" }] }, { "when": "hang", "do": [{ "text": "here I stay" }, { "hang": "quiet" }] }] }));
+            { "when": "tool soon", "do": [{ "tool": { "name": "Bash", "while_running": [{ "wait_for": "soon" }] } }, { "text": "the end" }] },
+            { "when": "tool after", "do": [{ "tool": { "name": "Bash", "while_running": [{ "wait_for": "after" }] } }, { "text": "the end" }] }, { "when": "hang", "do": [{ "text": "here I stay" }, { "hang": "quiet" }] }] }));
         let chat = w.start("hello");
         w.at_rest(&chat);
         let begins = |text: &str| { let m = send(&w, &chat, text, &[]); wait_for("its turn begins", || is(&w, &chat, &m, MessageState::TakenUp)); m };
         for (text, how) in [("soon", None), ("after", Some("--after-turn"))] {
             let first = begins(&format!("tool {text}"));
             let m = send(&w, &chat, text, how.as_slice());
+            // The tool runs until then.
+            if agent == Claude && how.is_none() { wait_for("it comes in during the tool", || got(&w, text).0 == 1); }
+            w.go(text);
             answered(&w, &chat, &m);
             answered(&w, &chat, &first);
             let all = w.history(&chat);

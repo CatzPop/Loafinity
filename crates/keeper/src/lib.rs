@@ -15,5 +15,6 @@ pub mod log;
 mod run;
 mod start;
 
+pub use job::hold_all_for_a_test;
 pub use run::run;
 pub use start::{Started, place, start, why_not_started};

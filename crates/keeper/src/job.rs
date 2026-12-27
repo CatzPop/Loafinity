@@ -1,6 +1,6 @@
 //! A Windows "job" holds the agent and all it starts, so they end together, and also when this keeper ends in whatever way.
 
-use std::{ffi::c_void, io, mem::{size_of, zeroed}, os::windows::io::AsRawHandle, process::Child, ptr::{null, null_mut}};
+use std::{ffi::c_void, io, mem::{size_of, zeroed}, os::windows::io::AsRawHandle, process::Child, ptr::{null, null_mut}, sync::Once};
 use windows_sys::Win32::{
     Foundation::{CloseHandle, HANDLE},
     System::JobObjects::{
@@ -29,16 +29,16 @@ pub(crate) fn only_its_own(pid: u32) -> bool {
 }
 
 impl Job {
-    pub fn new() -> io::Result<Self> { Self::named(None) }
-    fn named(name: Option<&str>) -> io::Result<Self> {
+    // Leaving is allowed for who asks for it. Else an engine or an app that an agent starts for the user would end with this chat.
+    pub fn new() -> io::Result<Self> { Self::make(None, JOB_OBJECT_LIMIT_BREAKAWAY_OK) }
+    fn make(name: Option<&str>, more: u32) -> io::Result<Self> {
         let name = name.map(wide);
         unsafe {
             let job = CreateJobObjectW(null(), name.as_ref().map_or(null(), |n| n.as_ptr()));
             if job.is_null() { return Err(io::Error::last_os_error()); }
             let job = Self(job);
             let mut i: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = zeroed();
-            // Leaving is allowed for who asks for it. Else an engine or an app that an agent starts for the user would end with this chat.
-            i.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+            i.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | more;
             ok(SetInformationJobObject(job.0, JobObjectExtendedLimitInformation, (&raw const i).cast(), size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32))?;
             Ok(job)
         }
@@ -50,10 +50,12 @@ impl Job {
         // Whoever started it may only now come to ask whether it is in a job. The name says that this one is its only one.
         let mut in_job = 0;
         let free = unsafe { IsProcessInJob(GetCurrentProcess(), null_mut(), &mut in_job) } != 0 && in_job == 0;
-        let job = Self::named(free.then(|| own_name(std::process::id())).as_deref())?;
-        ok(unsafe { AssignProcessToJobObject(job.0, GetCurrentProcess()) })?;
+        Self::make(free.then(|| own_name(std::process::id())).as_deref(), JOB_OBJECT_LIMIT_BREAKAWAY_OK)?.hold_me()
+    }
+    fn hold_me(self) -> io::Result<()> {
+        ok(unsafe { AssignProcessToJobObject(self.0, GetCurrentProcess()) })?;
         // Closing it would end this program.
-        std::mem::forget(job);
+        std::mem::forget(self);
         Ok(())
     }
 
@@ -70,6 +72,12 @@ impl Job {
     }
 
     pub fn end_all(&self) { unsafe { TerminateJobObject(self.0, 1) }; }
+}
+
+/// For tests and trials: all this program starts from now on, keepers and their agents too, ends with it, however it ends. No keeper can go free then.
+pub fn hold_all_for_a_test() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| Job::make(None, 0).and_then(Job::hold_me).expect("a job for what this test starts"));
 }
 
 fn ok(answer: i32) -> io::Result<()> { if answer == 0 { Err(io::Error::last_os_error()) } else { Ok(()) } }

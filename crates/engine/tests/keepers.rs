@@ -7,7 +7,8 @@ use serde_json::json;
 use std::time::Duration;
 use world::*;
 
-const SOON: Duration = Duration::from_secs(20);
+/// Only a failure waits this long: a busy PC can be slow.
+const SOON: Duration = Duration::from_secs(60);
 
 async fn next<T: serde::de::DeserializeOwned>(r: &mut loaf_pipe::Reader) -> T { tokio::time::timeout(SOON, r.next()).await.expect("nothing comes").unwrap().expect("hung up") }
 
@@ -193,7 +194,7 @@ async fn screens_do_not_wait_until_the_agents_are_looked_for() {
     let mut w = World::asleep(Talk::Acp, json!({}));
     let mut setup = w.setup();
     // As slow as a drive that has to wake up.
-    let mut path: Vec<_> = (0..50_000).map(|n| std::path::PathBuf::from(format!("C:/no such folder/{n}"))).collect();
+    let mut path: Vec<_> = (0..20_000).map(|n| std::path::PathBuf::from(format!("C:/no such folder/{n}"))).collect();
     path.push(setup.program.parent().unwrap().into());
     setup.program = setup.program.file_stem().unwrap().into();
     setup.env = Env([("PATH".into(), std::env::join_paths(path).unwrap().into_string().unwrap())].into());

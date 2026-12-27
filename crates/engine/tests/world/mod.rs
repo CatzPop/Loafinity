@@ -4,7 +4,7 @@
 use loaf_core::{command::*, event::*, ids::*, plugin::{Env, RunSpec}};
 use serde_json::Value;
 use std::{io::{BufRead, BufReader}, os::windows::{io::AsRawHandle, process::CommandExt}, path::{Path, PathBuf}, process::{Child, ChildStdout, Command as Program, Stdio}, time::{Duration, Instant}};
-use windows_sys::Win32::{Foundation::CloseHandle, System::{Pipes::GetNamedPipeServerProcessId, Threading::{OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject}}};
+use windows_sys::Win32::{Foundation::{CloseHandle, ERROR_PIPE_BUSY}, System::{Pipes::GetNamedPipeServerProcessId, Threading::{OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject}}};
 
 const NO_WINDOW: u32 = 0x0800_0000;
 
@@ -22,6 +22,7 @@ impl World {
     pub fn new(talk: Talk, script: Value) -> Self { let mut w = Self::asleep(talk, script); w.start_engine(); w }
     /// The engine isn't started yet, so the history can be prepared.
     pub fn asleep(talk: Talk, script: Value) -> Self {
+        loaf_keeper::hold_all_for_a_test();
         let dir = tempfile::tempdir().unwrap();
         for d in ["data", "agent", "shop"] { std::fs::create_dir(dir.path().join(d)).unwrap(); }
         let script_file = dir.path().join("script.json");
@@ -35,6 +36,8 @@ impl World {
     }
     /// For the agents that start from now on.
     pub fn script(&self, script: Value) { std::fs::write(self.dir.path().join("script.json"), script.to_string()).unwrap(); }
+    /// For a script with `wait_for`.
+    pub fn go(&self, file: &str) { std::fs::write(self.dir.path().join("agent").join(file), "").unwrap(); }
     pub fn setup(&self) -> AgentSetup { self.store().agents().unwrap().into_iter().map(|a| a.setup).find(|s| s.id.0 == "fake").unwrap() }
 
     /// The history itself. Only while no engine runs.
@@ -135,18 +138,32 @@ pub fn events(all: &[FromEngine]) -> Vec<Event> { all.iter().filter_map(|m| matc
 pub fn text(all: &[Event]) -> String { all.iter().filter_map(|e| match &e.body { EventBody::Text { text, .. } => Some(text.as_str()), _ => None }).collect::<Vec<_>>().join("\n") }
 pub fn count(all: &[Event], f: impl Fn(&EventBody) -> bool) -> usize { all.iter().filter(|e| f(&e.body)).count() }
 pub fn wait_for(what: &str, mut f: impl FnMut() -> bool) {
-    let end = Instant::now() + Duration::from_secs(30);
-    while !f() { assert!(Instant::now() < end, "never: {what}"); std::thread::sleep(Duration::from_millis(50)); }
+    // On a PC that is busy with other things one look can take many seconds. So it gives up only when it has looked often enough too.
+    let (began, mut looks) = (Instant::now(), 0);
+    while !f() {
+        looks += 1;
+        let waited = began.elapsed().as_secs();
+        assert!(waited < 30 || looks < 200 && waited < 300, "never: {what} ({looks} looks in {waited} s)");
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 /// By force, and its agent with it.
 pub fn kill_keeper(run: &str) { assert!(end_keeper(run), "there is no keeper"); }
-/// Until it is gone. `false`: it wasn't there.
+/// Until it is gone. `false`: it wasn't there, or this test plays it itself.
 fn end_keeper(run: &str) -> bool {
-    let Ok(pipe) = std::fs::File::options().read(true).write(true).open(format!(r"\\.\pipe\loaf-keeper-{run}")) else { return false };
+    let mut tries = 0;
+    let pipe = loop {
+        match std::fs::File::options().read(true).write(true).open(format!(r"\\.\pipe\loaf-keeper-{run}")) {
+            Ok(p) => break p,
+            // Somebody else is just being let in: it is there.
+            Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY.cast_signed()) && tries < 1000 => { tries += 1; std::thread::sleep(Duration::from_millis(1)); }
+            Err(_) => return false,
+        }
+    };
     let mut pid = 0;
     unsafe {
-        if GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut pid) == 0 { return false; }
+        if GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut pid) == 0 || pid == std::process::id() { return false; }
         let h = OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, 0, pid);
         if h.is_null() { return false; }
         let ended = TerminateProcess(h, 1) != 0;

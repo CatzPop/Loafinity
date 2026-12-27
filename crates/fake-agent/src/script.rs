@@ -89,6 +89,8 @@ pub enum Step {
     Raw(Value),
     Stderr(String),
     WaitMs(u64),
+    /// Until this file is in the agent's folder: so the test says when it goes on, and no clock does. Ends by itself after ten minutes.
+    WaitFor(String),
     Hang(Hang),
     Crash(Crash),
     /// The turn ends with an error.
@@ -214,8 +216,8 @@ fn check(steps: &mut [Step], dialect: Dialect, place: Place, nr: &mut usize) -> 
     for s in steps {
         match s {
             Step::Crash(c) => { *nr += 1; c.nr = *nr; }
-            Step::Limits(_) | Step::Raw(_) | Step::Stderr(_) | Step::WaitMs(_) | Step::Hang(_) => {}
-            _ if place == Place::After => bail!("only limits, raw, stderr, wait_ms, hang and crash can come after a turn, not {s:?}"),
+            Step::Limits(_) | Step::Raw(_) | Step::Stderr(_) | Step::WaitMs(_) | Step::WaitFor(_) | Step::Hang(_) => {}
+            _ if place == Place::After => bail!("only limits, raw, stderr, wait_ms, wait_for, hang and crash can come after a turn, not {s:?}"),
             Step::Tool(_) | Step::Question(_) | Step::Request { .. } if place == Place::InTool => bail!("one tool or question at a time: not {s:?} inside a tool"),
             Step::Tool(t) => {
                 for part in [&mut t.while_asked, &mut t.while_running] { check(part, dialect, Place::InTool, nr)? }

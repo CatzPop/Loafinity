@@ -11,7 +11,7 @@ unsafe extern "system" {
 }
 
 /// A program of this trial. Frozen, it goes on when this is dropped.
-pub struct Proc { pub pid: u32, handle: HANDLE, frozen: bool }
+pub struct Proc { pub pid: u32, handle: HANDLE, /** In milliseconds since 1970. */ began: Millis, frozen: bool }
 
 impl Proc {
     /// `None`: it is gone. Windows gives out the number of a program that ended again, maybe to the same program of a run beside this one. So its
@@ -20,7 +20,7 @@ impl Proc {
         unsafe {
             let handle = OpenProcess(PROCESS_TERMINATE | PROCESS_SUSPEND_RESUME | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, 0, pid);
             if handle.is_null() { return None; }
-            let p = Self { pid, handle, frozen: false };
+            let mut p = Self { pid, handle, began: 0, frozen: false };
             // One that has ended stays in the lists of Windows as long as any program looks at it.
             if WaitForSingleObject(handle, 0) != WAIT_TIMEOUT { return None; }
             let mut t = [FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 }; 4];
@@ -28,15 +28,17 @@ impl Proc {
             if GetProcessTimes(handle, began, ended, kernel, user) == 0 { return None; }
             // Counted from 1601, in ten millionths of a second.
             let began = ((u64::from(began.dwHighDateTime) << 32 | u64::from(began.dwLowDateTime)) / 10_000).saturating_sub(11_644_473_600_000);
-            if i128::from(began) > i128::from(there) { return None; }
+            p.began = began as Millis;
+            if p.began > there { return None; }
             let (mut path, mut len) = ([0u16; 1024], 1024);
             if QueryFullProcessImageNameW(handle, 0, path.as_mut_ptr(), &mut len) == 0 { return None; }
             let path = String::from_utf16_lossy(&path[..len as usize]);
             path.rsplit('\\').next().is_some_and(|f| f.starts_with(name)).then_some(p)
         }
     }
-    /// A program this one started that is still there. `there`: as in `open`.
-    pub fn child_of(parent: u32, name: &str, there: Millis) -> Option<Self> {
+    /// A program this one started that is still there. `there`: as in `open`. One without a parent keeps the number of its parent for good, and this one
+    /// may have got that number since. So a program that is older isn't meant.
+    pub fn child(&self, name: &str, there: Millis) -> Option<Self> {
         let mut found = None;
         unsafe {
             let all = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
@@ -44,7 +46,7 @@ impl Proc {
             e.dwSize = size_of::<PROCESSENTRY32W>() as u32;
             let mut more = Process32FirstW(all, &mut e);
             while more != 0 && found.is_none() {
-                if e.th32ParentProcessID == parent { found = Self::open(e.th32ProcessID, name, there); }
+                if e.th32ParentProcessID == self.pid { found = Self::open(e.th32ProcessID, name, there).filter(|p| p.began >= self.began); }
                 more = Process32NextW(all, &mut e);
             }
             CloseHandle(all);

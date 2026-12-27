@@ -220,6 +220,10 @@ impl<T: Talk> Player<T> {
             Step::Raw(v) => out::say(v),
             Step::Stderr(t) => eprintln!("{t}"),
             Step::WaitMs(ms) => self.wait(*ms)?,
+            Step::WaitFor(file) => {
+                let (file, began) = (self.dir.join(file), Instant::now());
+                while !file.exists() { if began.elapsed() > Duration::from_secs(600) { exit(5) } self.wait(20)?; }
+            }
             Step::Hang(Hang::Quiet) => loop { if self.closed { exit(0) } self.hear(None)?; },
             Step::Hang(Hang::Deaf) => { std::thread::sleep(Duration::from_secs(600)); exit(5) }
             Step::Crash(c) => if c.every_time || self.first_time(c.nr) {
