@@ -558,3 +558,25 @@ async fn who_watches_a_chat_that_could_not_be_deleted_does_not_wait_for_good() {
     let watch = tokio::task::spawn_blocking(move || { let all = w.at_rest(&name); (w, all) });
     assert_eq!(still_waits(&tokio::time::timeout(SOON, watch).await.expect("it waits for good").unwrap().1), 1);
 }
+
+/// The engine died between saving it as sent and handing it over, and the agent has ended meanwhile.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_the_keeper_never_had_waits_again() {
+    for talk in [Talk::Claude, Talk::Acp] {
+        let mut w = World::asleep(talk, json!({}));
+        let (chat, run, message) = w.half_started(&w.setup(), "one", true);
+        let mut l = loaf_pipe::Listener::bind(&format!("loaf-keeper-{run}")).unwrap();
+        w.start_engine();
+        let (_r, mut to, _) = engine(&mut l).await;
+        begins_with(&mut to, run, chat, 4).await;
+        play(&mut to, [record(4, Said::Ended { code: Some(1), asked: false })]).await;
+        let name = chat.to_string();
+        wait_for("the end is saved", || !w.line(&name).running);
+        let all = w.history(&name);
+        assert!(all.iter().any(|e| e.body == EventBody::MessageMoved { message, state: MessageState::Waiting }) && still_waits(&all) == 1, "{talk:?}: {all:#?}");
+        assert_eq!(w.loaf(&["resume", &name])["kind"], "ok");
+        wait_for("it is answered", || is_answered(&w, &name));
+        assert_eq!(w.agent_got().iter().filter(|g| matches!(g.what, loaf_fake_agent::tally::What::Message { .. })).count(), 1);
+        w.loaf(&["close", &name]);
+    }
+}

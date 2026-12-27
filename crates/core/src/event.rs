@@ -139,7 +139,7 @@ pub enum MessageState {
     Answered,
     /// After a crash nobody can tell whether it arrived: the user is asked.
     Unclear,
-    /// The user took it back before it was sent.
+    /// The user took it back before it was sent, or nobody could tell whether it arrived and the user left it at that.
     TakenBack,
 }
 

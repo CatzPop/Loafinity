@@ -353,10 +353,10 @@ impl Run {
         for message in sent {
             unsure |= self.unread || self.in_log(message);
             let Some(state) = self.fate(message) else { continue };
-            cut |= state == MessageState::TakenUp;
+            cut |= state != MessageState::Waiting;
             told.push(EventBody::MessageMoved { message, state });
         }
-        // The agent had one and never began with it, or never got to say so: that is a turn cut off, not a chat that is done.
+        // The agent had one, or may have had it, and never began with it or never got to say so: that is a turn cut off, not a chat that is done.
         if cut { told.push(EventBody::TurnEnded { end: TurnEnd::CutOff, need: None }); }
         new.order.extend(told.iter().map(|_| None));
         let at = end.len() - 1;
@@ -564,7 +564,8 @@ impl Heart {
             if let Some(m) = run.again.as_ref().and_then(|a| a.front().copied()) {
                 let lines = match self.store.message(m)?.filter(|m| m.state == MessageState::Sent).map(|m| lines_for(&self.store, &*run.plugin, &m, m.when == When::Now)).transpose()? {
                     Some(Ok(lines)) => Some(lines),
-                    // The agent works on it. Asked again when that changes.
+                    // The agent works on it. Asked again when that changes. It holds up nothing that could go now: as long as it is on its way,
+                    // one that is to break in has to wait as well.
                     Some(Err(None)) => { at_work = true; None }
                     Some(Err(Some(e))) => { tracing::error!(run = %id, message = %m, "a message can't be sent again: {e}"); run.on_way.remove(&m); Some(vec![]) }
                     None => { run.on_way.remove(&m); Some(vec![]) }

@@ -3,7 +3,8 @@
 
 use loaf_core::{command::*, event::*, ids::*, plugin::{Env, RunSpec}};
 use serde_json::Value;
-use std::{io::{BufRead, BufReader}, os::windows::process::CommandExt, path::{Path, PathBuf}, process::{Child, ChildStdout, Command as Program, Stdio}, time::{Duration, Instant}};
+use std::{io::{BufRead, BufReader}, os::windows::{io::AsRawHandle, process::CommandExt}, path::{Path, PathBuf}, process::{Child, ChildStdout, Command as Program, Stdio}, time::{Duration, Instant}};
+use windows_sys::Win32::{Foundation::CloseHandle, System::{Pipes::GetNamedPipeServerProcessId, Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess}}};
 
 const NO_WINDOW: u32 = 0x0800_0000;
 
@@ -131,6 +132,18 @@ pub fn count(all: &[Event], f: impl Fn(&EventBody) -> bool) -> usize { all.iter(
 pub fn wait_for(what: &str, mut f: impl FnMut() -> bool) {
     let end = Instant::now() + Duration::from_secs(30);
     while !f() { assert!(Instant::now() < end, "never: {what}"); std::thread::sleep(Duration::from_millis(50)); }
+}
+
+/// By force, and its agent with it.
+pub fn kill_keeper(run: &str) {
+    let pipe = std::fs::File::options().read(true).write(true).open(format!(r"\\.\pipe\loaf-keeper-{run}")).unwrap();
+    let mut pid = 0;
+    unsafe {
+        assert_ne!(GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut pid), 0);
+        let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
+        assert!(!h.is_null() && TerminateProcess(h, 1) != 0);
+        CloseHandle(h);
+    }
 }
 
 /// A screen that stays connected, and keeps what it was told.

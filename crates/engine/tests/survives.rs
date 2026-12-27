@@ -5,8 +5,7 @@ mod world;
 use loaf_core::{command::*, event::*, status::ChatState};
 use loaf_fake_agent::tally::What;
 use serde_json::json;
-use std::{os::windows::{io::AsRawHandle, process::CommandExt}, process::{Command as Program, Stdio}, time::Duration};
-use windows_sys::Win32::{Foundation::CloseHandle, System::{Pipes::GetNamedPipeServerProcessId, Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess}}};
+use std::{os::windows::process::CommandExt, process::{Command as Program, Stdio}, time::Duration};
 use world::*;
 
 const BOTH: [Talk; 2] = [Talk::Claude, Talk::Acp];
@@ -68,17 +67,6 @@ fn a_message_that_was_accepted_arrives_once() {
         assert_eq!(got, (0..=15).map(|n| format!("message {n}.")).collect::<Vec<_>>());
         assert_eq!(text(&w.history(&chat)), (0..=15).map(|n| format!("You said: message {n}.")).collect::<Vec<_>>().join("\n"));
         w.loaf(&["close", &chat]);
-    }
-}
-
-fn kill_keeper(run: &str) {
-    let pipe = std::fs::File::options().read(true).write(true).open(format!(r"\\.\pipe\loaf-keeper-{run}")).unwrap();
-    let mut pid = 0;
-    unsafe {
-        assert_ne!(GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut pid), 0);
-        let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
-        assert!(!h.is_null() && TerminateProcess(h, 1) != 0);
-        CloseHandle(h);
     }
 }
 

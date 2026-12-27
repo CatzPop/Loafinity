@@ -60,8 +60,8 @@ One SQLite file in the user's app data folder. Only the engine opens it.
 |---|---|
 | Window or test program | Nothing; the engine works on |
 | Engine | The keeper goes on and keeps writing. The new engine asks the keeper what it passed on, and reads on |
-| Agent | The turn, or a message on its way, is marked cut off, so the chat shows as stopped, also while a message still waits; open approvals are gone. `resume` brings the chat back |
-| Keeper, or the whole PC | The agent ends with it. On resume the engine looks for the message id in the agent's own history. Found: not sent again. Not there: sent. Can't tell: the chat asks the user |
+| Agent | The turn, or a message on its way, is marked cut off, so the chat shows as stopped, also while a message still waits; open approvals are gone. As soon as the end is seen the engine looks for the message id in the agent's own history (Grok tells it only on `resume`). Found: not sent again. Not there: it waits again, and goes out on `resume`. Can't tell: the chat asks the user. `resume` brings the chat back |
+| Keeper, or the whole PC | The agent ends with it. What became of a message on its way is looked up as for the agent |
 
 After a PC restart nothing starts by itself: chats show as stopped until the user continues them.
 
