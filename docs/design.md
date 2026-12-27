@@ -42,6 +42,10 @@ One SQLite file in the user's app data folder. Only the engine opens it.
 - Live pieces of text are not saved; the finished block is.
 - **The key trick:** the new events and "read up to here" in the keeper's log are saved in one step. After a crash the engine reads on
   from that spot: nothing is lost, nothing is saved twice.
+- **A plug-in remembers things** (a half-written block, an open approval, which reply belongs to which request), so it can't just start
+  in the middle. After a restart the engine feeds it that agent process's whole log again from the start, and skips every event it already
+  saved. So a plug-in must give the same events, with the same numbers, for the same log. If long logs make this slow, its memory is saved
+  together with the read position instead.
 - Before a new version changes the tables it copies the file. An older app refuses a newer file.
 - A file that can't be read is never replaced by an empty one: the engine stops and says so.
 
@@ -55,7 +59,7 @@ One SQLite file in the user's app data folder. Only the engine opens it.
 | Window or test program | Nothing; the engine works on |
 | Engine | The keeper goes on and keeps writing. The new engine asks the keeper what it passed on, and reads on |
 | Agent | The turn is marked cut off, open approvals are gone. `resume` brings the chat back |
-| Keeper, or the whole PC | The agent ends with it. On resume the plug-in looks for the message id in the agent's own history. Found: not sent again. Not there: sent. Can't tell: the chat asks the user |
+| Keeper, or the whole PC | The agent ends with it. On resume the engine looks for the message id in the agent's own history. Found: not sent again. Not there: sent. Can't tell: the chat asks the user |
 
 After a PC restart nothing starts by itself: chats show as stopped until the user continues them.
 
@@ -71,12 +75,15 @@ OpenCode). With "send now" the user can choose to break into the turn where the 
 - For each chat the version of the agent is saved. A version we haven't tried gives a note in the log, not a block.
 
 ## Rules for plug-ins
-1. A plug-in translates and nothing else: no files, no database, no decisions. So it can be tested by feeding it a recording.
+1. A plug-in translates and nothing else: it opens no files, no database, and decides nothing. So it can be tested by feeding it a recording.
+   Claude's history can only be read from its file: the plug-in says which file and what the text in it means, the engine reads it.
 2. It says what the agent can do, asked from the agent where possible. The screens offer only that, and never guess.
 3. Extras of one agent stay in a small add-on: Grok's limits are an add-on to `acp`.
 4. **For others ACP is the plug-in format.** A user adds an agent with a name and a start command; the public ACP list gives a pick list.
    Whoever has an agent without ACP writes an ACP adapter for it, in any language. We need no plug-in format of our own.
 5. The four permission words (ask first, edits ok, auto, plan only) are matched to each agent's own. No match: not offered.
+
+6. We offer agents no file or terminal service, though ACP allows it. An agent does that itself, so it never waits for an engine that is away.
 
 ## How a window and a phone talk to the engine
 - One language for all: commands in, answers and events out, as JSON. First a picture of everything, then only changes, with a number.
@@ -95,7 +102,7 @@ OpenCode). With "send now" the user can choose to break into the turn where the 
 
 ## Riskiest parts, and the smallest test for each
 1. **A chat outlives the engine.** Fake agent counts to 10,000 while the engine is ended by force 100 times. The saved history must hold
-   every number once.
+   every number once. Also end it in the middle of a text block and with an approval open.
 2. **Never sent twice.** End the engine, the keeper or the agent by force at every step of sending. The fake agent counts what it got:
    never two, and every "unclear" shows up as a question.
 3. **Keepers on Windows.** Start the engine from a terminal, from another app and at login, then close that. The keeper must live, and no
@@ -103,12 +110,15 @@ OpenCode). With "send now" the user can choose to break into the turn where the 
 4. **One set of commands for two different agents.** Feed the recordings of the live chats of 2026-12-26 to both plug-ins: the same story
    must give the same events.
 5. **Really any agent.** A third ACP agent runs with only a name and a start command.
-6. **Agents change under us.** Parts of what we use are not in the docs (Claude's approval flag, its week limit, Grok's limits). A
+6. **Agents change under us.** Parts of what we use are not in the docs (Claude's approval flag, its week limit and where its history
+   file lies, Grok's limits). A
    small live check per agent says in a minute what no longer fits; a missing extra hides its part of the screen, no more.
 7. **The database survives.** End the engine while it writes, fill the disk, damage the file: it never starts empty over old data.
 
 ## Build choices
-- Rust; one workspace, small crates: `core` (events, commands), `keeper`, `store`, `agents`, `engine`, `cli`, `fake-agent`.
+- Rust; one workspace, small crates: `core` (events, commands, what a plug-in must offer), `keeper`, `store`, `agent-claude`, `agent-acp`,
+  `engine`, `cli`, `fake-agent`, `trial`.
 - SQLite built in, so nobody installs a database.
 - Built for Windows. What is Windows only stays in one place, so other systems aren't ruled out.
-- To save memory an idle agent is ended after 30 minutes and resumed with the next message. Its chat stays as it was.
+- **Claude's suggestion, for the user to confirm:** to save memory, an agent that has been idle for 30 minutes is ended and resumed with the
+  next message. Never while it has work running in the background, or when the agent can't tell. Its chat stays as it was.

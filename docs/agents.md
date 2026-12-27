@@ -4,7 +4,7 @@ Research of 2026-12-26 for the core design. How sure each fact is:
 - **[seen]** seen on this PC. **[catz]** what Catz Code's working code relies on today; not tried again for this file.
 - **[source]** read in the agent's own source code. **[docs]** only from its official docs.
 
-Live tests so far, all 2026-12-26 with the user's OK: three tiny Claude chats on Haiku and four tiny
+Live tests so far, all 2026-12-26 with the user's OK: four tiny Claude chats on Haiku and four tiny
 Grok chats on Grok 4.7.
 
 ## Side by side
@@ -30,7 +30,8 @@ Grok chats on Grok 4.7.
 - Limits came by themselves in each chat that ran a tool: percent and reset time for 5 hours and week (`unifiedWindows`). The stopped
   chat got none.
 - **Crash** (ended by force while an approval was open), then resumed: it did nothing by itself, and the open approval and its tool
-  call were gone. Our message was in Claude's own history file under our `uuid`.
+  call were gone. Our message was already in Claude's own history file under our `uuid` right after the crash, before resuming. After
+  `--resume` nothing is replayed to us, so that file is the only way to check.
 - **The same message sent again with the same `uuid` was run again.** Claude doesn't stop doubles. But the engine can: look for the
   `uuid` in the history before sending again.
 
