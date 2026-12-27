@@ -5,9 +5,11 @@ use loaf_core::{event::*, plugin::Model};
 use serde_json::{Value, json};
 
 pub const LIMITS: &str = "_x.ai/account/usage";
-/// Both only from its public source, never seen live. The answers' words are a guess too.
+/// These three only from its public source (commit 2bdd1d6), the words of the answers too; never seen live.
 pub const QUESTION: &str = "_x.ai/ask_user_question";
 pub const PLAN: &str = "_x.ai/exit_plan_mode";
+/// A form of an MCP server: ACP's own form with other words around it.
+pub const MCP_FORM: &str = "_x.ai/mcp/elicit";
 
 /// From the answer to `initialize`.
 pub fn is_grok(init: &Value) -> bool {

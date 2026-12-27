@@ -40,7 +40,7 @@ fn a_whole_turn() {
     let id = format!("message-{m}");
     c.say(json!({ "id": id, "result": { "stopReason": "end_turn", "usage": { "inputTokens": 9, "outputTokens": 3, "thoughtTokens": 1 } } }));
     let e = events(&c.outs);
-    assert_eq!(kinds(&e), ["session_known", "turn_started", "taken_up", "text", "tool_started", "asked", "ask_answered", "tool_ended", "tokens_used", "answered", "turn_ended:finished"]);
+    assert_eq!(kinds(&e), ["session_known", "turn_started", "taken_up", "text", "tool_started", "asked", "ask_answered", "tool_ended", "tokens_used", "turn_ended:finished", "answered"]);
     assert!(e.iter().any(|e| matches!(e, EventBody::ToolEnded { ok: true, files, .. } if files.len() == 1)));
     assert!(e.iter().any(|e| matches!(e, EventBody::TokensUsed { tokens } if tokens.thinking == Some(1) && tokens.context == Some(5) && tokens.cache_read.is_none())));
     assert_eq!(play(&mut plugin(), &c.log).iter().filter(|o| !matches!(o, Out::Send(_))).collect::<Vec<_>>(), c.outs.iter().filter(|o| !matches!(o, Out::Send(_))).collect::<Vec<_>>());
@@ -61,7 +61,7 @@ fn a_stop_answers_open_questions_as_cancelled_also_late_ones() {
     assert_eq!(c.last()["id"], "late");
     // Some agents end a stopped turn with an error.
     let end = c.say(json!({ "id": format!("message-{m}"), "error": { "code": -32603, "message": "aborted" } }));
-    assert_eq!(kinds(&events(&end)), ["tool_ended", "answered", "turn_ended:stopped"]);
+    assert_eq!(kinds(&events(&end)), ["tool_ended", "turn_ended:stopped", "answered"]);
     assert_eq!(end.last(), Some(&Out::Ready(Readiness::ForTurn)));
 }
 
@@ -131,4 +131,186 @@ fn signing_in_is_the_users() {
     let id = c.last()["id"].clone();
     let outs = c.say(json!({ "id": id, "error": { "code": -32000, "message": "Authentication required" } }));
     assert!(matches!(events(&outs)[1], EventBody::TurnEnded { end: TurnEnd::Failed { why: FailWhy::SignIn, .. }, .. }));
+}
+
+fn chunk(text: &str) -> Value { json!({ "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": text } }) }
+fn permission(id: i32, session: &str, call: Value) -> Value {
+    json!({ "id": id, "method": "session/request_permission", "params": { "sessionId": session, "toolCall": call, "options": [{ "optionId": "y", "name": "Yes", "kind": "allow_once" }, { "optionId": "s", "name": "For this session", "kind": "allow_session" }, { "optionId": "n", "name": "No", "kind": "reject_once" }] } })
+}
+fn grok(spec: RunSpec, session: Value) -> Chat {
+    let mut c = Chat::new(spec);
+    c.reply(json!({ "protocolVersion": 1, "agentCapabilities": { "_meta": { "x.ai/x": {} } }, "_meta": { "defaultAuthMethodId": "saved" } }));
+    c.reply(json!({}));
+    c.reply(session);
+    c
+}
+fn grok_modes(now: &str) -> Value { json!({ "sessionId": "s1", "modes": { "currentModeId": now, "availableModes": [{ "id": "default" }, { "id": "plan" }] } }) }
+
+#[test]
+fn an_approval_shows_what_will_run() {
+    let mut c = plain();
+    c.tell(&message().1);
+    c.update(json!({ "sessionUpdate": "tool_call", "toolCallId": "t1", "title": "Run", "kind": "execute", "status": "in_progress", "rawInput": { "command": "ls" } }));
+    let ask = asked(&c.say(permission(1, "s1", json!({ "toolCallId": "t1", "rawInput": { "command": "git", "args": ["push", "--force"], "cwd": "C:\\other" } }))));
+    assert_eq!((ask.title.as_str(), ask.details.as_str()), ("Run", "git\nargs: [\"push\",\"--force\"]\ncwd: C:\\other"));
+    let AskWhat::Approval { options, .. } = &ask.what else { panic!() };
+    assert_eq!(options.iter().map(|o| o.what).collect::<Vec<_>>(), [ChoiceKind::AllowOnce, ChoiceKind::AllowAlways, ChoiceKind::DenyOnce], "a new kind of yes is never a no");
+    // A question that repeats nothing is about what was told before.
+    assert_eq!(asked(&c.say(permission(2, "s1", json!({ "toolCallId": "t1" })))).details, "ls");
+}
+
+#[test]
+fn a_late_piece_starts_no_second_tool() {
+    let mut c = plain();
+    c.tell(&message().1);
+    c.update(json!({ "sessionUpdate": "tool_call", "toolCallId": "t1", "title": "Run", "status": "completed" }));
+    for late in [json!({ "sessionUpdate": "tool_call_update", "toolCallId": "t1", "content": [] }), json!({ "sessionUpdate": "tool_call_update", "toolCallId": "t1", "status": "completed" })] { assert_eq!(c.update(late), []); }
+    assert_eq!(kinds(&events(&c.update(chunk("a")))), Vec::<String>::new());
+    // Some agents count their tools from 1 in every turn.
+    assert_eq!(kinds(&events(&c.update(json!({ "sessionUpdate": "tool_call", "toolCallId": "t1", "title": "Run", "status": "in_progress" })))), ["text", "tool_started"]);
+}
+
+#[test]
+fn a_helpers_settings_and_tools_are_its_own() {
+    let options = |m: &str| json!([{ "id": "m", "category": "model", "type": "select", "currentValue": m, "options": [{ "value": "a", "name": "A" }, { "value": "b", "name": "B" }] }]);
+    let mut c = started(spec(), json!({}), json!({ "sessionId": "s1", "configOptions": options("a") }));
+    let update = |s: &str| json!({ "method": "session/update", "params": { "sessionId": s, "update": { "sessionUpdate": "config_option_update", "configOptions": options("b") } } });
+    assert_eq!(c.say(update("s2")), []);
+    assert_eq!(kinds(&events(&c.say(update("s1")))), ["setting:model"]);
+    c.tell(&message().1);
+    let outs = c.say(permission(1, "s2", json!({ "toolCallId": "x", "title": "Run it", "rawInput": { "command": "ls" } })));
+    assert_eq!(kinds(&events(&outs)), ["asked"]);
+    let ask = asked(&outs);
+    assert_eq!((ask.tool, ask.title.as_str(), ask.details.as_str()), (None, "Run it", "ls"));
+}
+
+#[test]
+fn a_refused_mode_is_not_shown() {
+    let modes = json!({ "sessionId": "s1", "modes": { "currentModeId": "default", "availableModes": [{ "id": "default" }, { "id": "plan" }] } });
+    let mut c = started(spec(), json!({}), modes);
+    let set = || ToAgent::Set { command: CommandId::new(), setting: Setting::Permissions(Permissions::PlanOnly) };
+    assert_eq!(c.tell(&set()), []);
+    let id = c.last()["id"].clone();
+    assert_eq!(kinds(&events(&c.say(json!({ "id": id, "error": { "code": -32602, "message": "no" } })))), ["notice"]);
+    c.tell(&set());
+    assert_eq!(kinds(&events(&c.reply(json!({})))), ["setting:permissions"]);
+}
+
+#[test]
+fn an_agent_that_cannot_ask_first_is_told_of() {
+    let c = started(spec(), json!({}), json!({ "sessionId": "s1", "modes": { "currentModeId": "yolo", "availableModes": [{ "id": "yolo" }] } }));
+    assert_eq!(kinds(&events(&c.outs)), ["session_known", "notice"]);
+    assert_eq!(kinds(&events(&plain().outs)), ["session_known"], "no modes at all: nothing to say");
+}
+
+#[test]
+fn a_message_that_came_back_unread_can_go_again() {
+    let mut c = grok(spec(), grok_modes("default"));
+    c.tell(&message().1);
+    let m = MessageId::new();
+    let now = ToAgent::Message { message: m, text: "b".into(), images: vec![], paths: vec![], now: true };
+    c.tell(&now);
+    let first = c.last()["id"].clone();
+    let outs = c.say(json!({ "id": first, "error": { "code": -32603, "message": "full" } }));
+    assert_eq!(kinds(&events(&outs)), ["notice", "unclear"]);
+    c.tell(&now);
+    assert_ne!(c.last()["id"], first, "the keeper passes on an id only once");
+    let id = c.last()["id"].clone();
+    assert_eq!(events(&c.say(json!({ "id": id, "result": { "stopReason": "end_turn" } }))), [&EventBody::MessageMoved { message: m, state: MessageState::Answered }]);
+}
+
+#[test]
+fn a_number_used_twice_is_refused_twice() {
+    let mut c = plain();
+    let mut ids = vec![];
+    for _ in 0..2 { ids.extend(sent(&c.say(json!({ "id": 3, "method": "fs/read_text_file", "params": {} }))).iter().map(|l| l.id.0.clone())); }
+    assert_eq!(ids, ["refuse-3", "refuse-3#2"]);
+}
+
+#[test]
+fn a_form_keeps_the_agents_order() {
+    let mut c = plain();
+    let outs = c.record(Said::In { line: r#"{"id":1,"method":"elicitation/create","params":{"sessionId":"s1","mode":"form","message":"m","requestedSchema":{"type":"object","properties":{"zoo":{"type":"string"},"ant":{"type":"string"},"mid":{"type":"string"}}}}}"#.into(), cut: false });
+    let AskWhat::Questions { questions } = asked(&outs).what else { panic!() };
+    assert_eq!(questions.iter().map(|q| q.id.as_str()).collect::<Vec<_>>(), ["zoo", "ant", "mid"]);
+}
+
+#[test]
+fn a_form_of_an_mcp_server_in_grok() {
+    let form = |mode: &str| json!({ "id": 1, "method": "_x.ai/mcp/elicit", "params": { "sessionId": "s1", "toolCallId": "mcp-elicit-1", "serverName": "tickets", "message": "Which one?", "mode": mode, "requestedSchema": { "type": "object", "properties": { "n": { "type": "integer" } } } } });
+    let mut c = grok(spec(), grok_modes("default"));
+    let ask = asked(&c.say(form("form")));
+    assert_eq!((ask.tool, ask.title.as_str(), ask.details.as_str()), (None, "Which one?", "Asked by the MCP server \"tickets\"."));
+    // Without a name of a tool, this is about no question in particular.
+    let resolved = |more: Value| { let mut u = json!({ "sessionUpdate": "interaction_resolved" }); if !more.is_null() { u["tool_call_id"] = more; } json!({ "method": "_x.ai/session_notification", "params": { "update": u } }) };
+    assert_eq!(c.say(resolved(Value::Null)), []);
+    let answer = Answer::Questions { answers: vec![QuestionAnswer { question: "n".into(), options: vec![], text: Some("4".into()) }] };
+    assert_eq!(c.tell(&ToAgent::Answer { ask: ask.id.clone(), answer: answer.clone() }), [Out::Event(EventBody::AskAnswered { ask: ask.id, answer })]);
+    assert_eq!(c.last()["result"], json!({ "outcome": "accept", "content": { "n": 4 } }));
+    let again = asked(&c.say(form("form"))).id;
+    c.tell(&ToAgent::Answer { ask: again, answer: Answer::Skipped });
+    assert_eq!(c.last()["result"], json!({ "outcome": "cancel" }));
+    asked(&c.say(form("form")));
+    assert_eq!(kinds(&events(&c.say(resolved(json!("mcp-elicit-1"))))), ["ask_gone"]);
+    // A web page to sign in at: only Grok itself can do that.
+    assert_eq!(kinds(&events(&c.say(form("url")))), ["notice", "unknown"]);
+    // For another agent it is a request like any we don't know.
+    assert_eq!(kinds(&events(&plain().say(form("form")))), ["unknown"]);
+}
+
+#[test]
+fn an_auto_grok_goes_back_to_auto() {
+    let auto = || RunSpec { permissions: Permissions::Auto, ..spec() };
+    let mut c = grok(auto(), grok_modes("default"));
+    let set = ToAgent::Set { command: CommandId::new(), setting: Setting::Permissions(Permissions::Auto) };
+    c.update(json!({ "sessionUpdate": "current_mode_update", "currentModeId": "plan" }));
+    c.tell(&set);
+    assert_eq!(c.last()["params"]["modeId"], "default");
+    assert_eq!(events(&c.reply(json!({}))), [&EventBody::SettingChanged { setting: Setting::Permissions(Permissions::Auto) }]);
+    // Also at the start of a chat that was left in plan mode.
+    assert_eq!(grok(auto(), grok_modes("plan")).last()["params"]["modeId"], "default");
+}
+
+#[test]
+fn trouble_is_told_in_the_agents_words() {
+    let mut c = Chat::new(spec());
+    c.reply(json!({ "protocolVersion": 1, "agentCapabilities": { "_meta": { "x.ai/x": {} } }, "_meta": { "defaultAuthMethodId": "saved" } }));
+    let id = c.last()["id"].clone();
+    let outs = c.say(json!({ "id": id, "error": { "code": -32603, "message": "server down" } }));
+    assert!(matches!(events(&outs)[1], EventBody::TurnEnded { end: TurnEnd::Failed { why: FailWhy::Other, reason }, .. } if reason.contains("server down")));
+    let mut c = grok(spec(), grok_modes("default"));
+    c.tell(&ToAgent::AskLimits { command: CommandId::new() });
+    let id = c.last()["id"].clone();
+    assert!(matches!(events(&c.say(json!({ "id": id, "error": { "code": 1, "message": "gone" } })))[..], [EventBody::Notice { text, .. }] if text.contains("gone")));
+}
+
+#[test]
+fn a_text_outside_a_turn_is_one_block() {
+    let mut c = plain();
+    for t in ["The build", " is", " done."] { assert_eq!(kinds(&events(&c.update(chunk(t)))), Vec::<String>::new()); }
+    let outs = c.update(json!({ "sessionUpdate": "usage_update", "used": 1, "size": 2 }));
+    assert!(matches!(events(&outs)[..], [EventBody::Text { text, .. }] if text == "The build is done."));
+    c.update(chunk("more"));
+    assert_eq!(kinds(&events(&c.tell(&message().1))), ["text"]);
+    c.update(chunk("answer"));
+    assert_eq!(kinds(&events(&c.p.on_lost())), ["text", "turn_ended:cut_off"]);
+}
+
+#[test]
+fn what_goes_with_a_message() {
+    let mut c = plain();
+    let mut with = |text: &str, path: &str| { c.p.on_lost(); c = plain(); c.tell(&ToAgent::Message { message: MessageId::new(), text: text.into(), images: vec![], paths: vec![path.into()], now: false }); c.last()["params"]["prompt"].clone() };
+    assert_eq!(with("", r"C:\a b.txt"), json!([{ "type": "resource_link", "uri": "file:///C:/a%20b.txt", "name": "a b.txt" }]));
+    for (path, uri) in [(r"\\nas\docs\plan.txt", "file://nas/docs/plan.txt"), (r"\\?\C:\a.txt", "file:///C:/a.txt"), (r"\\?\UNC\nas\a.txt", "file://nas/a.txt"), ("/home/a.txt", "file:///home/a.txt")] { assert_eq!(with("x", path)[1]["uri"], uri); }
+}
+
+#[test]
+fn the_chats_memory_belongs_to_its_model() {
+    let mut session = grok_modes("default");
+    session["models"] = json!({ "availableModels": [{ "modelId": "a", "_meta": { "totalContextTokens": 200 } }, { "modelId": "b", "_meta": { "totalContextTokens": 900 } }] });
+    let mut c = grok(spec(), session);
+    c.tell(&message().1);
+    let outs = c.reply(json!({ "stopReason": "end_turn", "_meta": { "modelId": "a", "totalTokens": 50, "usage": { "modelUsage": { "a": { "inputTokens": 1 }, "b": { "inputTokens": 2 } } } } }));
+    let all: Vec<_> = events(&outs).into_iter().filter_map(|e| if let EventBody::TokensUsed { tokens: t } = e { Some((t.model.as_deref(), t.context, t.context_size)) } else { None }).collect();
+    assert_eq!(all, [(Some("a"), Some(50), Some(200)), (Some("b"), None, None)]);
 }

@@ -12,8 +12,8 @@ fn an_approved_command_and_a_message_in_line() {
     let e = events(&outs);
     assert_eq!(kinds(&e), [
         "session_known", "setting:model", "setting:effort", "setting:permissions", "setting:effort",
-        "turn_started", "taken_up", "thinking", "text", "tool_started", "asked", "title_changed", "ask_answered", "tool_ended", "thinking", "text", "tokens_used", "answered", "turn_ended:finished",
-        "turn_started", "taken_up", "thinking", "text", "tokens_used", "answered", "turn_ended:finished",
+        "turn_started", "taken_up", "thinking", "text", "tool_started", "asked", "title_changed", "ask_answered", "tool_ended", "thinking", "text", "tokens_used", "turn_ended:finished", "answered",
+        "turn_started", "taken_up", "thinking", "text", "tokens_used", "turn_ended:finished", "answered",
         "unknown", "unknown", "limits_seen", "unknown", "unknown",
     ]);
     let texts: Vec<_> = e.iter().filter_map(|e| if let EventBody::Text { text, .. } = e { Some(text.as_str()) } else { None }).collect();
@@ -53,7 +53,7 @@ fn a_loaded_chat_is_not_saved_twice_and_a_no_ends_the_turn() {
     assert_eq!(history, [Out::HistoryHas(message), Out::HistoryDone]);
     assert_eq!(kinds(&events(&outs)), [
         "session_known", "setting:model", "setting:effort", "setting:permissions",
-        "turn_started", "taken_up", "thinking", "text", "tool_started", "asked", "ask_answered", "tool_ended", "tokens_used", "answered", "turn_ended:stopped",
+        "turn_started", "taken_up", "thinking", "text", "tool_started", "asked", "ask_answered", "tool_ended", "tokens_used", "turn_ended:stopped", "answered",
     ]);
 }
 
@@ -63,9 +63,9 @@ fn stop_keeps_the_text_and_send_now_breaks_in() {
     let e = events(&outs);
     let turns = &kinds(&e)[5..];
     assert_eq!(turns, [
-        "turn_started", "taken_up", "thinking", "text", "answered", "turn_ended:stopped",
-        "turn_started", "taken_up", "title_changed", "thinking", "text", "answered", "turn_ended:stopped",
-        "turn_started", "taken_up", "thinking", "text", "tokens_used", "answered", "turn_ended:finished",
+        "turn_started", "taken_up", "thinking", "text", "turn_ended:stopped", "answered",
+        "turn_started", "taken_up", "title_changed", "thinking", "text", "turn_ended:stopped", "answered",
+        "turn_started", "taken_up", "thinking", "text", "tokens_used", "turn_ended:finished", "answered",
     ]);
     let EventBody::Text { text, .. } = e.iter().find(|e| matches!(e, EventBody::Text { .. })).unwrap() else { panic!() };
     assert!(text.starts_with("1\n2\n3\n") && text.contains("\n213"), "{text}");

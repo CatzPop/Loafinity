@@ -14,3 +14,7 @@ loaf-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 uuid.workspace = true
+
+# Only to compare the two plug-ins.
+[dev-dependencies]
+loaf-agent-claude.workspace = true

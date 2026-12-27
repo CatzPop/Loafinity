@@ -1,9 +1,13 @@
 //! ACP's shapes turned into the common ones, and back. Keeps no state.
 
 use loaf_core::{event::*, ids::*, plugin::Model};
+use serde::{Deserialize, Deserializer, de::{IgnoredAny, MapAccess, Visitor}};
 use serde_json::{Map, Value, json};
+use std::fmt;
 
 pub fn text(v: &Value) -> String { v.as_str().unwrap_or_default().into() }
+/// What an agent says about an error.
+pub fn error_text(e: &Value) -> String { [text(&e["message"]), pretty(&e["data"])].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(": ") }
 pub fn pretty(v: &Value) -> String {
     match v { Value::Null => String::new(), Value::String(s) => s.clone(), _ => serde_json::to_string_pretty(v).unwrap_or_default() }
 }
@@ -61,19 +65,35 @@ impl Tool {
         let name = if self.name.is_empty() { &self.title } else { &self.name };
         EventBody::ToolStarted { tool, name: name.clone(), what: self.kind, title: self.title.clone(), input: self.input.clone() }
     }
+}
 
-    /// What is asked permission for, whole.
-    pub fn details(&self, u: &Value) -> String {
-        if let Some(c) = self.input["command"].as_str() { return c.into(); }
-        if let Some(c) = self.input["command"].as_array() { return c.iter().map(|x| x.as_str().map_or_else(|| x.to_string(), Into::into)).collect::<Vec<_>>().join(" "); }
-        let mut parts: Vec<_> = self.files.iter().map(|f| format!("{}\n{}", f.path, f.diff.as_deref().unwrap_or_default())).collect();
-        if self.files.iter().all(|f| f.diff.is_none()) {
-            parts.extend(list(&u["content"]).filter(|c| c["type"] == "content").map(|c| block_text(&c["content"])));
-            parts.push(pretty(&self.input));
-        }
-        parts.retain(|p| !p.trim().is_empty());
-        parts.join("\n")
+/// What is asked permission for, whole. `call` is the tool as the question tells it: that is what will run, so what was `known` before
+/// only fills in what is missing there.
+pub fn details(known: Option<&Tool>, call: &Value) -> String {
+    let mut t = Tool { kind: known.map(|k| k.kind).unwrap_or_default(), ..Tool::default() };
+    t.merge(call);
+    let own_input = !t.input.is_null();
+    if let Some(k) = known.filter(|_| !own_input) { t.input = k.input.clone(); }
+    let own_diff = t.files.iter().any(|f| f.diff.is_some());
+    if let Some(k) = known.filter(|_| !own_diff && !own_input) { t.files = k.files.clone(); }
+    let mut parts: Vec<_> = t.files.iter().map(|f| format!("{}\n{}", f.path, f.diff.as_deref().unwrap_or_default())).collect();
+    if !t.input["command"].is_null() { parts.push(command(&t.input)); }
+    else if t.files.iter().all(|f| f.diff.is_none()) {
+        parts.extend(list(&call["content"]).filter(|c| c["type"] == "content").map(|c| block_text(&c["content"])));
+        parts.push(pretty(&t.input));
     }
+    parts.retain(|p| !p.trim().is_empty());
+    parts.join("\n")
+}
+
+/// The command, and below it everything else that comes with it, such as another folder.
+fn command(input: &Value) -> String {
+    let word = |x: &Value| x.as_str().map_or_else(|| x.to_string(), Into::into);
+    let mut lines = vec![input["command"].as_array().map_or_else(|| word(&input["command"]), |c| c.iter().map(word).collect::<Vec<_>>().join(" "))];
+    // What Grok puts with every command and says nothing about what runs.
+    let idle = |k: &str, v: &Value| matches!(k, "command" | "description" | "variant") || v.is_null() || k == "is_background" && *v == false;
+    lines.extend(input.as_object().into_iter().flatten().filter(|(k, v)| !idle(k, v)).map(|(k, v)| format!("{k}: {}", word(v))));
+    lines.join("\n")
 }
 
 /// The changed middle part, line by line.
@@ -89,8 +109,8 @@ fn diff(old: Option<&str>, new: &str) -> String {
 
 pub fn choices(options: &Value) -> Vec<Choice> {
     list(options).map(|o| {
-        // A kind we don't know is shown as a "no": a wrong "yes" is worse.
-        let what = match o["kind"].as_str() { Some("allow_once") => ChoiceKind::AllowOnce, Some("allow_always") => ChoiceKind::AllowAlways, Some("reject_always") => ChoiceKind::DenyAlways, _ => ChoiceKind::DenyOnce };
+        // A kind we don't know counts as the widest "yes", so nobody takes it for a "no" or for a small "yes".
+        let what = match o["kind"].as_str() { Some("allow_once") => ChoiceKind::AllowOnce, Some("reject_once") => ChoiceKind::DenyOnce, Some("reject_always") => ChoiceKind::DenyAlways, _ => ChoiceKind::AllowAlways };
         Choice { id: text(&o["optionId"]), what, label: text(&o["name"]) }
     }).collect()
 }
@@ -147,10 +167,40 @@ fn meaning(mode: &str) -> Option<Permissions> {
     match mode.to_lowercase().replace(['-', '_'], "").as_str() { "default" => Some(Permissions::AskFirst), "acceptedits" | "autoedit" => Some(Permissions::EditsOk), "auto" => Some(Permissions::Auto), "plan" => Some(Permissions::PlanOnly), _ => None }
 }
 
-/// A form (`elicitation/create`) as questions: one for each field.
-pub fn questions(message: &str, schema: &Value) -> Vec<Question> {
+/// The names of a form's fields as the agent wrote them down: a [`Value`] sorts them.
+pub fn field_order(line: &str) -> Vec<String> {
+    #[derive(Default)]
+    struct Names(Vec<String>);
+    impl<'de> Deserialize<'de> for Names {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            struct Read;
+            impl<'de> Visitor<'de> for Read {
+                type Value = Names;
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str("the fields of a form") }
+                fn visit_map<A: MapAccess<'de>>(self, mut m: A) -> Result<Names, A::Error> {
+                    let mut names = vec![];
+                    while let Some((name, _)) = m.next_entry::<String, IgnoredAny>()? { names.push(name); }
+                    Ok(Names(names))
+                }
+            }
+            d.deserialize_map(Read)
+        }
+    }
+    #[derive(Deserialize)]
+    struct Schema { properties: Names }
+    #[derive(Deserialize)]
+    struct Params { #[serde(rename = "requestedSchema")] schema: Schema }
+    #[derive(Deserialize)]
+    struct Line { params: Params }
+    serde_json::from_str::<Line>(line).map(|l| l.params.schema.properties.0).unwrap_or_default()
+}
+
+/// A form (`elicitation/create`) as questions: one for each field, in this order.
+pub fn questions(message: &str, schema: &Value, order: &[String]) -> Vec<Question> {
     let Some(fields) = schema["properties"].as_object() else { return vec![] };
-    fields.iter().map(|(id, f)| {
+    let mut sorted: Vec<_> = fields.iter().collect();
+    sorted.sort_by_key(|(id, _)| order.iter().position(|o| o == *id));
+    sorted.into_iter().map(|(id, f)| {
         let several = f["type"] == "array";
         let from = if several { &f["items"] } else { f };
         let mut options: Vec<_> = list(&from["enum"]).map(|v| QuestionOption { id: text(v), label: text(v), about: String::new() }).collect();
