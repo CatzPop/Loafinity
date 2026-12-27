@@ -34,10 +34,12 @@ pub(crate) fn launch(program: &Path, spec: &Path, together: Option<&Together>) -
     let mut told = false;
     while !told || more(&from) { from.read_exact(&mut pid)?; told = true; }
     let pid = i32::from_ne_bytes(pid);
+    // Else `wait` closes it.
+    let input = child.stdin.take();
     child.wait()?;
     // It takes its first step when its input ends, so nothing it starts is left behind in the service.
     let free = !held || service::leave(pid);
-    drop(child.stdin.take());
+    drop(input);
     Ok(Started { pid: pid.cast_unsigned(), free })
 }
 
@@ -67,10 +69,15 @@ mod service {
 
     /// Asks this user's systemd to take the program out. `false`: it is still in there, so it ends with the service.
     pub fn leave(pid: i32) -> bool {
+        // When the PC has no memory left, only the program that took it ends, and not all of the chat. Older ones don't know that word for a scope.
+        ask(pid, &["OOMPolicy", "s", "continue"]) || ends(&pid.to_string()) && ask(pid, &[])
+    }
+
+    fn ask(pid: i32, more: &[&str]) -> bool {
         let unit = format!("loaf-keeper-{pid}-{}.scope", SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos()));
         let mut c = Command::new("busctl");
         c.args(["--user", "--quiet", "call", "org.freedesktop.systemd1", "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager", "StartTransientUnit", "ssa(sv)a(sa(sv))"]);
-        c.args([&unit, "fail", "3", "PIDs", "au", "1", &pid.to_string(), "Description", "s", "A chat of Loafinity", "CollectMode", "s", "inactive-or-failed", "0"]);
+        c.args([&unit, "fail", if more.is_empty() { "3" } else { "4" }, "PIDs", "au", "1", &pid.to_string(), "Description", "s", "A chat of Loafinity", "CollectMode", "s", "inactive-or-failed"]).args(more).arg("0");
         // A service of the whole system isn't told where this user's systemd is.
         let home = format!("/run/user/{}", unsafe { libc::geteuid() });
         if env::var_os("XDG_RUNTIME_DIR").is_none() && Path::new(&home).is_dir() { c.env("XDG_RUNTIME_DIR", home); }

@@ -2,7 +2,7 @@
 
 use super::*;
 use loaf_keeper::Program;
-use std::os::windows::{io::AsRawHandle, process::CommandExt};
+use std::{io::BufRead, os::windows::{io::AsRawHandle, process::CommandExt}};
 use windows_sys::Win32::{Foundation::*, System::{Console::*, JobObjects::*, Threading::*}, UI::WindowsAndMessaging::*};
 
 pub fn hide(c: &mut Command) { c.creation_flags(CREATE_NO_WINDOW); }

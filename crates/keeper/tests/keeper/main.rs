@@ -2,7 +2,7 @@
 
 use loaf_core::{ids::*, keeper::*, plugin::{Env, Launch}};
 use loaf_keeper::{Together, left_running, log::Reader as LogReader, place, start, why_not_started, write_spec};
-use std::{collections::BTreeMap, env, fs, io::{BufRead, Write}, path::{Path, PathBuf}, process::{Child, Command, Stdio}, sync::{Arc, atomic::{AtomicBool, Ordering::SeqCst}}, time::{Duration, Instant}};
+use std::{collections::BTreeMap, env, fs, io::Write, path::{Path, PathBuf}, process::{Child, Command, Stdio}, sync::{Arc, atomic::{AtomicBool, Ordering::SeqCst}}, time::{Duration, Instant}};
 use system::Proc;
 
 // What each system does its own way, and the tests of that.

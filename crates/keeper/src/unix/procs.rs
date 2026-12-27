@@ -1,15 +1,16 @@
 //! Mac and Linux: which programs there are, which of them belong to an agent, and ending those.
 //!
 //! An agent runs in a session of its own. To it belong all that are in that session, and all that come from it as long as each one's parent still
-//! runs. So a program that wants to stay can: it takes a session of its own, and the one that started it ends, as `launch.rs` does it.
+//! runs, with their sessions. So a program that wants to stay can: it takes a session of its own, and the one that started it ends, as `launch.rs`
+//! does it. The other side of that: a command with a session of its own stays also when the agent itself ended first.
 
 use crate::programs::{Proc, SEARCH};
 use loaf_core::{Millis, ids::RunId};
-use std::{collections::HashSet, io};
-use system::{all, name, one};
+use std::{collections::HashSet, io, path::PathBuf};
+use system::all;
 pub(crate) use system::my_beginning;
 
-/// `started`: only to compare it with others of the same look, until `Found::when` makes a time of it.
+/// `started`: only to compare it with others of the same look, until `system::clock` makes a time of it.
 #[derive(Clone, Debug)]
 struct Seen { pid: i32, parent: i32, session: i32, started: Millis, name: String }
 
@@ -19,7 +20,7 @@ fn belong(all: &[Seen], agent: i32) -> Vec<&Seen> {
     found.sort_by_key(|p| p.pid != agent);
     let mut pids: HashSet<i32> = found.iter().map(|p| p.pid).chain([agent]).collect();
     loop {
-        let (more, others): (Vec<_>, Vec<_>) = rest.into_iter().partition(|p| pids.contains(&p.parent));
+        let (more, others): (Vec<_>, Vec<_>) = rest.into_iter().partition(|p| pids.contains(&p.parent) || pids.contains(&p.session));
         if more.is_empty() { return found; }
         pids.extend(more.iter().map(|p| p.pid));
         found.extend(more);
@@ -54,7 +55,9 @@ pub(crate) fn of_agent(_: RunId, agent: u32) -> io::Result<Vec<Proc>> {
     // Its number is a stranger's by now, unless that one is the first of a session too.
     if !all.iter().any(|p| p.pid == agent && p.session == agent) { return Err(io::Error::new(io::ErrorKind::NotFound, "the agent doesn't run any more")); }
     let found = belong(&all, agent);
-    let helper = |p: &Seen| !p.name.is_empty() && found.iter().any(|up| up.pid == p.parent && up.name == p.name) && system::args(p.pid).is_some_and(|a| a.iter().any(|w| w == SEARCH));
+    // Not by name: one may have been started through a link.
+    let same = |a: i32, b: i32| system::file(a).is_some_and(|f| system::file(b) == Some(f));
+    let helper = |p: &Seen| found.iter().any(|up| up.pid == p.parent) && same(p.pid, p.parent) && system::args(p.pid).is_some_and(|a| a.iter().any(|w| w == SEARCH));
     let when = system::clock();
     Ok(found.iter().map(|p| Proc { pid: p.pid.cast_unsigned(), parent: p.parent.cast_unsigned(), started: when(p.started), name: p.name.clone(), helper: helper(p) }).collect())
 }
@@ -79,14 +82,17 @@ mod system {
         Some(Seen { pid, parent: number(1)?, session: number(3)?, started: rest.get(19)?.parse().ok()?, name: name(pid, &text[begin + 1..end]) })
     }
 
+    /// The program's file, links followed.
+    pub fn file(pid: i32) -> Option<PathBuf> { fs::read_link(format!("/proc/{pid}/exe")).ok() }
+
     /// Linux cuts a name after 15 letters.
     pub fn name(pid: i32, short: &str) -> String {
-        let file = || Some(fs::read_link(format!("/proc/{pid}/exe")).ok()?.file_name()?.to_str()?.to_string()).filter(|f| f.starts_with(short));
+        let file = || Some(file(pid)?.file_name()?.to_str()?.to_string()).filter(|f| f.starts_with(short));
         if short.len() < 15 { short.into() } else { file().unwrap_or_else(|| short.into()) }
     }
 
     /// Can hold keys: never log or keep it.
-    pub fn args(pid: i32) -> Option<Vec<String>> { Some(fs::read(format!("/proc/{pid}/cmdline")).ok()?.split(|b| *b == 0).map(|a| String::from_utf8_lossy(a).into_owned()).collect()) }
+    pub fn args(pid: i32) -> Option<Vec<String>> { Some(fs::read(format!("/proc/{pid}/cmdline")).ok()?.strip_suffix(b"\0")?.split(|b| *b == 0).map(|a| String::from_utf8_lossy(a).into_owned()).collect()) }
 
     /// Makes a time of `started`.
     pub fn clock() -> impl Fn(Millis) -> Millis {
@@ -105,7 +111,7 @@ mod system {
 #[cfg(target_vendor = "apple")]
 mod system {
     use super::*;
-    use std::{ffi::{c_char, c_int}, mem::{MaybeUninit, size_of, size_of_val}, ptr::null_mut};
+    use std::{ffi::{c_char, c_int}, mem::{MaybeUninit, size_of, size_of_val}, os::unix::ffi::OsStringExt, ptr::null_mut};
 
     /// All that run and that this user may look at. Not those that have ended and are only still in the list.
     pub fn all() -> io::Result<Vec<Seen>> {
@@ -130,6 +136,14 @@ mod system {
         let session = unsafe { libc::getsid(pid) };
         if i.pbi_status == libc::SZOMB || session < 0 { return None; }
         Some(Seen { pid, parent: i.pbi_ppid.cast_signed(), session, started: i.pbi_start_tvsec * 1000 + i.pbi_start_tvusec / 1000, name: name(&i.pbi_name, &i.pbi_comm) })
+    }
+
+    /// The program's file, links followed.
+    pub fn file(pid: i32) -> Option<PathBuf> {
+        let mut path = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+        let len = unsafe { libc::proc_pidpath(pid, path.as_mut_ptr().cast(), path.len() as u32) };
+        path.truncate(usize::try_from(len).ok().filter(|l| *l > 0)?);
+        Some(PathBuf::from(std::ffi::OsString::from_vec(path)))
     }
 
     pub fn name(long: &[c_char], short: &[c_char]) -> String {
@@ -163,13 +177,13 @@ mod tests {
     #[test]
     fn who_belongs_to_an_agent() {
         let p = |pid, parent, session| Seen { pid, parent, session, started: 0, name: String::new() };
-        // The agent, a child, one with a session of its own and its child, one in the session whose parent is gone; and a daemon, the keeper and a stranger.
-        let all = [p(12, 11, 11), p(11, 5, 10), p(14, 13, 13), p(13, 10, 13), p(10, 5, 10), p(15, 1, 10), p(20, 1, 20), p(5, 1, 4), p(21, 20, 20)];
+        // The agent, a child, one with a session of its own and its child, one in each session whose parent is gone; and a daemon, the keeper and a stranger.
+        let all = [p(12, 11, 11), p(11, 5, 10), p(14, 13, 13), p(13, 10, 13), p(10, 5, 10), p(15, 1, 10), p(16, 1, 13), p(20, 1, 20), p(5, 1, 4), p(21, 20, 20)];
         let of = |agent| belong(&all, agent).iter().map(|p| p.pid).collect::<Vec<_>>();
         let mut found = of(10);
         assert_eq!(found[0], 10);
         found.sort();
-        assert_eq!(found, [10, 11, 12, 13, 14, 15]);
+        assert_eq!(found, [10, 11, 12, 13, 14, 15, 16]);
         assert_eq!(of(99), [0; 0]);
     }
 
@@ -185,6 +199,7 @@ mod tests {
         let began = system::clock()(p.started);
         assert!(began <= now + 1000 && now < began + 600_000, "{began} is not shortly before {now}");
         assert_eq!(system::args(me).unwrap(), std::env::args().collect::<Vec<_>>());
-        assert!(one(me).is_some() && my_beginning().is_some());
+        assert_eq!(system::file(me), std::fs::canonicalize(std::env::current_exe().unwrap()).ok());
+        assert!(system::one(me).is_some() && my_beginning().is_some());
     }
 }

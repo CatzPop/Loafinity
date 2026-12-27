@@ -85,11 +85,11 @@ fn a_keeper_that_dies_while_it_starts_leaves_no_agent() {
         let mut r = prepare("leaf");
         let mark = r.dir.path().file_name().unwrap().to_str().unwrap().to_string();
         r.spec.launch.args.extend(["--skip".into(), mark.clone()]);
-        let t = Instant::now();
         let r = r.start();
+        let t = Instant::now();
         let log = || fs::read_to_string(&r.spec.log).is_ok_and(|l| l.contains("started"));
         // The first few say how long a start takes.
-        if i < 5 { assert!(wait(log)); whole = whole.max(t.elapsed()); } else { std::thread::sleep((whole * (i % 40) / 30).saturating_sub(t.elapsed())); }
+        if i < 5 { while !log() { assert!(t.elapsed() < SOON); } whole = whole.max(t.elapsed()); } else { std::thread::sleep(whole * (i % 40) / 30); }
         r.keeper().kill();
         assert!(r.is_gone());
         assert!(wait(|| with(&mark).is_empty()), "try {i}: left without a keeper: {:?}", with(&mark));
@@ -158,6 +158,13 @@ async fn lives_on_when_its_service_is_stopped() {
     assert!(run.told_free(), "systemd didn't let it go");
     let mut line = run.read().await;
     line.line("").await;
+    // All three are out of it, and one that takes too much memory doesn't end the others.
+    let scope = |pid: u32| fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap().trim().rsplit('/').next().unwrap().to_string();
+    let own = scope(run.keeper().pid);
+    let all: Vec<_> = programs().into_iter().filter(|p| p.1 == run.keeper().pid).map(|p| scope(p.0)).collect();
+    assert!(own.starts_with("loaf-keeper-") && all == [own.clone(), own.clone()], "{own}: {all:?}");
+    let oom = Command::new("systemctl").args(["--user", "show", "--property=OOMPolicy", &own]).output().unwrap().stdout;
+    assert_eq!(String::from_utf8(oom).unwrap().trim(), "OOMPolicy=continue");
     assert!(answer_of("systemctl", &["--user", "stop", &unit]));
     still_there(&mut line).await;
 }
