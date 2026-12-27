@@ -19,13 +19,17 @@ pub struct Event {
     pub body: EventBody,
 }
 
-/// After a restart the engine plays a run's log to a fresh plug-in again. The same log gives the same events in the same
-/// order, so an event whose number was saved before is skipped.
+/// The record of the keeper's log an event came from. All events of a record are saved in one step together with its position,
+/// so after a restart, when the log is played again, everything up to that position is skipped. It goes by position and not by
+/// counting events, because after an update the plug-in may make more or fewer events of an old line.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Origin {
     pub run: RunId,
-    /// The how-manieth event of this run, from 1.
-    pub n: u64,
+    /// [`crate::keeper::Record::pos`].
+    pub pos: u64,
+    /// The how-manieth event of this record, from 0.
+    #[serde(default)]
+    pub part: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -54,7 +58,7 @@ pub enum EventBody {
 
     Asked { ask: Ask },
     AskAnswered { ask: AskId, answer: Answer },
-    /// The agent no longer waits for it: the turn was stopped or the agent ended.
+    /// The agent no longer waits for it, for example because the turn was stopped. The end of a turn alone doesn't say that.
     AskGone { ask: AskId },
 
     TokensUsed { tokens: Tokens },
@@ -241,7 +245,7 @@ pub struct Limit {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "what", content = "value", rename_all = "snake_case")]
-pub enum Setting { Model(String), Effort(String), Permissions(Permissions) }
+pub enum Setting { Model(String), Effort(String), Permissions(Permissions), /** Folders besides the project folder: the whole list. */ Folders(Vec<std::path::PathBuf>) }
 
 /// The same four words for every agent. The plug-in matches them to its agent's own.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

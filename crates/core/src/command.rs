@@ -1,10 +1,12 @@
 //! The language between a screen (window, phone, test program) and the engine: JSON lines, the same for all of them.
 //!
-//! 1. The screen says [`ToEngine::Hello`], with the last position it has.
-//! 2. The engine answers [`FromEngine::Hello`], and a [`Picture`] of everything.
+//! 1. The screen says [`ToEngine::Hello`]. After a lost connection it says up to which [`Event::pos`] it has everything, and which chats it watches.
+//! 2. The engine answers [`FromEngine::Hello`] with a [`Picture`] of how things are, and then the events the screen missed in those chats.
 //! 3. After that come only changes, and an answer to each command.
+//!
+//! Two numbers: `pos` counts over all chats and is only for step 1. Within a chat everything goes by `seq`.
 
-use crate::{Millis, event::*, ids::*, plugin::{Abilities, Launch}, status::ChatState};
+use crate::{Millis, event::*, ids::*, plugin::{Abilities, Env, ImageData, Launch}, status::ChatState};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -13,7 +15,7 @@ pub const PROTOCOL: u32 = 1;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ToEngine {
-    Hello { protocol: u32, /** For the log: `loaf 0.1.0`. */ screen: String },
+    Hello { protocol: u32, /** For the log: `loaf 0.1.0`. */ screen: String, #[serde(default)] have_pos: Option<u64>, #[serde(default)] watch: Vec<ChatId> },
     /// The same id twice does it once, and gives the same answer.
     Do { id: CommandId, command: Command },
 }
@@ -30,6 +32,8 @@ pub enum FromEngine {
     Chat { chat: Box<ChatLine> },
     ChatDeleted { chat: ChatId },
     Project { project: Project },
+    Area { area: Area },
+    AreaRemoved { area: AreaId },
     Agent { agent: Box<AgentLine> },
     /// This screen was too slow, or the engine is ending. Connect again and go on from the last position.
     Bye { reason: String },
@@ -43,12 +47,15 @@ pub enum Command {
         agent: AgentId,
         folder: PathBuf,
         #[serde(default)] text: Option<String>,
+        #[serde(default)] attachments: Vec<Attachment>,
         #[serde(default)] model: Option<String>,
         #[serde(default)] effort: Option<String>,
         #[serde(default)] permissions: Permissions,
         #[serde(default)] folders: Vec<PathBuf>,
     },
     Send { chat: ChatId, text: String, #[serde(default)] attachments: Vec<Attachment>, #[serde(default)] when: When },
+    /// Hand over a picture. The answer is [`Reply::Image`] with the name to put in an [`Attachment::Image`].
+    AddImage { image: ImageData },
     /// Take back a message that is still waiting.
     TakeBack { chat: ChatId, message: MessageId },
     /// For a message of which nobody knows whether it arrived.
@@ -64,12 +71,18 @@ pub enum Command {
     Delete { chat: ChatId },
     Set { chat: ChatId, setting: Setting },
     Rename { chat: ChatId, title: String },
-    /// From now on send this chat's events, first those after `after` (0 = all).
-    Watch { chat: ChatId, #[serde(default)] after: u64 },
+    /// Put the chat in an area of its project, or in none.
+    File { chat: ChatId, area: Option<AreaId> },
+    AddArea { project: ProjectId, name: String, #[serde(default)] parent: Option<AreaId> },
+    RenameArea { area: AreaId, name: String },
+    /// Its chats and the areas in it move up one level.
+    RemoveArea { area: AreaId },
+    /// From now on send this chat's events, first those after this `seq` (0 = all).
+    Watch { chat: ChatId, #[serde(default)] after_seq: u64 },
     Unwatch { chat: ChatId },
     List,
-    /// At most `limit` events before position `before`, the newest first. For scrolling back.
-    History { chat: ChatId, #[serde(default)] before: Option<u64>, limit: u32 },
+    /// The last `limit` events before this `seq` (`None` = the end), oldest first. For scrolling back, and to open a [`Hit`].
+    History { chat: ChatId, #[serde(default)] before_seq: Option<u64>, limit: u32 },
     Search { text: String, #[serde(default)] chat: Option<ChatId>, limit: u32 },
     /// Tokens and limits.
     Usage { #[serde(default)] chat: Option<ChatId> },
@@ -102,6 +115,8 @@ pub enum Reply {
     Started { chat: ChatId, #[serde(default)] message: Option<MessageId> },
     /// Saved: it is not lost any more.
     Accepted { message: MessageId },
+    Image { name: String },
+    AreaAdded { area: AreaId },
     Chats { chats: Vec<ChatLine> },
     Events { events: Vec<Event>, /** There are older ones. */ more: bool },
     Found { hits: Vec<Hit> },
@@ -136,12 +151,17 @@ pub struct Picture {
     /// All events up to here are in it.
     pub pos: u64,
     pub projects: Vec<Project>,
+    pub areas: Vec<Area>,
     pub chats: Vec<ChatLine>,
     pub agents: Vec<AgentLine>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Project { pub id: ProjectId, pub name: String, pub folder: PathBuf, #[serde(default)] pub trusted: bool }
+
+/// A part of a project that chats are filed under.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Area { pub id: AreaId, pub project: ProjectId, #[serde(default)] pub parent: Option<AreaId>, pub name: String }
 
 /// A chat as it stands in a list.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -161,6 +181,8 @@ pub struct ChatLine {
     #[serde(default)] pub model: Option<String>,
     #[serde(default)] pub effort: Option<String>,
     #[serde(default)] pub permissions: Permissions,
+    /// Besides the project folder.
+    #[serde(default)] pub folders: Vec<PathBuf>,
     #[serde(default)] pub tokens: Tokens,
     /// Paid on top of a plan, as far as the agent tells.
     #[serde(default)] pub costs_extra: bool,
@@ -170,7 +192,7 @@ pub struct ChatLine {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct AgentSetup { pub id: AgentId, pub name: String, pub talk: Talk, pub program: PathBuf, #[serde(default)] pub args: Vec<String>, #[serde(default)] pub env: std::collections::BTreeMap<String, String> }
+pub struct AgentSetup { pub id: AgentId, pub name: String, pub talk: Talk, pub program: PathBuf, #[serde(default)] pub args: Vec<String>, #[serde(default)] pub env: Env }
 
 impl AgentSetup {
     pub fn launch(&self, cwd: PathBuf) -> Launch { Launch { program: self.program.clone(), args: self.args.clone(), env: self.env.clone(), cwd } }

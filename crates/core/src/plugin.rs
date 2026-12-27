@@ -9,7 +9,15 @@
 
 use crate::{Millis, event::*, ids::*, keeper::Said};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{collections::BTreeMap, fmt, path::PathBuf};
+
+/// What is added to an agent's environment. The values can be keys, so printing it for a log shows only the names.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Env(pub BTreeMap<String, String>);
+impl fmt::Debug for Env {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.debug_set().entries(self.0.keys()).finish() }
+}
 
 /// How to start the agent's program.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -19,13 +27,15 @@ pub struct Launch {
     pub args: Vec<String>,
     /// Added to the environment the engine itself has.
     #[serde(default)]
-    pub env: BTreeMap<String, String>,
+    pub env: Env,
     pub cwd: PathBuf,
 }
 
 /// What a plug-in is made with. It stays the same for the whole run, and is saved with it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RunSpec {
+    /// Goes into every [`AskId`], so a late answer can't land on a question of another run.
+    pub run: RunId,
     /// The agent's program, arguments and environment as the user set them up; `cwd` is the project folder.
     pub agent: Launch,
     /// The chat to go on with, or `None` for a new one.
@@ -112,6 +122,8 @@ pub struct Abilities {
     #[serde(default)] pub send_now: bool,
     #[serde(default)] pub images: bool,
     #[serde(default)] pub ask_limits: bool,
+    /// Its folders can change while it runs. Else the engine starts it again between two turns.
+    #[serde(default)] pub folders_live: bool,
     /// The agent tells when work goes on in the background after a turn.
     #[serde(default)] pub tells_background: bool,
 }
@@ -162,6 +174,8 @@ pub trait Plugin: Send {
     ///
     /// At [`Said::Ended`] and [`Said::CouldNotStart`] it closes what is still open: [`EventBody::AskGone`] and [`TurnEnd::CutOff`].
     /// The engine adds [`EventBody::RunEnded`] itself.
+    ///
+    /// An open question stays open until it is answered or an [`EventBody::AskGone`] comes, so a stopped turn must give one for each.
     fn on_record(&mut self, at: Millis, said: &Said) -> Vec<Out>;
     /// Like `on_record` for a keeper that is gone without a last record.
     fn on_lost(&mut self) -> Vec<Out>;

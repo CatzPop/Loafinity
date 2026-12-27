@@ -1,12 +1,12 @@
 //! The one place that asks Windows to let nobody but this user near a pipe.
 
-use std::{ffi::c_void, io, ptr::null_mut};
+use std::{ffi::c_void, io, os::windows::io::AsRawHandle, ptr::null_mut};
 use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
 use windows_sys::Win32::{
     Foundation::{CloseHandle, HANDLE, LocalFree},
     Security::{
-        Authorization::{ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1},
-        GetTokenInformation, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser,
+        Authorization::{ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1, SE_KERNEL_OBJECT},
+        GetTokenInformation, OWNER_SECURITY_INFORMATION, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser,
     },
     System::Threading::{GetCurrentProcess, OpenProcessToken},
 };
@@ -19,6 +19,25 @@ struct Token(HANDLE);
 impl Drop for Token { fn drop(&mut self) { unsafe { CloseHandle(self.0); } } }
 
 fn ok(result: i32) -> io::Result<()> { if result == 0 { Err(io::Error::last_os_error()) } else { Ok(()) } }
+
+unsafe fn len_of(text: *const u16) -> usize { (0..).take_while(|&i| unsafe { *text.add(i) } != 0).count() }
+
+/// Whether the pipe we connected to was made by this user. Someone else on this PC could have made one under our name first; they
+/// can't make us its owner.
+pub(crate) fn is_ours(pipe: &impl AsRawHandle) -> io::Result<bool> {
+    unsafe {
+        let (mut owner, mut descriptor) = (null_mut(), null_mut());
+        match GetSecurityInfo(pipe.as_raw_handle() as HANDLE, SE_KERNEL_OBJECT, OWNER_SECURITY_INFORMATION, &mut owner, null_mut(), null_mut(), null_mut(), &mut descriptor) {
+            0 => {}
+            e => return Err(io::Error::from_raw_os_error(e as i32)),
+        }
+        let _free = Local(descriptor);
+        let mut text: *mut u16 = null_mut();
+        ok(ConvertSidToStringSidW(owner, &mut text))?;
+        let _free = Local(text.cast());
+        Ok(String::from_utf16_lossy(std::slice::from_raw_parts(text, len_of(text))) == user_sid()?)
+    }
+}
 
 /// This user's number, such as `S-1-5-21-…`.
 pub(crate) fn user_sid() -> io::Result<String> {
@@ -35,14 +54,14 @@ pub(crate) fn user_sid() -> io::Result<String> {
         let mut text: *mut u16 = null_mut();
         ok(ConvertSidToStringSidW(user.User.Sid, &mut text))?;
         let _free = Local(text.cast());
-        let len = (0..).take_while(|&i| *text.add(i) != 0).count();
-        Ok(String::from_utf16_lossy(std::slice::from_raw_parts(text, len)))
+        Ok(String::from_utf16_lossy(std::slice::from_raw_parts(text, len_of(text))))
     }
 }
 
 pub(crate) fn create(options: &ServerOptions, name: &str) -> io::Result<NamedPipeServer> {
-    // Protected (nothing inherited), and one line: this user may do all. Whoever isn't named may do nothing.
-    let rule: Vec<u16> = format!("D:P(A;;GA;;;{})", user_sid()?).encode_utf16().chain([0]).collect();
+    // This user owns it. Protected (nothing inherited), and one line: this user may do all. Whoever isn't named may do nothing.
+    let me = user_sid()?;
+    let rule: Vec<u16> = format!("O:{me}D:P(A;;GA;;;{me})").encode_utf16().chain([0]).collect();
     unsafe {
         let mut descriptor = null_mut();
         ok(ConvertStringSecurityDescriptorToSecurityDescriptorW(rule.as_ptr(), SDDL_REVISION_1, &mut descriptor, null_mut()))?;
@@ -55,8 +74,18 @@ pub(crate) fn create(options: &ServerOptions, name: &str) -> io::Result<NamedPip
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Security::{Authorization::{ConvertSecurityDescriptorToStringSecurityDescriptorW, GetSecurityInfo, SE_KERNEL_OBJECT}, DACL_SECURITY_INFORMATION};
+    use windows_sys::Win32::Security::{Authorization::ConvertSecurityDescriptorToStringSecurityDescriptorW, DACL_SECURITY_INFORMATION};
+
+    /// A handle to something that Windows itself owns stands in for a stranger's pipe.
+    #[tokio::test]
+    async fn a_strangers_pipe_is_noticed() {
+        let name = format!(r"\\.\pipe\loaf-test-{}", uuid::Uuid::new_v4());
+        let mut o = ServerOptions::new();
+        o.first_pipe_instance(true);
+        assert!(is_ours(&create(&o, &name).unwrap()).unwrap());
+        let theirs = std::fs::File::open(format!(r"{}\System32\kernel32.dll", std::env::var("SystemRoot").unwrap())).unwrap();
+        assert!(!is_ours(&theirs).unwrap());
+    }
 
     /// Asks Windows who may open the pipe.
     #[tokio::test]

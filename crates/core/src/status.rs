@@ -49,7 +49,9 @@ impl Status {
         match e {
             E::RunStarted { .. } => (self.running, self.could_not_start) = (true, false),
             E::RunEnded { end, .. } => {
-                if self.in_turn { self.last_end = Some((TurnEnd::CutOff, None)); }
+                // Cut off: a turn, a message on its way, or a wait that nobody is left to end.
+                let waited = matches!(self.last_end, Some((_, Some(Need::Waiting(_)))));
+                if self.in_turn || !self.under_way.is_empty() || waited { self.last_end = Some((TurnEnd::CutOff, None)); }
                 (self.running, self.in_turn) = (false, false);
                 self.could_not_start = matches!(end, RunEnd::CouldNotStart { .. });
                 self.asks.clear();
@@ -58,8 +60,8 @@ impl Status {
             E::TurnStarted => (self.in_turn, self.last_end) = (true, None),
             E::TurnEnded { end, need } => {
                 self.in_turn = false;
+                // Open questions stay: a helper in the background may still wait. The plug-in says when one is gone.
                 self.last_end = Some((end.clone(), need.clone()));
-                self.asks.clear();
             }
             E::MessageAdded { .. } | E::Reopened => self.closed = false,
             E::MessageMoved { message, state } => {
@@ -137,6 +139,25 @@ mod tests {
         let e = [EventBody::TurnStarted, ask("a"), EventBody::RunEnded { run: RunId::new(), end: RunEnd::Died { code: Some(1) } }];
         assert_eq!(after(&e), ChatState::Stopped);
         assert!(!Status::of(&e).running);
+    }
+
+    #[test]
+    fn a_crash_before_the_message_was_taken_up_is_not_done() {
+        let (sent, died) = (EventBody::MessageMoved { message: MessageId::new(), state: MessageState::Sent }, EventBody::RunEnded { run: RunId::new(), end: RunEnd::Died { code: None } });
+        assert_eq!(after(&[sent.clone(), died.clone()]), ChatState::Stopped);
+        assert_eq!(after(&[EventBody::TurnStarted, end(TurnEnd::Finished, None), sent, died]), ChatState::Stopped);
+    }
+
+    #[test]
+    fn a_question_outlives_the_turn_until_it_is_gone() {
+        let e = [EventBody::TurnStarted, ask("a"), end(TurnEnd::Finished, None)];
+        assert_eq!(after(&e), ChatState::YourTurn);
+        assert_eq!(after(&[&e[..], &[EventBody::AskGone { ask: "a".into() }]].concat()), ChatState::Done);
+    }
+
+    #[test]
+    fn nobody_waits_when_the_agent_is_gone() {
+        assert_eq!(after(&[EventBody::TurnStarted, end(TurnEnd::Finished, Some(Need::Waiting("a build".into()))), EventBody::RunEnded { run: RunId::new(), end: RunEnd::Lost }]), ChatState::Stopped);
     }
 
     #[test]

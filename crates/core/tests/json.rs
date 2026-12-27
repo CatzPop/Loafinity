@@ -24,7 +24,7 @@ fn asks() -> Vec<Ask> {
 fn answers() -> Vec<Answer> {
     vec![Answer::Choice { id: "once".into(), reason: Some("no".into()) }, Answer::Questions { answers: vec![QuestionAnswer { question: "q".into(), options: vec!["a".into()], text: Some("t".into()) }] }, Answer::Skipped]
 }
-fn settings() -> Vec<Setting> { vec![Setting::Model("m".into()), Setting::Effort("low".into()), Setting::Permissions(Permissions::PlanOnly)] }
+fn settings() -> Vec<Setting> { vec![Setting::Folders(vec![r"C:\q".into()]), Setting::Model("m".into()), Setting::Effort("low".into()), Setting::Permissions(Permissions::PlanOnly)] }
 fn attachments() -> Vec<Attachment> { vec![Attachment::Image { name: "a.png".into(), mime: "image/png".into() }, Attachment::Path { path: r"C:\p\a b.rs".into() }] }
 fn limits() -> Vec<Limit> { vec![Limit { window: "week".into(), used_percent: 1.6684723726977249, resets_at: Some(1_798_771_317_208) }] }
 
@@ -53,18 +53,18 @@ fn bodies() -> Vec<EventBody> {
 #[test]
 fn events() {
     for (i, body) in bodies().into_iter().enumerate() {
-        same(Event { pos: i as u64 + 1, chat: ChatId::new(), seq: 1, at: 1_798_342_463_000, origin: (i % 2 == 0).then(|| Origin { run: RunId::new(), n: 3 }), body });
+        same(Event { pos: i as u64 + 1, chat: ChatId::new(), seq: 1, at: 1_798_342_463_000, origin: (i % 2 == 0).then(|| Origin { run: RunId::new(), pos: 3, part: 1 }), body });
     }
     for l in [Live::Text { block: "b".into(), piece: "p".into() }, Live::Thinking { block: "b".into(), piece: "p".into() }, Live::Tool { tool: "t".into(), piece: "p".into() }] { same(l); }
     same(Status::of(&bodies()));
 }
 
-fn launch() -> Launch { Launch { program: "claude.exe".into(), args: vec!["-p".into()], env: BTreeMap::from([("A".into(), "b".into())]), cwd: r"C:\p".into() } }
+fn launch() -> Launch { Launch { program: "claude.exe".into(), args: vec!["-p".into()], env: Env(BTreeMap::from([("A_KEY".into(), "very secret".into())])), cwd: r"C:\p".into() } }
 
 #[test]
 fn keeper_language() {
     same(KeeperSpec { run: RunId::new(), chat: ChatId::new(), launch: launch(), log: "a.log".into(), pipe: "p".into() });
-    let said = [Said::Started { pid: 1 }, Said::In { line: "{}".into() }, Said::Out { id: "o".into(), line: "{}".into() }, Said::Err { line: "e".into() }, Said::Ended { code: Some(0), asked: true }, Said::CouldNotStart { reason: "r".into() }];
+    let said = [Said::Started { pid: 1 }, Said::In { line: "{}".into(), cut: false }, Said::In { line: "{".into(), cut: true }, Said::Out { id: "o".into(), line: "{}".into() }, Said::Err { line: "e".into() }, Said::Ended { code: Some(0), asked: true }, Said::CouldNotStart { reason: "r".into() }];
     for what in said { same(Record { pos: 1, at: 2, what: what.clone() }); same(FromKeeper::Record { record: Record { pos: 1, at: 2, what } }); }
     for m in [ToKeeper::Hello { protocol: PROTOCOL_KEEPER }, ToKeeper::ReadFrom { pos: 7 }, ToKeeper::Deliver { id: "i".into(), line: "l".into() }, ToKeeper::End { wait_ms: 5 }] { same(m); }
     for m in [FromKeeper::Hello { protocol: 1, run: RunId::new(), chat: ChatId::new(), last: 9, running: true }, FromKeeper::Delivered { id: "i".into(), again: true }, FromKeeper::NotDelivered { id: "i".into(), reason: "r".into() }, FromKeeper::Replaced] { same(m); }
@@ -81,16 +81,26 @@ fn keeper_language_1_stays_as_it_is() {
     assert_eq!(wire(&|| serde_json::to_value(ToKeeper::Deliver { id: "m-1".into(), line: "x".into() }).unwrap()), json!({ "kind": "deliver", "id": "m-1", "line": "x" }));
     assert_eq!(wire(&|| serde_json::to_value(ToKeeper::End { wait_ms: 5 }).unwrap()), json!({ "kind": "end", "wait_ms": 5 }));
     assert_eq!(wire(&|| serde_json::to_value(Record { pos: 1, at: 2, what: Said::Out { id: "m-1".into(), line: "x".into() } }).unwrap()), json!({ "pos": 1, "at": 2, "what": { "kind": "out", "id": "m-1", "line": "x" } }));
+    assert_eq!(wire(&|| serde_json::to_value(Said::In { line: "x".into(), cut: false }).unwrap()), json!({ "kind": "in", "line": "x" }));
     assert_eq!(wire(&|| serde_json::to_value(FromKeeper::Delivered { id: "m-1".into(), again: false }).unwrap()), json!({ "kind": "delivered", "id": "m-1", "again": false }));
 }
 
 fn abilities() -> Abilities {
-    Abilities { version: Some("1".into()), models: vec![Model { id: "m".into(), name: "M".into(), about: "a".into(), efforts: vec!["low".into()], costs_extra: true }], permissions: vec![Permissions::AskFirst, Permissions::EditsOk, Permissions::Auto], resume: true, joins_turn: true, send_now: true, images: true, ask_limits: true, tells_background: true }
+    Abilities { version: Some("1".into()), models: vec![Model { id: "m".into(), name: "M".into(), about: "a".into(), efforts: vec!["low".into()], costs_extra: true }], permissions: vec![Permissions::AskFirst, Permissions::EditsOk, Permissions::Auto], resume: true, joins_turn: true, send_now: true, images: true, ask_limits: true, folders_live: true, tells_background: true }
+}
+
+/// Keys go in no log.
+#[test]
+fn printing_shows_no_keys() {
+    let setup = AgentSetup { id: "x".into(), name: "X".into(), talk: Talk::Acp, program: "x".into(), args: vec![], env: launch().env };
+    for text in [format!("{:?}", launch()), format!("{:#?}", Command::AddAgent { agent: setup })] {
+        assert!(text.contains("A_KEY") && !text.contains("secret"), "{text}");
+    }
 }
 
 #[test]
 fn plugin_types() {
-    same(RunSpec { agent: launch(), resume: Some("s".into()), new_session: "n".into(), folders: vec!["f".into()], model: Some("m".into()), effort: None, permissions: Permissions::Auto, note: Some("n".into()), home: "h".into() });
+    same(RunSpec { run: RunId::new(), agent: launch(), resume: Some("s".into()), new_session: "n".into(), folders: vec!["f".into()], model: Some("m".into()), effort: None, permissions: Permissions::Auto, note: Some("n".into()), home: "h".into() });
     same(abilities());
     same(SendLine { id: "i".into(), line: "l".into() });
     let command = CommandId::new();
@@ -105,27 +115,29 @@ fn plugin_types() {
 fn screen_language() {
     let (chat, message) = (ChatId::new(), MessageId::new());
     let folder = PathBuf::from(r"C:\p");
-    let setup = AgentSetup { id: "x".into(), name: "X".into(), talk: Talk::Acp, program: "x.exe".into(), args: vec!["acp".into()], env: BTreeMap::from([("KEY".into(), "secret".into())]) };
+    let area = Area { id: AreaId::new(), project: ProjectId::new(), parent: Some(AreaId::new()), name: "A".into() };
+    let setup = AgentSetup { id: "x".into(), name: "X".into(), talk: Talk::Acp, program: "x.exe".into(), args: vec!["acp".into()], env: Env(BTreeMap::from([("KEY".into(), "very secret".into())])) };
     let mut commands = vec![
-        Command::Start { agent: "claude".into(), folder: folder.clone(), text: Some("hi".into()), model: None, effort: Some("low".into()), permissions: Permissions::EditsOk, folders: vec![folder.clone()] },
+        Command::Start { agent: "claude".into(), folder: folder.clone(), text: Some("hi".into()), attachments: attachments(), model: None, effort: Some("low".into()), permissions: Permissions::EditsOk, folders: vec![folder.clone()] },
         Command::TakeBack { chat, message }, Command::Settle { chat, message, send_again: true }, Command::Stop { chat }, Command::Resume { chat }, Command::Close { chat }, Command::Delete { chat },
-        Command::Rename { chat, title: "t".into() }, Command::Watch { chat, after: 5 }, Command::Unwatch { chat }, Command::List, Command::History { chat, before: Some(9), limit: 50 },
+        Command::Rename { chat, title: "t".into() }, Command::File { chat, area: Some(area.id) }, Command::AddArea { project: area.project, name: "A".into(), parent: None }, Command::RenameArea { area: area.id, name: "B".into() }, Command::RemoveArea { area: area.id },
+        Command::AddImage { image: ImageData { mime: "image/png".into(), base64: "AA==".into() } }, Command::Watch { chat, after_seq: 5 }, Command::Unwatch { chat }, Command::List, Command::History { chat, before_seq: Some(9), limit: 50 },
         Command::Search { text: "t".into(), chat: Some(chat), limit: 5 }, Command::Usage { chat: None }, Command::Agents, Command::AddAgent { agent: setup }, Command::RemoveAgent { agent: "x".into() }, Command::TrustFolder { folder: folder.clone() }, Command::Quit { stop_chats: true },
     ];
     commands.extend([When::Soon, When::After, When::Now].map(|when| Command::Send { chat, text: "t".into(), attachments: attachments(), when }));
     commands.extend(answers().into_iter().map(|answer| Command::Answer { chat, ask: "1".into(), answer }));
     commands.extend(settings().into_iter().map(|setting| Command::Set { chat, setting }));
     for command in commands { same(ToEngine::Do { id: CommandId::new(), command }); }
-    same(ToEngine::Hello { protocol: 1, screen: "loaf".into() });
+    same(ToEngine::Hello { protocol: 1, screen: "loaf".into(), have_pos: Some(5120), watch: vec![chat] });
 
     let agent = AgentLine { id: "x".into(), name: "X".into(), talk: Talk::Claude, program: "x".into(), args: vec![], env_names: vec!["KEY".into()], found: true, tested: false, abilities: abilities(), limits: limits() };
     let project = Project { id: ProjectId::new(), name: "P".into(), folder: folder.clone(), trusted: true };
     let states = [ChatState::New, ChatState::YourTurn, ChatState::Working, ChatState::Waiting, ChatState::Done, ChatState::Stopped, ChatState::Closed];
-    let line = |state| ChatLine { id: chat, project: project.id, area: Some(AreaId::new()), agent: "x".into(), title: "T".into(), state, need: Some(Need::Reply("r".into())), asks: asks(), running: true, model: Some("m".into()), effort: None, permissions: Permissions::AskFirst, tokens: tokens(), costs_extra: false, made: 1, changed: 2 };
+    let line = |state| ChatLine { id: chat, project: project.id, area: Some(AreaId::new()), agent: "x".into(), title: "T".into(), state, need: Some(Need::Reply("r".into())), asks: asks(), running: true, model: Some("m".into()), effort: None, permissions: Permissions::AskFirst, folders: vec![folder.clone()], tokens: tokens(), costs_extra: false, made: 1, changed: 2 };
     let event = Event { pos: 1, chat, seq: 1, at: 1, origin: None, body: EventBody::TurnStarted };
-    let replies = [Reply::Ok, Reply::Started { chat, message: None }, Reply::Accepted { message }, Reply::Chats { chats: states.map(line).to_vec() }, Reply::Events { events: vec![event.clone()], more: true }, Reply::Found { hits: vec![Hit { chat, seq: 1, at: 1, text: "t".into() }] }, Reply::Usage { total: tokens(), by_agent: vec![AgentUsage { agent: "x".into(), tokens: tokens(), limits: limits() }] }, Reply::Agents { agents: vec![agent.clone()] }];
-    let problems = [Problem::NotThere { what: "chat".into() }, Problem::AlreadyAnswered, Problem::AskGone, Problem::CannotDo, Problem::NotTrusted { folder }, Problem::NotAllowed, Problem::Failed { text: "t".into() }];
+    let replies = [Reply::Ok, Reply::Started { chat, message: None }, Reply::Accepted { message }, Reply::Image { name: "a.png".into() }, Reply::AreaAdded { area: area.id }, Reply::Chats { chats: states.map(line).to_vec() }, Reply::Events { events: vec![event.clone()], more: true }, Reply::Found { hits: vec![Hit { chat, seq: 1, at: 1, text: "t".into() }] }, Reply::Usage { total: tokens(), by_agent: vec![AgentUsage { agent: "x".into(), tokens: tokens(), limits: limits() }] }, Reply::Agents { agents: vec![agent.clone()] }];
+    let problems = [Problem::NotThere { what: "chat".into() }, Problem::AlreadyAnswered, Problem::AskGone, Problem::CannotDo, Problem::NotTrusted { folder: folder.clone() }, Problem::NotAllowed, Problem::Failed { text: "t".into() }];
     for result in replies.into_iter().map(Ok).chain(problems.into_iter().map(Err)) { same(FromEngine::Answer { id: CommandId::new(), result }); }
-    let picture = Picture { pos: 7, projects: vec![project.clone()], chats: vec![line(ChatState::Done)], agents: vec![agent.clone()] };
-    for m in [FromEngine::Hello { protocol: 1, engine: "0.1.0".into(), picture: Box::new(picture) }, FromEngine::Event { event }, FromEngine::Live { chat, live: Live::Text { block: "b".into(), piece: "p".into() } }, FromEngine::Chat { chat: Box::new(line(ChatState::New)) }, FromEngine::ChatDeleted { chat }, FromEngine::Project { project }, FromEngine::Agent { agent: Box::new(agent) }, FromEngine::Bye { reason: "r".into() }] { same(m); }
+    let picture = Picture { pos: 7, projects: vec![project.clone()], areas: vec![area.clone()], chats: vec![line(ChatState::Done)], agents: vec![agent.clone()] };
+    for m in [FromEngine::Hello { protocol: 1, engine: "0.1.0".into(), picture: Box::new(picture) }, FromEngine::Event { event }, FromEngine::Live { chat, live: Live::Text { block: "b".into(), piece: "p".into() } }, FromEngine::Chat { chat: Box::new(line(ChatState::New)) }, FromEngine::ChatDeleted { chat }, FromEngine::Project { project }, FromEngine::AreaRemoved { area: area.id }, FromEngine::Area { area }, FromEngine::Agent { agent: Box::new(agent) }, FromEngine::Bye { reason: "r".into() }] { same(m); }
 }

@@ -63,7 +63,8 @@ pub async fn connect(name: &str, patience: Duration) -> io::Result<(Reader, Writ
     let end = Instant::now() + patience;
     loop {
         match ClientOptions::new().open(&name) {
-            Ok(c) => return Ok(halves(c)),
+            Ok(c) if user_only::is_ours(&c)? => return Ok(halves(c)),
+            Ok(_) => return Err(io::Error::new(io::ErrorKind::PermissionDenied, "another user of this PC listens under this name")),
             Err(e) if matches!(e.raw_os_error(), Some(ERROR_FILE_NOT_FOUND | ERROR_PIPE_BUSY)) && Instant::now() < end => sleep(Duration::from_millis(15)).await,
             Err(e) => return Err(e),
         }
@@ -119,9 +120,12 @@ pub struct Writer { to: WriteHalf<Box<dyn Stream>> }
 
 impl Writer {
     /// Must run to its end: half a line spoils the next one. Give a writer its own task and a queue.
+    ///
+    /// A message the other side would refuse as too long fails here, before anything of it is sent.
     pub async fn send<T: Serialize>(&mut self, message: &T) -> io::Result<()> {
         let mut line = serde_json::to_vec(message)?;
         line.push(b'\n');
+        if line.len() > MAX_LINE { return Err(io::Error::new(io::ErrorKind::InvalidInput, "the message is too long")); }
         self.to.write_all(&line).await?;
         self.to.flush().await
     }
@@ -211,6 +215,14 @@ mod tests {
         ar.max = 1000;
         tokio::spawn(async move { bw.to.write_all(&[b'x'; 5000]).await.ok(); bw });
         assert!(matches!(ar.next::<i32>().await, Err(ReadError::TooLong)));
+    }
+
+    #[tokio::test]
+    async fn a_message_too_long_is_refused_before_it_is_sent() {
+        let ((mut ar, _aw), (_br, mut bw)) = pair().await;
+        assert!(bw.send(&"x".repeat(MAX_LINE)).await.is_err());
+        bw.send(&1).await.unwrap();
+        assert_eq!(ar.next::<i32>().await.unwrap(), Some(1));
     }
 
     #[tokio::test]

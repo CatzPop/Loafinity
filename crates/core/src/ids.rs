@@ -47,7 +47,8 @@ text_ids! {
     SessionId,
     /// One use of a tool, as the agent names it.
     ToolId,
-    /// One question or request for approval. Unique within a chat.
+    /// One question or request for approval. Unique within a chat, over all its runs: an agent may count from 0 again after a
+    /// restart, and a late "allow" must never land on another question. So a plug-in puts the run in it.
     AskId,
     /// One piece of text or thinking. Unique within a run.
     BlockId,

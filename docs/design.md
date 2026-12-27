@@ -43,9 +43,9 @@ One SQLite file in the user's app data folder. Only the engine opens it.
 - **The key trick:** the new events and "read up to here" in the keeper's log are saved in one step. After a crash the engine reads on
   from that spot: nothing is lost, nothing is saved twice.
 - **A plug-in remembers things** (a half-written block, an open approval, which reply belongs to which request), so it can't just start
-  in the middle. After a restart the engine feeds it that agent process's whole log again from the start, and skips every event it already
-  saved. So a plug-in must give the same events, with the same numbers, for the same log. If long logs make this slow, its memory is saved
-  together with the read position instead.
+  in the middle. After a restart the engine feeds it that agent process's whole log again from the start, and skips everything up to the
+  read position. It goes by position and not by counting events, because a newer plug-in may make more or fewer events of an old line. If
+  long logs make this slow, the plug-in's memory is saved together with the position instead.
 - Before a new version changes the tables it copies the file. An older app refuses a newer file.
 - A file that can't be read is never replaced by an empty one: the engine stops and says so.
 
@@ -88,7 +88,7 @@ OpenCode). With "send now" the user can choose to break into the turn where the 
 ## How a window and a phone talk to the engine
 - One language for all: commands in, answers and events out, as JSON. First a picture of everything, then only changes, with a number.
   After a lost connection: "I have up to 5120", and only the rest comes.
-- **On the PC:** a named pipe that only this Windows user can open. No port, nothing on the network.
+- **On the PC:** a named pipe that only this Windows user can open; whoever connects also checks that this user made it. No port, nothing on the network.
 - **Phone, later:** the same language over a web connection, off until switched on, only home network or Tailscale, with pairing. It gets
   fewer commands: it can't add agents or change start commands, because those run programs on the PC.
 - A slow screen never holds up the engine: it is dropped and catches up when it connects again.

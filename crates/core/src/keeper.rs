@@ -8,6 +8,10 @@ use serde::{Deserialize, Serialize};
 
 pub const PROTOCOL: u32 = 1;
 
+/// How long a line may get as a JSON text, quotes and escapes counted. It must fit in one message on the pipe with room to spare, or
+/// the engine could never read past it. The keeper cuts a longer line of the agent and marks it, and refuses a longer one for it.
+pub const MAX_LINE: usize = 48 << 20;
+
 /// What a keeper is started with, in a file named on its command line.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct KeeperSpec {
@@ -31,7 +35,7 @@ pub enum Said {
     /// Always the first record.
     Started { pid: u32 },
     /// From the agent.
-    In { line: String },
+    In { line: String, /** It was longer than [`MAX_LINE`]; this is its beginning. */ #[serde(default, skip_serializing_if = "std::ops::Not::not")] cut: bool },
     /// To the agent. Written before it is passed on, so "is in the log" means "may have arrived".
     Out { id: LineId, line: String },
     /// What the agent wrote on its error output.
