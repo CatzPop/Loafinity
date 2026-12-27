@@ -1,60 +1,265 @@
 //! The one place that decides. One message at a time, and the only one that uses the database.
 //!
-//! So far it greets screens and answers what only needs a look at the history. Chats are not run yet: see the top of `lib.rs`.
+//! What agents do is taken from the queue as it comes and saved together, one write per run. Everything else waits for that write, so whatever a
+//! screen asks or is told, the history is as far as the plug-ins are. Commands are in `commands`, what goes to the agents in `runs`.
 
-use crate::{link::Says, screens::{self, Screen}};
-use loaf_core::{command::*, ids::*};
+use crate::{link::Says, runs::Run, screens::{self, Screen, Seen}};
+use loaf_core::{Millis, command::*, event::*, ids::*};
 use loaf_pipe::Listener;
-use loaf_store::Store;
-use std::{collections::HashMap, path::PathBuf};
-use tokio::sync::mpsc::channel;
+use loaf_store::{After, SavedAgent, Store};
+use std::{collections::HashMap, env, path::{Path, PathBuf}, time::{SystemTime, UNIX_EPOCH}};
+use tokio::sync::mpsc::{Sender, channel};
+
+/// So many messages are taken together at most.
+const TOGETHER: usize = 500;
+/// So many older events at once for a screen.
+const PAGE: u32 = 500;
 
 pub(crate) enum Msg {
     Screen { id: u64, screen: Screen },
     /// `folder_there`: the folder of a `Start` is one.
-    Do { screen: u64, id: CommandId, command: Command, #[allow(dead_code)] folder_there: bool },
+    Do { screen: u64, id: CommandId, command: Command, folder_there: bool },
     /// Everything it was told is on its way: there is room for older events.
-    Drained(#[allow(dead_code)] u64),
+    Drained(u64),
     Left(u64),
-    #[allow(dead_code)]
     Keeper { run: RunId, link: u64, says: Says },
+    /// Try the lines of this run again.
+    Again(RunId),
+    /// Which agents' programs are there.
+    Found(HashMap<AgentId, bool>),
 }
 
-pub(crate) async fn run(store: Store, _runs: PathBuf, _keeper: Result<PathBuf, String>, listener: Listener) -> loaf_store::Result<()> {
+pub(crate) struct Heart {
+    pub store: Store,
+    pub tx: Sender<Msg>,
+    /// Of the logs.
+    pub folder: PathBuf,
+    /// The keeper's program.
+    pub keeper: Result<PathBuf, String>,
+    pub screens: HashMap<u64, Screen>,
+    pub runs: HashMap<RunId, Run>,
+    /// Commands that are answered later, and who wants to know.
+    pub asking: HashMap<CommandId, Vec<u64>>,
+    /// The chats as the screens know them.
+    lines: HashMap<ChatId, ChatLine>,
+    found: HashMap<AgentId, bool>,
+    looking: bool,
+    /// Counts the connections to keepers.
+    pub links: u64,
+}
+
+pub(crate) fn now() -> Millis { SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as Millis) }
+
+pub(crate) async fn run(store: Store, folder: PathBuf, keeper: Result<PathBuf, String>, listener: Listener) -> loaf_store::Result<()> {
     let (tx, mut rx) = channel(256);
+    let found = look_for(&store.agents()?);
+    let mut h = Heart { store, tx: tx.clone(), folder, keeper, screens: HashMap::new(), runs: HashMap::new(), asking: HashMap::new(), lines: HashMap::new(), found, looking: false, links: 0 };
+    h.take_over()?;
     tokio::spawn(screens::listen(listener, tx));
-    let mut screens: HashMap<u64, Screen> = HashMap::new();
     while let Some(m) = rx.recv().await {
-        match m {
-            Msg::Screen { id, screen } => {
-                let hello = FromEngine::Hello { protocol: PROTOCOL, engine: concat!("loaf-engine ", env!("CARGO_PKG_VERSION")).into(), picture: Box::new(picture(&store)?) };
-                if screen.tell(hello) { screens.insert(id, screen); }
+        let mut next = Some(m);
+        for _ in 0..TOGETHER {
+            match next {
+                Some(Msg::Keeper { run, link, says }) => h.keeper(run, link, says),
+                Some(m) => { h.settle(); if h.take(m) { return Ok(()); } }
+                None => break,
             }
-            Msg::Do { screen, id, command: Command::Quit { stop_chats: false }, .. } => {
-                if let Some(s) = screens.get(&screen) { s.tell(FromEngine::Answer { id, result: Ok(Reply::Ok) }); }
-                for s in screens.values() { s.tell(FromEngine::Bye { reason: "the engine was told to quit".into() }); }
-                return Ok(());
-            }
-            Msg::Do { screen, id, command, .. } => if let Some(s) = screens.get(&screen) && !s.tell(FromEngine::Answer { id, result: look(&store, command) }) { screens.remove(&screen); },
-            Msg::Left(id) => { screens.remove(&id); }
-            Msg::Drained(_) | Msg::Keeper { .. } => {}
+            next = rx.try_recv().ok();
         }
+        // The last one taken is not dropped when there were too many.
+        match next { Some(Msg::Keeper { run, link, says }) => h.keeper(run, link, says), Some(m) => { h.settle(); if h.take(m) { return Ok(()); } } None => {} }
+        h.settle();
     }
     Ok(())
 }
 
-fn picture(s: &Store) -> loaf_store::Result<Picture> { Ok(Picture { pos: s.last_pos()?, projects: s.projects()?, areas: s.areas()?, chats: s.chats()?, agents: vec![] }) }
-
-fn look(s: &Store, command: Command) -> Result<Reply, Problem> {
-    Ok(match command {
-        Command::List => Reply::Chats { chats: s.chats()? },
-        Command::History { chat, before_seq, limit } => {
-            if s.chat(chat)?.is_none() { return Err(Problem::NotThere { what: "chat".into() }); }
-            let (events, more) = s.history(chat, before_seq, limit)?;
-            Reply::Events { events, more }
+impl Heart {
+    /// `true`: the engine is to end.
+    fn take(&mut self, m: Msg) -> bool {
+        match m {
+            Msg::Screen { id, screen } => {
+                // Not "nothing there" when it can't be read, and no reason to end for everybody else.
+                let hello = match self.picture() {
+                    Ok(picture) => FromEngine::Hello { protocol: PROTOCOL, engine: concat!("loaf-engine ", env!("CARGO_PKG_VERSION")).into(), picture: Box::new(picture) },
+                    Err(e) => { tracing::error!("a screen can't be told how things are: {e}"); screen.tell(FromEngine::Bye { reason: e.to_string() }); return false }
+                };
+                self.screens.insert(id, screen);
+                self.tell(id, hello);
+                self.page(id);
+                self.look_for_agents();
+            }
+            Msg::Do { screen, id, command: Command::Quit { stop_chats: false }, .. } => {
+                self.tell(screen, FromEngine::Answer { id, result: Ok(Reply::Ok) });
+                self.tell_all(&FromEngine::Bye { reason: "the engine was told to quit".into() });
+                return true;
+            }
+            Msg::Do { screen, id, command, folder_there } => self.command(screen, id, command, folder_there),
+            Msg::Drained(id) => self.page(id),
+            Msg::Left(id) => { self.screens.remove(&id); }
+            Msg::Keeper { run, link, says } => self.keeper(run, link, says),
+            Msg::Again(run) => self.again(run),
+            Msg::Found(found) => {
+                self.looking = false;
+                let changed: Vec<_> = found.iter().filter(|(a, f)| self.found.get(*a) != Some(f)).map(|(a, _)| a.clone()).collect();
+                self.found = found;
+                for a in changed { self.agent_changed(&a); }
+            }
         }
-        Command::Search { text, chat, limit } => Reply::Found { hits: s.search(&text, chat, limit)? },
-        Command::Usage { chat } => { let (total, by_agent) = s.usage(chat)?; Reply::Usage { total, by_agent } }
-        _ => return Err(Problem::Failed { text: "the engine can't do this yet".into() }),
-    })
+        false
+    }
+
+    // Saving, and telling who watches
+
+    /// Saves what is new, tells it, and lets out what can go now.
+    fn settle(&mut self) {
+        for id in self.runs.keys().copied().collect::<Vec<_>>() {
+            self.save(id);
+            if self.runs.get(&id).is_some_and(|r| r.stir) { self.advance(id); }
+            for c in self.runs.get_mut(&id).map(Run::stopped).unwrap_or_default() { self.finish(c, Ok(Reply::Ok)); }
+        }
+    }
+
+    fn save(&mut self, id: RunId) {
+        let Some(run) = self.runs.get_mut(&id) else { return };
+        let (chat, agent, ended, closed) = (run.chat, run.agent.clone(), run.ended, run.ended && !run.closing.is_empty());
+        let (new, abilities) = (run.unsaved(), run.abilities.take());
+        // Its end is what those wait for.
+        let commands = if ended { run.commands() } else { vec![] };
+        let limits = new.records.iter().flat_map(|r| &r.events).any(|e| matches!(e, EventBody::LimitsSeen { .. }));
+        let mut events = vec![];
+        let to_save = !new.records.is_empty() || !new.extra.is_empty();
+        if to_save {
+            let saved = self.store.write(|w| {
+                let mut events = w.add_records(id, new.records)?;
+                let at = now();
+                events.extend(w.add_events(chat, at, new.extra)?);
+                if closed { events.extend(w.add_events(chat, at, vec![EventBody::Closed])?); }
+                for c in &commands { w.command_done(*c, at, &Ok(Reply::Ok))?; }
+                Ok(events)
+            });
+            events = match saved { Ok(e) => e, Err(e) => return self.not_saved(id, &e) };
+        }
+        let behind = {
+            let Some(run) = self.runs.get_mut(&id) else { return };
+            run.all_shown(to_save);
+            run.behind()
+        };
+        let changed = !events.is_empty();
+        let mut events = events.into_iter().map(|event| FromEngine::Event { event });
+        let mut told: Vec<FromEngine> = new.order.into_iter().filter_map(|o| match o { Some(live) => Some(FromEngine::Live { chat, live }), None => events.next() }).collect();
+        told.extend(events);
+        self.show(chat, &told);
+        if changed { self.line_changed(chat); }
+        // They have every event, but came before it was known what is being written.
+        if !behind { for screen in self.screens.iter().filter(|(_, s)| matches!(s.watching.get(&chat), Some(Seen::Events))).map(|(id, _)| *id).collect::<Vec<_>>() { self.unfinished(screen, chat); } }
+        if let Some(new) = abilities { self.can_do(&agent, &new); } else if limits { self.agent_changed(&agent); }
+        if ended {
+            self.runs.remove(&id);
+            for c in commands { self.answer(c, Ok(Reply::Ok)); }
+        }
+    }
+
+    /// Tells what was saved without a run's log.
+    pub(crate) fn saved(&mut self, chat: ChatId, events: Vec<Event>) {
+        if events.is_empty() { return; }
+        self.show(chat, &events.into_iter().map(|event| FromEngine::Event { event }).collect::<Vec<_>>());
+        self.line_changed(chat);
+    }
+
+    fn show(&mut self, chat: ChatId, told: &[FromEngine]) {
+        self.screens.retain(|_, s| {
+            let live = match s.watching.get(&chat) { Some(Seen::All) => true, Some(Seen::Events) => false, Some(Seen::Older(_)) | None => return true };
+            told.iter().filter(|m| live || !matches!(m, FromEngine::Live { .. })).all(|m| s.tell(m.clone()))
+        });
+    }
+
+    /// Tells every screen how the chat stands in a list, unless only its time is new.
+    pub(crate) fn line_changed(&mut self, chat: ChatId) {
+        match self.store.chat(chat) {
+            Ok(Some(c)) => {
+                if self.lines.get(&chat).is_some_and(|old| ChatLine { changed: c.line.changed, ..old.clone() } == c.line) { return; }
+                self.tell_all(&FromEngine::Chat { chat: Box::new(c.line.clone()) });
+                self.lines.insert(chat, c.line);
+            }
+            Ok(None) => {}
+            Err(e) => tracing::error!(%chat, "the chat can't be read: {e}"),
+        }
+    }
+
+    pub(crate) fn tell(&mut self, screen: u64, m: FromEngine) { if self.screens.get(&screen).is_some_and(|s| !s.tell(m)) { self.screens.remove(&screen); } }
+    pub(crate) fn tell_all(&mut self, m: &FromEngine) { self.screens.retain(|_, s| s.tell(m.clone())); }
+
+    /// The next older events for a screen. When it has them all: what is being written now, and from then on everything that is new.
+    pub(crate) fn page(&mut self, screen: u64) {
+        loop {
+            let Some(s) = self.screens.get_mut(&screen) else { return };
+            let Some((chat, after)) = s.watching.iter().find_map(|(c, seen)| match seen { Seen::Older(a) => Some((*c, *a)), _ => None }) else { return };
+            let (events, more) = match self.store.events_after(chat, after, PAGE) {
+                Ok(e) => e,
+                Err(e) => { tracing::error!(%chat, "the history can't be read: {e}"); s.tell(FromEngine::Bye { reason: e.to_string() }); self.screens.remove(&screen); return }
+            };
+            let last = events.last().map(|e| e.seq);
+            let next = match last.filter(|_| more) { Some(seq) => Seen::Older(After::Seq(seq)), None => Seen::Events };
+            s.watching.insert(chat, next);
+            for event in events { if !s.tell(FromEngine::Event { event }) { self.screens.remove(&screen); return; } }
+            if !more && self.run_of(chat).is_none_or(|r| !r.behind()) { self.unfinished(screen, chat); }
+            // Goes on when it has these.
+            if last.is_some() { return; }
+        }
+    }
+
+    fn unfinished(&mut self, screen: u64, chat: ChatId) {
+        let live = self.run_of(chat).map(|r| r.unfinished.clone()).unwrap_or_default();
+        if let Some(s) = self.screens.get_mut(&screen) { s.watching.insert(chat, Seen::All); }
+        for live in live { self.tell(screen, FromEngine::Live { chat, live }); }
+    }
+
+    fn picture(&self) -> loaf_store::Result<Picture> { let s = &self.store; Ok(Picture { pos: s.last_pos()?, projects: s.projects()?, areas: s.areas()?, chats: s.chats()?, agents: self.agents()? }) }
+
+    // Agents
+
+    pub(crate) fn agents(&self) -> loaf_store::Result<Vec<AgentLine>> {
+        Ok(self.store.agents()?.into_iter().map(|SavedAgent { setup: s, tested, abilities, limits }| AgentLine {
+            found: self.found.get(&s.id).copied().unwrap_or(false), id: s.id, name: s.name, talk: s.talk, program: s.program, args: s.args, env_names: s.env.0.into_keys().collect(), tested, abilities, limits,
+        }).collect())
+    }
+    fn agent_changed(&mut self, agent: &AgentId) {
+        match self.agents() {
+            Ok(all) => if let Some(a) = all.into_iter().find(|a| a.id == *agent) { self.tell_all(&FromEngine::Agent { agent: Box::new(a) }); },
+            Err(e) => tracing::error!("the agents can't be read: {e}"),
+        }
+    }
+    fn can_do(&mut self, agent: &AgentId, new: &loaf_core::plugin::Abilities) {
+        // Told again each time a log is played.
+        if self.agents().is_ok_and(|all| all.iter().any(|a| a.id == *agent && a.abilities == *new)) { return; }
+        match self.store.write(|w| w.set_abilities(agent, new)) { Ok(()) => self.agent_changed(agent), Err(e) => tracing::warn!(%agent, "what the agent can do isn't kept: {e}") }
+    }
+
+    /// Beside the heart: a folder in the search path may be on a sleeping network drive.
+    fn look_for_agents(&mut self) {
+        if self.looking { return; }
+        let Ok(agents) = self.store.agents() else { return };
+        self.looking = true;
+        let (tx, before) = (self.tx.clone(), self.found.clone());
+        tokio::spawn(async move { tx.send(Msg::Found(tokio::task::spawn_blocking(move || look_for(&agents)).await.unwrap_or(before))).await.ok(); });
+    }
+}
+
+fn look_for(agents: &[SavedAgent]) -> HashMap<AgentId, bool> {
+    agents.iter().map(|a| {
+        let own = a.setup.env.0.iter().find(|(k, _)| k.eq_ignore_ascii_case("path")).map(|(_, v)| v.into());
+        (a.setup.id.clone(), is_there(&a.setup.program, own.or_else(|| env::var_os("PATH"))))
+    }).collect()
+}
+
+/// By the rules of `find` in `crates/keeper/src/run.rs`, which starts it.
+fn is_there(program: &Path, path: Option<std::ffi::OsString>) -> bool {
+    const ENDINGS: [&str; 4] = ["exe", "com", "cmd", "bat"];
+    let folders = match program.components().count() {
+        1 if !program.has_root() => path.map(|p| env::split_paths(&p).filter(|f| f.is_absolute()).collect()).unwrap_or_default(),
+        _ if program.is_absolute() => vec![PathBuf::new()],
+        _ => vec![],
+    };
+    let whole = program.extension().is_some_and(|e| ENDINGS.iter().any(|k| e.eq_ignore_ascii_case(k)));
+    folders.iter().map(|f| f.join(program)).any(|p| if whole { p.is_file() } else { ENDINGS.iter().any(|e| { let mut p = p.clone().into_os_string(); p.push("."); p.push(e); Path::new(&p).is_file() }) })
 }

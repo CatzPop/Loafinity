@@ -14,10 +14,19 @@ pub(crate) struct Screen {
     to: UnboundedSender<FromEngine>,
     behind: Arc<AtomicUsize>,
     task: AbortHandle,
-    /// `Some`: it still gets older events, from there on. New ones aren't sent before it has those.
-    #[allow(dead_code)] // until chats run
-    pub watching: HashMap<ChatId, Option<After>>,
+    pub watching: HashMap<ChatId, Seen>,
 }
+
+/// How far a screen is with a chat it watches.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Seen {
+    /// It still gets older events, from there on. New ones aren't sent before it has those.
+    Older(After),
+    /// All events. Live pieces only once it is known what is being written: the plug-in still reads the log again.
+    Events,
+    All,
+}
+
 impl Screen {
     /// `false`: it is too slow, and gone.
     pub fn tell(&self, m: FromEngine) -> bool {
@@ -42,7 +51,7 @@ async fn serve(id: u64, mut r: Reader, w: Writer, tx: Sender<Msg>) {
     let behind = Arc::new(AtomicUsize::new(0));
     let (b, t) = (behind.clone(), tx.clone());
     let both = tokio::spawn(async move { tokio::select! { () = write(id, w, told, b, &t) => {} () = read(id, r, &t) => {} } });
-    let screen = Screen { to, behind, task: both.abort_handle(), watching: watch.iter().map(|c| (*c, Some(After::Pos(have_pos.unwrap_or(0))))).collect() };
+    let screen = Screen { to, behind, task: both.abort_handle(), watching: watch.iter().map(|c| (*c, Seen::Older(After::Pos(have_pos.unwrap_or(0))))).collect() };
     tx.send(Msg::Screen { id, screen }).await.ok();
     both.await.ok();
     tx.send(Msg::Left(id)).await.ok();

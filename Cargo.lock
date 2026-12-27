@@ -679,10 +679,12 @@ name = "loaf-engine"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "clap",
  "dirs",
  "loaf-agent-acp",
  "loaf-agent-claude",
  "loaf-core",
+ "loaf-fake-agent",
  "loaf-keeper",
  "loaf-pipe",
  "loaf-store",

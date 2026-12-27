@@ -33,5 +33,20 @@ uuid.workspace = true
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true
 
+# The other programs, for the tests: cargo builds only a crate's own ones. They come in `examples` beside the test programs.
+[[example]]
+name = "loaf"
+path = "../cli/src/main.rs"
+
+[[example]]
+name = "loaf-keeper"
+path = "../keeper/src/main.rs"
+
+[[example]]
+name = "loaf-fake-agent"
+path = "../fake-agent/src/main.rs"
+
 [dev-dependencies]
+clap.workspace = true
+loaf-fake-agent = { path = "../fake-agent" }
 tempfile.workspace = true

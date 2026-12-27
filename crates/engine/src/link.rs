@@ -20,9 +20,9 @@ pub(crate) enum Says {
     Gone(Option<String>),
 }
 
-/// How a keeper is started. `file`: where its `spec` is put for it.
+/// How a keeper is started. `file`: where its `spec` is put for it. `fresh`: nothing was ever read of its log, so there may be none yet.
 #[derive(Clone)]
-pub(crate) struct Start { pub program: Result<PathBuf, String>, pub spec: KeeperSpec, pub file: PathBuf }
+pub(crate) struct Start { pub program: Result<PathBuf, String>, pub spec: KeeperSpec, pub file: PathBuf, pub fresh: bool }
 
 /// `link` comes back in every message, so the heart can tell an old line from a new one.
 pub(crate) async fn follow(start: Start, from: u64, link: u64, wait: Duration, tx: Sender<Msg>) {
@@ -43,7 +43,14 @@ async fn talk(start: &Start, from: u64, link: u64, tx: &Sender<Msg>) -> Says {
         match loaf_pipe::connect(&start.spec.pipe, Duration::from_millis(50)).await {
             Ok(c) => break c,
             Err(e) if e.kind() != io::ErrorKind::NotFound => { tracing::warn!(%run, "the keeper can't be reached: {e}"); return Says::Down }
-            Err(_) if had_log => return Says::Gone(read_file(start, from, link, tx).await.err().map(|e| e.to_string())),
+            Err(_) if had_log => return match read_file(start, from, link, tx).await {
+                Ok(()) => Says::Gone(None),
+                // Not the same as "there is nothing": it may work later.
+                Err(LogError::Io(e)) => { tracing::error!(%run, "the log can't be read: {e}"); Says::Down }
+                Err(e) => Says::Gone(Some(e.to_string())),
+            },
+            // Started now, its agent would do everything a second time.
+            Err(_) if !start.fresh => return Says::Gone(Some("its log is gone".into())),
             // Also when an engine before us died while it started one. Two of them do no harm: only one gets the pipe.
             Err(_) if !tried => {
                 tried = true;

@@ -29,7 +29,7 @@ async fn greets_answers_and_quits() {
     assert!(!tokio::task::spawn_blocking(move || second.0.wait().unwrap()).await.unwrap().success());
     let mut ask = async |command| { let id = CommandId::new(); w.send(&ToEngine::Do { id, command }).await.unwrap(); match next(&mut r).await { FromEngine::Answer { id: of, result } if of == id => result, m => panic!("{m:?}") } };
     assert_eq!(ask(Command::List).await, Ok(Reply::Chats { chats: vec![] }));
-    assert!(matches!(ask(Command::Stop { chat: ChatId::new() }).await, Err(Problem::Failed { .. })));
+    assert!(matches!(ask(Command::Stop { chat: ChatId::new() }).await, Err(Problem::NotThere { .. })));
     // Ended by force while somebody is connected: the next one still gets the name.
     first.0.kill().unwrap();
     first.0.wait().unwrap();

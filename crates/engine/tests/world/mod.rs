@@ -1,0 +1,108 @@
+//! A folder with an engine, its keepers and fake agents, and `loaf` to talk with it. Costs nothing and shows no window.
+
+use loaf_core::{command::*, event::*, ids::*, plugin::Env};
+use serde_json::Value;
+use std::{io::{BufRead, BufReader}, os::windows::process::CommandExt, path::{Path, PathBuf}, process::{Child, ChildStdout, Command as Program, Stdio}, time::{Duration, Instant}};
+
+const NO_WINDOW: u32 = 0x0800_0000;
+
+/// Built by `cargo test -p loaf-engine`; with `--test` cargo leaves them out, or as they were.
+fn program(name: &str) -> PathBuf {
+    let p = Path::new(env!("CARGO_BIN_EXE_loaf-engine")).with_file_name("examples").join(format!("{name}.exe"));
+    assert!(p.is_file(), "{} isn't there: run `cargo build -p loaf-engine --examples`", p.display());
+    p
+}
+
+pub struct World { pub dir: tempfile::TempDir, pipe: String, engine: Option<Child> }
+
+impl World {
+    /// With one agent, `fake`, that plays this script.
+    pub fn new(talk: Talk, script: Value) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        for d in ["data", "agent", "shop"] { std::fs::create_dir(dir.path().join(d)).unwrap(); }
+        let script_file = dir.path().join("script.json");
+        std::fs::write(&script_file, script.to_string()).unwrap();
+        let dialect = match talk { Talk::Claude => "claude", Talk::Acp => "acp" };
+        let args = ["--dialect", dialect, "--dir", dir.path().join("agent").to_str().unwrap(), "--script", script_file.to_str().unwrap()].map(String::from).to_vec();
+        let setup = AgentSetup { id: "fake".into(), name: "Fake".into(), talk, program: program("loaf-fake-agent"), args, env: Env::default() };
+        loaf_store::Store::open(dir.path().join("data/history.db")).unwrap().write(|w| w.save_agent(&setup)).unwrap();
+        let mut w = Self { dir, pipe: format!("loaf-test-{}", CommandId::new()), engine: None };
+        w.start_engine();
+        w
+    }
+
+    pub fn start_engine(&mut self) {
+        let e = Program::new(env!("CARGO_BIN_EXE_loaf-engine")).env("LOAF_DATA", self.dir.path().join("data")).env("LOAF_PIPE", &self.pipe).env("LOAF_KEEPER", program("loaf-keeper"))
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).creation_flags(NO_WINDOW).spawn().unwrap();
+        self.engine = Some(e);
+    }
+    pub fn kill_engine(&mut self) { let mut e = self.engine.take().unwrap(); e.kill().unwrap(); e.wait().unwrap(); }
+
+    fn program(&self, args: &[&str]) -> Program {
+        let mut p = Program::new(program("loaf"));
+        p.args(["--json", "--wait", "30", "--pipe", &self.pipe]).args(args).stdin(Stdio::null()).stderr(Stdio::null()).creation_flags(NO_WINDOW);
+        p
+    }
+    /// What `loaf` prints: one answer.
+    pub fn loaf(&self, args: &[&str]) -> Value {
+        let out = self.program(args).output().unwrap();
+        let text = String::from_utf8(out.stdout).unwrap();
+        serde_json::from_str(text.lines().last().unwrap_or("null")).unwrap_or_else(|e| panic!("{args:?}: {e}: {text}\n{}", self.log()))
+    }
+    pub fn start(&self, text: &str) -> String {
+        let shop = self.dir.path().join("shop");
+        let r = self.loaf(&["start", "fake", text, "--folder", shop.to_str().unwrap()]);
+        r["chat"].as_str().unwrap_or_else(|| panic!("{r}\n{}", self.log())).to_string()
+    }
+    pub fn watch(&self, chat: &str, more: &[&str]) -> Watch {
+        let mut child = self.program(&[&["watch", chat], more].concat()).stdout(Stdio::piped()).spawn().unwrap();
+        Watch { out: BufReader::new(child.stdout.take().unwrap()), child }
+    }
+    /// All events, once the chat is at rest.
+    pub fn at_rest(&self, chat: &str) -> Vec<Event> { events(&self.watch(chat, &["--until-rest"]).all()) }
+    pub fn history(&self, chat: &str) -> Vec<Event> { serde_json::from_value(self.loaf(&["history", chat, "--limit", "100000"])["events"].clone()).unwrap() }
+    pub fn line(&self, chat: &str) -> ChatLine {
+        let all: Vec<ChatLine> = serde_json::from_value(self.loaf(&["list"])["chats"].clone()).unwrap();
+        all.into_iter().find(|c| c.id.to_string() == chat).unwrap()
+    }
+    pub fn agent_got(&self) -> Vec<loaf_fake_agent::tally::Got> { loaf_fake_agent::tally::read(&self.dir.path().join("agent")).unwrap() }
+    pub fn log(&self) -> String { std::fs::read_to_string(self.dir.path().join("data/engine.log")).unwrap_or_default() }
+    pub fn pipe(&self) -> &str { &self.pipe }
+}
+impl Drop for World {
+    fn drop(&mut self) {
+        // A failed test leaves no agent behind.
+        if std::thread::panicking() && self.engine.is_some() {
+            for c in self.loaf(&["list"])["chats"].as_array().into_iter().flatten() { self.program(&["close", c["id"].as_str().unwrap()]).output().ok(); }
+        }
+        if let Some(mut e) = self.engine.take() { e.kill().ok(); e.wait().ok(); }
+    }
+}
+
+pub struct Watch { child: Child, out: BufReader<ChildStdout> }
+impl Watch {
+    pub fn next(&mut self) -> Option<FromEngine> {
+        let mut line = String::new();
+        (self.out.read_line(&mut line).unwrap() > 0).then(|| serde_json::from_str(&line).unwrap_or_else(|e| panic!("{e}: {line}")))
+    }
+    pub fn until(&mut self, mut f: impl FnMut(&FromEngine) -> bool) -> Vec<FromEngine> {
+        let mut all = vec![];
+        loop {
+            let m = self.next().unwrap_or_else(|| panic!("it ended after {all:?}"));
+            let found = f(&m);
+            all.push(m);
+            if found { return all; }
+        }
+    }
+    pub fn all(&mut self) -> Vec<FromEngine> { std::iter::from_fn(|| self.next()).collect() }
+}
+impl Drop for Watch { fn drop(&mut self) { self.child.kill().ok(); self.child.wait().ok(); } }
+
+pub fn events(all: &[FromEngine]) -> Vec<Event> { all.iter().filter_map(|m| match m { FromEngine::Event { event } => Some(event.clone()), _ => None }).collect() }
+/// The finished text of the agent.
+pub fn text(all: &[Event]) -> String { all.iter().filter_map(|e| match &e.body { EventBody::Text { text, .. } => Some(text.as_str()), _ => None }).collect::<Vec<_>>().join("\n") }
+pub fn count(all: &[Event], f: impl Fn(&EventBody) -> bool) -> usize { all.iter().filter(|e| f(&e.body)).count() }
+pub fn wait_for(what: &str, mut f: impl FnMut() -> bool) {
+    let end = Instant::now() + Duration::from_secs(30);
+    while !f() { assert!(Instant::now() < end, "never: {what}"); std::thread::sleep(Duration::from_millis(50)); }
+}
