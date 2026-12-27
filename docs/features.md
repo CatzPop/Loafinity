@@ -7,7 +7,8 @@ Corrected 2026-12-26 from the draft in the old app (`F:/Catz Code/docs/rebuild/f
 
 **How "any agent" works**
 - Every agent connects through a plug-in. The engine, history and window know nothing about one particular agent.
-- An agent that speaks ACP (a shared standard for controlling agents) needs no new code: the user gives its name and start command.
+- An agent that speaks ACP (a shared standard for controlling agents) should need no new code: the user gives its name and start
+  command. A goal, not proven yet: signing in, for one, can differ per agent.
 - An agent with its own way of being controlled gets its own plug-in. Claude Code is the first.
 - An agent that no program can control can at best be shown in a terminal, without approval buttons or token counts.
 
@@ -18,6 +19,13 @@ Corrected 2026-12-26 from the draft in the old app (`F:/Catz Code/docs/rebuild/f
 - **Keep**: same behaviour, new code. **Change**: keep the purpose, do it differently. **New**: not in Catz Code. **Drop**: not in this app.
 - **When**: **1** = first version for daily use. **1w** = first version, but built with the window, after the engine. **2** = later.
 - To correct a line, name its number: "C7 in 2".
+
+## Taken from Claude's recommendation, not confirmed by the user yet
+- The name Loafinity.
+- The app runs agents that already exist; our own agent is possible later (A17).
+- What happens on Quit and after a PC restart (K7, J1, A2), messages during a turn (C7), history kept until deleted (A6).
+- Chat names (C12), tokens before cost (B19), Git with the window (F1, F7), the Fable check later (G3).
+- The engine is done when Claude and Grok work. The user first said Claude and Codex, but has no access to Codex.
 
 ## Not decided yet: questions about the look
 Asked when the engine is done. Until then the lines below show the suggestion.
@@ -212,7 +220,8 @@ Claude and Grok chats both, and through the same commands:
 - keep running when the test program closes, and lose or repeat nothing after the engine restarts or crashes
 - are saved in the app's own history, can be searched, and show token use, and limits where the agent reports them
 
-A made-up ACP agent, added with only a name and a start command, passes the same tests.
+The proof of "any agent": a second real ACP agent, for example OpenCode with a local model, does the same after being added with
+only a name and a start command. The fake agent can't prove that, because we write it ourselves.
 
 ## Rules to carry over
 These were learned the hard way and hold for any design.
