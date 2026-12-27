@@ -1,6 +1,6 @@
 //! What a screen can ask. The answer to a command that changes something is saved together with the change, so the same id twice does it once.
 
-use crate::{heart::{Heart, now}, runs::{Run, Want, busy, next_run, no_answer}, screens::Seen};
+use crate::{heart::{Heart, now}, runs::{Run, Want, busy, next_run, no_answer, sent_in}, screens::Seen};
 use loaf_core::{command::*, event::*, ids::*, keeper::MAX_LINE, plugin::{Abilities, ImageData, ToAgent}, status::ChatState};
 use loaf_store::{After, AskState, NewChat, Writer};
 use std::time::Duration;
@@ -160,6 +160,13 @@ impl Heart {
         }
     }
 
+    /// Unclear messages show a closed chat as "your turn", so it is asked how the chat would be without them.
+    fn is_closed(&self, c: &loaf_store::SavedChat) -> Result<bool, Problem> {
+        let mut without = c.status.clone();
+        for m in self.store.messages(MessageState::Unclear)?.into_iter().filter(|m| m.chat == c.line.id) { without.apply(&EventBody::MessageMoved { message: m.id, state: MessageState::TakenBack }); }
+        Ok(without.state() == ChatState::Closed)
+    }
+
     /// The user has looked whether the message arrived. Sent again it takes its old place in the line.
     fn settle_message(&mut self, id: CommandId, chat: ChatId, message: MessageId, send_again: bool) -> Result<Reply, Problem> {
         if self.message_in(chat, message)? != MessageState::Unclear { return Err(Problem::AlreadyAnswered); }
@@ -167,10 +174,7 @@ impl Heart {
         let (c, at) = (self.chat(chat)?, now());
         let run = self.run_for_message(&c)?;
         let mut events = vec![EventBody::MessageMoved { message, state: MessageState::Waiting }];
-        // An unclear message shows a closed chat as "your turn", so it is asked how the chat would be without it.
-        let mut without = c.status.clone();
-        without.apply(&EventBody::MessageMoved { message, state: MessageState::TakenBack });
-        if without.state() == ChatState::Closed { events.push(EventBody::Reopened); }
+        if self.is_closed(&c)? { events.push(EventBody::Reopened); }
         if let Some(r) = &run { events.push(EventBody::RunStarted { run: r.spec.run, resumed: r.spec.resume.is_some() }); }
         let events = self.store.write(|w| {
             if let Some(r) = &run { w.add_run(chat, &r.spec, &r.start.spec.log, &r.start.spec.pipe, at)?; }
@@ -215,7 +219,7 @@ impl Heart {
             None if c.status.running => return Err(failed(UNREACHABLE)),
             None => {}
         }
-        let mut events = if c.line.state == ChatState::Closed { vec![EventBody::Reopened] } else { vec![] };
+        let mut events = if self.is_closed(&c)? { vec![EventBody::Reopened] } else { vec![] };
         let r = next_run(&self.store, &self.folder, &self.keeper, c)?;
         events.push(EventBody::RunStarted { run: r.spec.run, resumed: r.spec.resume.is_some() });
         let events = self.store.write(|w| {
@@ -241,8 +245,13 @@ impl Heart {
     /// `false`: the answer comes when the agent has it.
     fn stop(&mut self, id: CommandId, chat: ChatId) -> Result<bool, Problem> {
         let c = self.chat(chat)?;
-        if !busy(&c.status) {
-            if self.store.messages(MessageState::Waiting)?.iter().any(|m| m.chat == chat) { return Err(failed("nothing is running yet: the message hasn't gone to the agent")); }
+        // What an earlier agent was sent may go out again, as soon as this one has told that it isn't in its history.
+        let left = match self.run_of(chat).map(|r| r.spec.run) {
+            Some(run) => { let here = sent_in(&self.store, chat, run)?; self.store.messages(MessageState::Sent)?.iter().any(|m| m.chat == chat && !here.contains(&m.id)) }
+            None => false,
+        };
+        if left || !busy(&c.status) {
+            if left || self.store.messages(MessageState::Waiting)?.iter().any(|m| m.chat == chat) { return Err(failed("nothing is running yet: the message hasn't gone to the agent")); }
         } else if let Some(r) = self.run_of(chat) { r.order(id, ToAgent::Stop { command: id }); return Ok(false); }
         else if c.status.running { return Err(failed(UNREACHABLE)); }
         self.store.write(|w| w.command_done(id, now(), &Ok(Reply::Ok)))?;

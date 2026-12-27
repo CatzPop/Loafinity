@@ -33,6 +33,9 @@ pub struct Status {
     unclear: BTreeSet<MessageId>,
     /// On their way to the agent, not taken up yet.
     under_way: BTreeSet<MessageId>,
+    /// Were on their way when the agent ended. Only the next one can tell what became of them, and until it does they may still go out.
+    #[serde(default)]
+    left: BTreeSet<MessageId>,
     /// Held by the engine.
     waiting: BTreeSet<MessageId>,
     /// The last agent's program is over, and no next one was started.
@@ -51,7 +54,10 @@ impl Status {
     pub fn apply(&mut self, e: &EventBody) {
         use EventBody as E;
         match e {
-            E::RunStarted { .. } => (self.running, self.ended, self.could_not_start) = (true, false, false),
+            E::RunStarted { .. } => {
+                (self.running, self.ended, self.could_not_start) = (true, false, false);
+                self.under_way.append(&mut self.left);
+            }
             E::RunEnded { end, .. } => {
                 // Cut off: a turn, a message on its way, or a wait that nobody may be left to end. We only end an idle agent when
                 // nothing of its own runs, so then the wait is for something outside, and goes on.
@@ -60,7 +66,7 @@ impl Status {
                 (self.running, self.in_turn, self.ended) = (false, false, true);
                 self.could_not_start = matches!(end, RunEnd::CouldNotStart { .. });
                 self.asks.clear();
-                self.under_way.clear();
+                self.left.append(&mut self.under_way);
             }
             E::TurnStarted => (self.in_turn, self.last_end) = (true, None),
             E::TurnEnded { end, need } => {
@@ -73,6 +79,7 @@ impl Status {
             E::MessageMoved { message, state } => {
                 self.unclear.remove(message);
                 self.under_way.remove(message);
+                self.left.remove(message);
                 self.waiting.remove(message);
                 match state {
                     MessageState::Unclear => { self.unclear.insert(*message); }
@@ -154,7 +161,12 @@ mod tests {
     fn a_crash_before_the_message_was_taken_up_is_not_done() {
         let (sent, died) = (EventBody::MessageMoved { message: MessageId::new(), state: MessageState::Sent }, EventBody::RunEnded { run: RunId::new(), end: RunEnd::Died { code: None } });
         assert_eq!(after(&[sent.clone(), died.clone()]), ChatState::Stopped);
-        assert_eq!(after(&[EventBody::TurnStarted, end(TurnEnd::Finished, None), sent, died]), ChatState::Stopped);
+        assert_eq!(after(&[EventBody::TurnStarted, end(TurnEnd::Finished, None), sent.clone(), died.clone()]), ChatState::Stopped);
+        // The next agent may still get it, until it is known that the last one had it.
+        let EventBody::MessageMoved { message, .. } = sent else { panic!() };
+        let next = [sent, died, EventBody::RunStarted { run: RunId::new(), resumed: true }];
+        assert_eq!(after(&next), ChatState::Working);
+        assert_eq!(after(&[&next[..], &[EventBody::MessageMoved { message, state: MessageState::TakenUp }]].concat()), ChatState::Stopped);
     }
 
     #[test]

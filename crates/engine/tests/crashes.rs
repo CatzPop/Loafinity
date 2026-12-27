@@ -187,3 +187,23 @@ fn an_unclear_message_is_settled_also_in_a_closed_chat_and_only_once() {
         w.loaf(&["close", &chat]);
     }
 }
+
+#[test]
+fn a_closed_chat_with_two_unclear_messages_is_opened_again() {
+    for how in ["settle", "resume"] {
+        let mut w = World::asleep(Talk::Acp, json!({}));
+        let (chat, run, one) = w.half_started(&w.setup(), "one", true);
+        let two = loaf_core::ids::MessageId::new();
+        let unclear = |message| EventBody::MessageMoved { message, state: MessageState::Unclear };
+        w.store().write(|s| s.add_events(chat, 1, vec![EventBody::MessageAdded { message: two, text: "two".into(), attachments: vec![] }, unclear(one), unclear(two), EventBody::RunEnded { run, end: RunEnd::Lost }, EventBody::Closed])).unwrap();
+        w.start_engine();
+        let (chat, one, two) = (chat.to_string(), one.to_string(), two.to_string());
+        if how == "resume" { assert_eq!(w.loaf(&["resume", &chat]), ok()); }
+        assert_eq!(w.loaf(&["settle", &chat, &one, "--send-again"]), ok());
+        assert_eq!(w.loaf(&["settle", &chat, &two, "--leave"]), ok());
+        answered(&w, &chat, &one);
+        w.at_rest(&chat);
+        assert_eq!((w.line(&chat).state, count(&w.history(&chat), |e| *e == EventBody::Reopened)), (ChatState::Done, 1), "{how}");
+        w.loaf(&["close", &chat]);
+    }
+}

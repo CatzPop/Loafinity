@@ -580,3 +580,22 @@ async fn a_message_the_keeper_never_had_waits_again() {
         w.loaf(&["close", &name]);
     }
 }
+
+/// Grok tells only while it opens the chat again whether it had the message. Until then it may still go out.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_that_may_go_out_again_is_not_at_rest_and_not_stopped() {
+    let mut w = World::asleep(Talk::Acp, json!({}));
+    let (chat, run, _) = w.half_started(&w.setup(), "one", true);
+    let next = RunId::new();
+    let _l = loaf_pipe::Listener::bind(&format!("loaf-keeper-{next}")).unwrap();
+    let spec = loaf_core::plugin::RunSpec { run: next, ..w.store().runs(chat).unwrap().remove(0).spec };
+    w.store().write(|s| {
+        s.add_events(chat, 1, vec![EventBody::RunEnded { run, end: RunEnd::Lost }])?;
+        s.add_run(chat, &spec, &w.runs().join(format!("{next}.log")), &format!("loaf-keeper-{next}"), 1)?;
+        s.add_events(chat, 1, vec![EventBody::RunStarted { run: next, resumed: true }])
+    }).unwrap();
+    w.start_engine();
+    let name = chat.to_string();
+    let no = w.loaf(&["stop", &name]);
+    assert_eq!((w.line(&name).state, no["problem"]["kind"].as_str()), (loaf_core::status::ChatState::Working, Some("failed")), "{no}");
+}
