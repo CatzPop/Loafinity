@@ -117,7 +117,7 @@ OpenCode). With "send now" the user can choose to break into the turn where the 
    never two, and every "unclear" shows up as a question.
 3. **Keepers on each system.** Start the engine from a terminal, from another app and at login, then close that. The keeper must live, and no
    window may flash up. Known trap: Windows ends a program's children with it when they share a "job". On Linux a systemd service does the
-   same to all it started. Mac and Linux have no "job" that ends the agent when the keeper is killed: that needs its own answer (board step 2.4).
+   same to all it started. Mac and Linux have no "job" that ends the agent when the keeper is killed: see "Keepers on Mac and Linux".
 4. **One set of commands for two different agents.** Feed the recordings of the live chats of 2026-12-26 to both plug-ins: the same story
    must give the same events.
 5. **Really any agent.** A third ACP agent runs with only a name and a start command.
@@ -125,6 +125,19 @@ OpenCode). With "send now" the user can choose to break into the turn where the 
    file lies, Grok's limits). A
    small live check per agent says in a minute what no longer fits; a missing extra hides its part of the screen, no more.
 7. **The database survives.** End the engine while it writes, fill the disk, damage the file: it never starts empty over old data.
+
+## Keepers on Mac and Linux
+A keeper gets a session of its own and belongs to the system, not to the engine. Out of a systemd service it is taken by systemd, before the agent
+starts. A small watcher beside each keeper ends the agent when the keeper is gone. What can't be promised:
+- **Logging out can end all chats**, as on Windows: a Mac ends what the user runs, and so does Linux where it is set to, or when the user's systemd ends.
+- **A service without a systemd for this user**, or without its tool `busctl`: the keeper ends with the service. The engine is told (`Started::free`).
+- **Keeper and watcher both killed by force** (`killall -9 loaf-keeper`): the agent only gets the end of its input, and has to end by itself.
+- **A program with a session of its own** ends with the agent only while the one that started it still runs. If the agent ended first, or the program
+  was sent away for good, it stays. An agent may start its commands that way (Node's `detached`), so one that crashes can leave a command behind.
+- **What an agent starts as another user** (`sudo`) can't be ended by us.
+- **No common memory limit yet**: agents only run below normal priority (board step 2.5).
+- An agent begins a moment before its first record is written, because only then is it known whether it can be started.
+- On Linux the start of a program is worked out from the clock as it is now. After the clock was set, `left_running` can be wrong.
 
 ## Build choices
 - Rust; one workspace, small crates: `core` (events, commands, what a plug-in must offer), `pipe` (named pipes only this

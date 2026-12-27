@@ -77,7 +77,7 @@ mod service {
         let unit = format!("loaf-keeper-{pid}-{}.scope", SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos()));
         let mut c = Command::new("busctl");
         c.args(["--user", "--quiet", "call", "org.freedesktop.systemd1", "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager", "StartTransientUnit", "ssa(sv)a(sa(sv))"]);
-        c.args([&unit, "fail", if more.is_empty() { "3" } else { "4" }, "PIDs", "au", "1", &pid.to_string(), "Description", "s", "A chat of Loafinity", "CollectMode", "s", "inactive-or-failed"]).args(more).arg("0");
+        c.args([unit.as_str(), "fail", if more.is_empty() { "3" } else { "4" }, "PIDs", "au", "1", &pid.to_string(), "Description", "s", "A chat of Loafinity", "CollectMode", "s", "inactive-or-failed"]).args(more).arg("0");
         // A service of the whole system isn't told where this user's systemd is.
         let home = format!("/run/user/{}", unsafe { libc::geteuid() });
         if env::var_os("XDG_RUNTIME_DIR").is_none() && Path::new(&home).is_dir() { c.env("XDG_RUNTIME_DIR", home); }
