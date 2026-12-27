@@ -163,6 +163,36 @@ fn wait(mut done: impl FnMut() -> bool) -> bool {
 
 // ---- the tests ----
 
+/// Also one that hasn't taken its first step yet: nobody would ever end it.
+#[test]
+fn a_keeper_that_dies_while_it_starts_leaves_no_agent() {
+    for i in 0..60 {
+        let mut r = prepare("echo").start();
+        let keeper = std::mem::take(&mut r.pid);
+        // Sooner than its first record is read: the agent is there before that.
+        let t = Instant::now();
+        while children(keeper).is_empty() && t.elapsed() < SOON {}
+        std::thread::sleep(Duration::from_micros(i % 6 * 100));
+        kill(keeper);
+        assert!(wait_gone(keeper));
+        // Windows takes a moment to end what is in the job.
+        for agent in children(keeper) { if !wait_gone(agent) { kill(agent); panic!("try {i}: an agent without a keeper"); } }
+    }
+}
+fn children(of: u32) -> Vec<u32> {
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
+    let mut found = vec![];
+    unsafe {
+        let all = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        let mut e: PROCESSENTRY32W = std::mem::zeroed();
+        e.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+        let mut more = Process32FirstW(all, &mut e);
+        while more != 0 { if e.th32ParentProcessID == of { found.push(e.th32ProcessID); } more = Process32NextW(all, &mut e); }
+        CloseHandle(all);
+    }
+    found
+}
+
 /// Risk 1 of the design.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_hundred_engines_ended_by_force_and_nothing_lost_or_doubled() {

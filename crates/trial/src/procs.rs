@@ -1,8 +1,8 @@
 //! Everything the trial asks of Windows: ending and freezing the programs it started itself.
 
-use std::{os::windows::io::AsRawHandle, ptr::null_mut, time::Duration};
+use std::{mem::zeroed, os::windows::io::AsRawHandle, ptr::null_mut, time::Duration};
 use loaf_core::Millis;
-use windows_sys::Win32::{Foundation::{CloseHandle, ERROR_PIPE_BUSY, FILETIME, HANDLE}, System::{Pipes::GetNamedPipeServerProcessId, Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SUSPEND_RESUME, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject}}};
+use windows_sys::Win32::{Foundation::{CloseHandle, ERROR_PIPE_BUSY, FILETIME, HANDLE, WAIT_TIMEOUT}, System::{Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS}, Pipes::GetNamedPipeServerProcessId, Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SUSPEND_RESUME, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject}}};
 
 #[link(name = "ntdll", kind = "raw-dylib")]
 unsafe extern "system" {
@@ -11,7 +11,7 @@ unsafe extern "system" {
 }
 
 /// A program of this trial. Frozen, it goes on when this is dropped.
-pub struct Proc { handle: HANDLE, frozen: bool }
+pub struct Proc { pub pid: u32, handle: HANDLE, frozen: bool }
 
 impl Proc {
     /// `None`: it is gone. Windows gives out the number of a program that ended again, maybe to the same program of a run beside this one. So its
@@ -20,7 +20,9 @@ impl Proc {
         unsafe {
             let handle = OpenProcess(PROCESS_TERMINATE | PROCESS_SUSPEND_RESUME | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, 0, pid);
             if handle.is_null() { return None; }
-            let p = Self { handle, frozen: false };
+            let p = Self { pid, handle, frozen: false };
+            // One that has ended stays in the lists of Windows as long as any program looks at it.
+            if WaitForSingleObject(handle, 0) != WAIT_TIMEOUT { return None; }
             let mut t = [FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 }; 4];
             let [began, ended, kernel, user] = &mut t;
             if GetProcessTimes(handle, began, ended, kernel, user) == 0 { return None; }
@@ -32,6 +34,22 @@ impl Proc {
             let path = String::from_utf16_lossy(&path[..len as usize]);
             path.rsplit('\\').next().is_some_and(|f| f.starts_with(name)).then_some(p)
         }
+    }
+    /// A program this one started that is still there. `there`: as in `open`.
+    pub fn child_of(parent: u32, name: &str, there: Millis) -> Option<Self> {
+        let mut found = None;
+        unsafe {
+            let all = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            let mut e: PROCESSENTRY32W = zeroed();
+            e.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+            let mut more = Process32FirstW(all, &mut e);
+            while more != 0 && found.is_none() {
+                if e.th32ParentProcessID == parent { found = Self::open(e.th32ProcessID, name, there); }
+                more = Process32NextW(all, &mut e);
+            }
+            CloseHandle(all);
+        }
+        found
     }
     /// Who listens on this pipe.
     pub fn behind(pipe: &str, name: &str) -> Option<Self> {

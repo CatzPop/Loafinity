@@ -7,6 +7,7 @@ use windows_sys::Win32::{
         AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
         SetInformationJobObject, TerminateJobObject,
     },
+    System::Threading::GetCurrentProcess,
 };
 
 pub struct Job(HANDLE);
@@ -29,6 +30,16 @@ impl Job {
             ok(SetInformationJobObject(job.0, JobObjectExtendedLimitInformation, (&raw const i).cast(), size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32))?;
             Ok(job)
         }
+    }
+
+    /// Puts this program itself in one, for as long as it runs. A child is in it from its very beginning, so it ends with this program also when that
+    /// is ended before `take`: else the child would wait for its first step for good.
+    pub fn hold_this_program() -> io::Result<()> {
+        let job = Self::new()?;
+        ok(unsafe { AssignProcessToJobObject(job.0, GetCurrentProcess()) })?;
+        // Closing it would end this program.
+        std::mem::forget(job);
+        Ok(())
     }
 
     /// For a child made with `CREATE_SUSPENDED`: puts it in the job and only then lets it run, so nothing it starts escapes.

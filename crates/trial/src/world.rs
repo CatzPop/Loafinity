@@ -102,6 +102,8 @@ impl World {
         Ok(())
     }
     pub fn kill_watch(&mut self) { if let Some(mut c) = self.watch.take() { c.kill().ok(); c.wait().ok(); std::thread::sleep(Duration::from_millis(20)); } }
+    /// Whether this message is in the history. `loaf watch` tells it at once.
+    pub fn watcher_saw(&self, text: &str) -> bool { self.seen.lock().unwrap().iter().rev().any(|e| matches!(&e.body, EventBody::MessageAdded { text: t, .. } if t == text)) }
     pub fn seen(&self) -> Vec<Event> { self.seen.lock().unwrap().clone() }
 
     /// Only when no engine runs.

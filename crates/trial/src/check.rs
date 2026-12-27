@@ -31,6 +31,12 @@ fn stopped(all: &[Event], id: &str) -> bool {
     all.iter().enumerate().skip(from).find(|(_, e)| matches!(e.body, EventBody::TurnEnded { .. })).is_some_and(|(i, e)| i <= to + 1 && matches!(e.body, EventBody::TurnEnded { end: TurnEnd::Stopped, .. }))
 }
 
+/// The turn around it ended because it was stopped, or was broken into.
+fn by_a_stop(all: &[Event], at: usize) -> bool {
+    let end = |e: &&Event| matches!(e.body, EventBody::TurnEnded { .. });
+    [all[at..].iter().find(end), all[..at].iter().rfind(end)].into_iter().flatten().any(|e| matches!(e.body, EventBody::TurnEnded { end: TurnEnd::Stopped, .. }))
+}
+
 /// Everything that is counted. It ends the engine at last, to look into its database.
 pub(crate) fn check(w: &mut World, d: &mut Done) -> Result<()> {
     let all = w.history()?;
@@ -61,14 +67,14 @@ fn messages(w: &World, d: &Done, all: &[Event]) -> Result<()> {
         let what = || format!("{text}, {:?}: came in {came}, taken up {taken}, in the agent's history {had}, said {said}", way.iter().map(|m| m.1).collect::<Vec<_>>());
         for (i, state) in &way {
             // Else the user would be asked for nothing. A stop drops what joined the turn and wasn't begun.
-            if *state == MessageState::Unclear { ensure!(by_death(all, id, *i) || all[*i].origin.is_some() && d.stops + d.nows > 0, "unclear, and no agent ended: {}", what()); }
+            if *state == MessageState::Unclear { ensure!(by_death(all, id, *i) || all[*i].origin.is_some() && by_a_stop(all, *i), "unclear, and no agent ended: {}", what()); }
         }
         if let (Some((_, MessageState::TakenBack)), true) = (way.last(), way.iter().rev().nth(1).is_none_or(|m| m.1 != MessageState::Unclear)) {
-            ensure!(d.back.iter().any(|b| b.0 == *id), "nobody took it back: {}", what());
+            ensure!(d.back.iter().any(|b| b.0 == *id && b.1 != Some(false)), "taken back, and nobody did that, or was told it can't be: {}", what());
             ensure!((came, taken, had, said) == (0, 0, 0, 0), "taken back, and the agent has it: {}", what());
             continue;
         }
-        ensure!(!d.back.iter().any(|b| b.0 == *id && b.1), "taken back, and it isn't: {}", what());
+        ensure!(!d.back.iter().any(|b| b.0 == *id && b.1 == Some(true)), "taken back, and it isn't: {}", what());
         let answered = way.iter().filter(|m| m.1 == MessageState::Answered).count();
         ensure!(had == 1 && taken <= 1 && said <= 1 && answered <= 1, "{}", what());
         // Answered, cut off, or unclear and in the agent's history: `finish` waited for one of them.
@@ -155,7 +161,9 @@ fn play_again(w: &mut World, all: &[Event]) -> Result<Vec<Vec<Record>>> {
             let (from, to) = (all.iter().position(|e| matches!(e.body, EventBody::RunStarted { run: r, .. } if r == run)), all.iter().position(|e| matches!(e.body, EventBody::RunEnded { run: r, .. } if r == run)));
             let has: Vec<_> = all[from.context("a run without a start")?..to.context("a run without an end")?].iter().filter(|e| e.origin.is_none()).map(|e| &e.body).collect();
             let made = events(plugin.on_lost());
-            ensure!(without(&has, &made).is_some(), "the lost {run} gives {made:?}, and the history holds {has:?}");
+            // What comes without a line of the agent: from the user, and what the engine tells at the end.
+            let right = without(&has, &made).is_some_and(|l| l.iter().all(|e| matches!(e, EventBody::RunStarted { .. } | EventBody::MessageAdded { .. } | EventBody::MessageMoved { .. } | EventBody::Notice { .. } | EventBody::TurnEnded { end: TurnEnd::CutOff, .. })));
+            ensure!(right, "the lost {run} gives {made:?}, and the history holds {has:?}");
         }
         logs.push(log);
     }

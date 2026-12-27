@@ -66,6 +66,7 @@ pub fn run(spec: &Path) -> io::Result<()> {
         // The pipe first: it fails when a keeper of the same name is there already.
         let listener = { let _in = runtime.enter(); Listener::bind(&s.pipe)? };
         let log = Log::create(&s.log)?;
+        Job::hold_this_program()?;
         Ok::<_, io::Error>((s, runtime, listener, log, Job::new()?))
     };
     let (s, runtime, listener, log, job) = begin().inspect_err(|e| { std::fs::write(failed_file(spec), e.to_string()).ok(); })?;

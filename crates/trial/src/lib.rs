@@ -85,8 +85,9 @@ impl Spot {
 pub enum Reached { NotSaved, Waiting, Sent, Logged, TakenUp, Answered }
 const STEPS: [Reached; 6] = [Reached::NotSaved, Reached::Waiting, Reached::Sent, Reached::Logged, Reached::TakenUp, Reached::Answered];
 
-/// `early`: a stop that doesn't wait until there is something to stop.
-struct Step { spot: Spot, victim: Victim, text: String, when: When, early: bool, wait: Duration }
+/// `early`: a stop that doesn't wait until there is something to stop. `aimed`: the time counts from when the message is saved, not from when `loaf` is
+/// started: that alone takes longer than most waits.
+struct Step { spot: Spot, victim: Victim, text: String, when: When, early: bool, aimed: bool, wait: Duration }
 
 /// Drawn before the run starts: what happens then depends on the timing.
 fn plan(agent: Agent, seed: u64) -> Vec<Step> {
@@ -109,7 +110,7 @@ fn plan(agent: Agent, seed: u64) -> Vec<Step> {
         let most = [1_000, 10_000, 100_000, 400_000][rng.random_range(0..4)];
         let victim = spot.victims()[rng.random_range(0..spot.victims().len())];
         let when = if spot == Spot::Sending { [When::Soon, When::Soon, When::After, When::Now][rng.random_range(0..4)] } else { When::Soon };
-        Step { spot, victim, text: format!("m{n}-{turn}"), when, early: rng.random_range(0..4) == 0, wait: Duration::from_micros(rng.random_range(0..most)) }
+        Step { spot, victim, text: format!("m{n}-{turn}"), when, early: rng.random_range(0..4) == 0, aimed: rng.random_range(0..2) == 0, wait: Duration::from_micros(rng.random_range(0..most)) }
     }).collect()
 }
 
@@ -120,8 +121,8 @@ pub(crate) struct Done {
     accepted: Vec<(String, String)>,
     /// `loaf` was ended before it said anything.
     unsure: Vec<String>,
-    /// The messages asked back, and whether the engine said yes.
-    back: Vec<(String, bool)>,
+    /// The messages asked back, and what the engine said, if it could.
+    back: Vec<(String, Option<bool>)>,
     stops: usize,
     /// Messages that break into a turn.
     nows: usize,
@@ -147,7 +148,8 @@ fn one(programs: &Path, seed: u64) -> Result<Done> {
 
 fn now() -> Millis { SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as Millis) }
 
-/// Ends them. `held`: the frozen one, which can't be asked who it is. `false`: one of them wasn't there any more.
+/// Ends them. `held`: the frozen one, which can't be asked who it is. `false`: there was nothing
+/// to end any more.
 fn end(w: &mut World, victim: Victim, held: Option<&Proc>, d: &mut Done) -> Result<bool> {
     use Victim::*;
     let keeper = matches!(victim, Keeper | EngineAndKeeper);
@@ -157,9 +159,19 @@ fn end(w: &mut World, victim: Victim, held: Option<&Proc>, d: &mut Done) -> Resu
     let over = w.over();
     if matches!(victim, Engine | EngineAndKeeper | EngineAndAgent) { w.kill_engine()?; }
     if matches!(victim, Engine) { return Ok(true); }
+    let there = now();
     let killed = other.is_some_and(Proc::kill);
     if killed && !over { d.kills += 1; d.keepers += usize::from(keeper); }
-    Ok(killed)
+    if let Some(k) = other.filter(|_| keeper) {
+        // Nobody would ever end an agent without a keeper.
+        k.wait();
+        let until = Instant::now() + Duration::from_secs(5);
+        while let Some(agent) = Proc::child_of(k.pid, "trial-agent", there) {
+            if Instant::now() > until { agent.kill(); anyhow::bail!("an agent outlived its keeper"); }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    Ok(killed && !(keeper && over))
 }
 
 fn play(w: &mut World, plan: Vec<Step>, d: &mut Done) -> Result<()> {
@@ -200,7 +212,7 @@ fn around(w: &mut World, s: &Step, n: usize, d: &mut Done) -> Result<bool> {
             let hold = send(w, &format!("h{n}-wait"), &[], d)?;
             begun(w, &hold)?;
             let id = send(w, &s.text, &["--after-turn"], d)?;
-            d.back.push((id, false));
+            d.back.push((id, None));
             vec!["take-back", &chat, &d.back.last().context("no message")?.0]
         }
         Spot::Answering => {
@@ -212,6 +224,9 @@ fn around(w: &mut World, s: &Step, n: usize, d: &mut Done) -> Result<bool> {
         _ => [&["send", &chat, &s.text][..], how].concat(),
     };
     let mut child = w.spawn(&command)?;
+    if s.aimed && s.spot == Spot::Sending {
+        while child.try_wait()?.is_none() && !w.watcher_saw(&s.text) { std::thread::sleep(Duration::from_micros(200)); }
+    }
     std::thread::sleep(s.wait);
     let when = now();
     let killed = if s.victim == Victim::Loaf { let there = child.try_wait()?.is_none(); child.kill()?; there } else { end(w, s.victim, None, d)? };
@@ -229,7 +244,7 @@ fn around(w: &mut World, s: &Step, n: usize, d: &mut Done) -> Result<bool> {
             d.nows += usize::from(s.when == When::Now);
         },
         Spot::Stopping => { World::done(&said, &["nothing is running yet"])?; }
-        Spot::TakingBack => { let ok = World::done(&said, &["has gone to the agent already", "settle it instead"])?; if let Some(b) = d.back.last_mut() { b.1 = ok; } }
+        Spot::TakingBack => { let ok = World::done(&said, &["has gone to the agent already", "settle it instead"])?; if let Some(b) = d.back.last_mut() { b.1 = Some(ok); } }
         _ => { World::done(&said, GONE)?; }
     }
     Ok(killed)
