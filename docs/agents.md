@@ -4,16 +4,18 @@ Research of 2026-12-26 for the core design. How sure each fact is:
 - **[seen]** seen on this PC. **[catz]** what Catz Code's working code relies on today; not tried again for this file.
 - **[source]** read in the agent's own source code. **[docs]** only from its official docs.
 
-Live tests so far, all 2026-12-26 with the user's OK: three tiny Claude chats on Haiku; Grok Build installed and connected, not signed in.
+Live tests so far, all 2026-12-26 with the user's OK: three tiny Claude chats on Haiku and four tiny
+Grok chats on Grok 4.7.
 
 ## Side by side
 | | Claude Code | Grok Build | OpenCode | Codex |
 |---|---|---|---|---|
 | Connection | own, JSON lines | ACP v1 | ACP v1 | own (app-server); an ACP adapter exists |
-| On this PC | 2.1.354 [seen] | 2.0.25, not signed in [seen] | not installed [seen] | program not found, a login file is there [seen] |
+| On this PC | 2.1.354 [seen] | 2.0.25 [seen] | not installed [seen] | program not found, a login file is there [seen] |
 | Approval choices | allow, allow with a remembered rule, deny with a reason | once, always, reject | once, always, reject | once, for the session, with a rule, more |
-| Message during a turn | read in the same turn, held, or interrupts: our choice | waits in line; can be sent now, which ends the turn | refused with an error | can be added to the running turn |
+| Message during a turn | read in the same turn, held, or interrupts: our choice | waits in Grok's line; `sendNow` ends the turn first | refused with an error | can be added to the running turn |
 | Resume by id | yes | yes | yes | yes |
+| After "deny" | goes on with the turn | ends the turn | not tried | not tried |
 | Token use | per turn | per turn, in its own fields | per turn, by a draft ACP rule | its own message |
 | Plan limits | percent and reset time | its own extra request | none found | own request and message |
 
@@ -64,21 +66,28 @@ Live tests so far, all 2026-12-26 with the user's OK: three tiny Claude chats on
   Codex. [seen: `cdn.agentclientprotocol.com/registry/v1/latest/registry.json`] The app could offer it as a pick list.
 
 ## Grok Build
-**Seen live, 2.0.25, not signed in:** answers `initialize` in about 2 s; offers load, resume, list and close, and images; one sign-in
-method, `grok.com`. Ends by itself when its input closes. Before sign-in it lists only the model "Auto".
+Started with `grok --no-auto-update agent --no-leader stdio`. Has a Windows version; nothing was left running after a chat ended.
 
-**Warning:** the public source is of 2026-09-29 and is another build than the one installed ("unified"). It already differs: the
-sign-in method, and a field that names the shell. So every [source] line below must be seen live before we build on it.
-- `grok agent stdio`; add `--no-auto-update`. Has a Windows version. [docs]
-- **Sign-in:** in the browser with `grok login`. Then an `authenticate` request, with a method Grok lists itself. [docs]
-- **Resume:** offers both load and resume, and keeps every chat on disk. [source, docs]
-- **Message during a turn:** a second prompt waits in Grok's own line. With `sendNow` it stops the turn and goes first. [source]
-- **Tokens:** in and out, cached and thinking tokens come with the end of a turn, in Grok's own `_meta` fields. [source]
-- **Limits:** its own request `x.ai/billing`: percent used, the period, the plan's name. [source]
-- **Models and effort:** listed for each chat and can be changed in it. [docs]
-- **Permissions:** ask by default; also auto and always-approve, set per chat. [docs]
-- **Plan:** The X Subscription includes Grok Build on every paid tier, and a little on Free; one weekly pool shared with Grok and
-  Grok Bot. Older X Premium and SuperGrok plans go on, but the pages don't say plainly whether an old X Premium has it. [docs]
+**Seen live, 2.0.25**
+- **Sign-in:** the user runs `grok login` once. After that `authenticate` with the method Grok names as its default (`cached_token`).
+- **Models:** the full list comes after sign-in, 60 of them, also Claude and GPT. xAI bills those as extra, outside the plan. [docs]
+  So the app must mark them. Effort levels are listed per model.
+- **Approvals:** the standard ACP request with the command in it: once, always, reject. **Reject ends the turn**; Claude goes on.
+- **Message during a turn:** waits in Grok's own line, which it reports. With `_meta.sendNow` the turn stops and the message goes next.
+- **Stop:** 0.1 s, text so far kept, no token count for that turn.
+- **Tokens:** with the end of each turn: in, out, cached, thinking, per model.
+- **Limits:** `_x.ai/account/usage`: plan name, percent of the week, reset time, extra spending. Found by trying names; it is not in
+  the docs, so it can change. The older `x.ai/billing` is gone.
+- **Crash** (ended by force with an approval open), then `session/load`: it replays the history, says the turn was interrupted, does
+  nothing by itself, and the approval is gone.
+- **Our own message id comes back:** we send `_meta.promptId`, and the replay gives it as `messageId`. So the engine can see whether
+  a message arrived. **The same id sent again was run again**, as with Claude.
+- It read the project's instruction file and started the MCP servers set up on this PC, though we passed none.
+
+**Only from docs or source**
+- Auto and always-approve can be set per chat with `_meta`. [docs] The live chat listed only the modes Agent, Plan and Ask. [seen]
+- The public source (2026-09-29) is of another build than the installed one; it was wrong about sign-in and limits. Don't build on it.
+- The X Subscription includes Grok Build on every paid tier; one weekly pool shared with Grok and Grok Bot. [docs]
 
 ## OpenCode [docs]
 - `opencode acp`. Load, resume, close, delete; models, effort and mode as options.
@@ -94,17 +103,16 @@ The user has no access. The program is not on the path, and `~/.codex/auth.json`
 ## What this means for the design
 1. **The engine owns the line of waiting messages.** Every agent handles a message during a turn differently, and one refuses it.
 2. **"Nothing sent twice" can't be promised by the agent.** The engine writes each message down before sending it. After a crash
-   it compares with the agent's history (works for Claude, seen), and when it can't tell, it asks the user rather than sending again.
+   it compares with the agent's history (works for Claude and Grok, seen), and when it can't tell, it asks the user rather than sending again.
 3. **A running chat must outlive the engine.** The agent talks only to the program that started it, so a small keeper program
    per chat must hold that line and write down everything. If the keeper dies too, the turn is lost but the chat can be resumed.
 4. **Limits and token use are extras per agent.** The common part can't rely on them; Grok needs a small add-on on top of ACP.
 5. **An open approval doesn't survive the agent's own death.** It must then show as gone, not as still waiting.
 
 ## Still to see for ourselves
-Claude is done. Left for Grok, after the user signs in:
-1. No message: sign-in, model list, limits.
-2. A few tiny messages: an approval, stop, a message during a turn, token use.
-3. End it in the middle of a turn, then resume. Does its own history show whether our last message arrived?
+- Grok and Claude: a crash while a command is running, not only while an approval waits.
+- Grok: auto and always-approve over ACP; a question to the user; images.
+- OpenCode, or another ACP agent, added with only a name and a start command.
 
 ## Sources
 - Claude Code: https://code.claude.com/docs/en/headless, `/agent-sdk/typescript`, `/agent-sdk/streaming-vs-single-mode`, `/legal-and-compliance`

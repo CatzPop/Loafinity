@@ -1,0 +1,114 @@
+# Core design
+
+Short on purpose. What the agents do and how sure we are: `docs/agents.md`. What the app does: `docs/features.md`.
+
+## The parts
+```
+window ─┐                        ┌─ keeper ── Claude Code
+phone  ─┼── engine ── database   ├─ keeper ── Grok Build
+test    │     │                  └─ keeper ── any ACP agent
+program ┘     └── plug-ins
+```
+- **Keeper:** a very small program, one per running chat. It starts the agent, holds the line to it and writes every line down, both
+  ways, before passing it on. It knows nothing about any agent, so it hardly ever has to change.
+- **Engine:** one program without a window. Starts keepers, turns what agents say into common events, saves them, decides, answers.
+- **Plug-in:** the part of the engine that knows one way of talking: `claude` and `acp`.
+- **Window, phone, test program:** show and send commands. They never touch files, agents or the database.
+
+## Events
+Every plug-in turns its agent's messages into the same few events. Each has a chat and a number that counts up in that chat.
+
+- turn: started, ended (finished, stopped, failed, cut off)
+- text and thinking: live pieces for whoever is watching, saved once when a block is complete
+- tool: started, output, ended, files changed
+- approval or question: asked, answered, gone
+- message of the user: waiting, sent, taken up, answered, unclear
+- tokens of a turn; limits of an account; title, model, effort and mode changed; notice; agent ended
+
+A message the plug-in doesn't know is saved as "unknown" and logged, never dropped. An unknown request from the agent is refused
+politely, so the agent doesn't wait forever.
+
+**States of a chat** follow from the events, and nothing else sets them: your turn, working, waiting, done, stopped, closed.
+
+## Commands
+The same for every agent and from every screen: `start`, `send`, `answer`, `stop`, `resume`, `close`, `delete`, `set` (model, effort,
+permissions, title), `list`, `watch`, `search`, `usage`, `agents`. Every command carries an id; the same id twice does it once.
+
+## Database
+One SQLite file in the user's app data folder. Only the engine opens it.
+
+- Tables: agents, projects, areas (any depth), chats, events, messages, approvals, tokens, limits, settings, and a text index for search.
+- Big outputs are kept compressed in their own table, so lists stay fast.
+- Live pieces of text are not saved; the finished block is.
+- **The key trick:** the new events and "read up to here" in the keeper's log are saved in one step. After a crash the engine reads on
+  from that spot: nothing is lost, nothing is saved twice.
+- Before a new version changes the tables it copies the file. An older app refuses a newer file.
+- A file that can't be read is never replaced by an empty one: the engine stops and says so.
+
+## How a message is never lost or sent twice
+1. The engine saves the message with an id of its own, then says "accepted".
+2. It hands it to the keeper with that id. The keeper writes it down, then gives it to the agent. The same id twice: ignored.
+3. The plug-in sees the agent take it up, and the message is marked so.
+
+| What dies | What happens |
+|---|---|
+| Window or test program | Nothing; the engine works on |
+| Engine | The keeper goes on and keeps writing. The new engine asks the keeper what it passed on, and reads on |
+| Agent | The turn is marked cut off, open approvals are gone. `resume` brings the chat back |
+| Keeper, or the whole PC | The agent ends with it. On resume the plug-in looks for the message id in the agent's own history. Found: not sent again. Not there: sent. Can't tell: the chat asks the user |
+
+After a PC restart nothing starts by itself: chats show as stopped until the user continues them.
+
+**The engine keeps the line of waiting messages itself.** Per agent it passes a message on at once (Claude) or at the end of the turn (Grok,
+OpenCode). With "send now" the user can choose to break into the turn where the agent allows it.
+
+**An approval is answered once.** The first answer counts; the other screen sees "already answered". Without an engine it just waits.
+
+## Updates
+- A keeper runs from its own copy of the program, so the app can be replaced while chats run.
+- The language between engine and keeper has a number and stays tiny. A new engine speaks all older ones; a running keeper is never
+  ended for an update.
+- For each chat the version of the agent is saved. A version we haven't tried gives a note in the log, not a block.
+
+## Rules for plug-ins
+1. A plug-in translates and nothing else: no files, no database, no decisions. So it can be tested by feeding it a recording.
+2. It says what the agent can do, asked from the agent where possible. The screens offer only that, and never guess.
+3. Extras of one agent stay in a small add-on: Grok's limits are an add-on to `acp`.
+4. **For others ACP is the plug-in format.** A user adds an agent with a name and a start command; the public ACP list gives a pick list.
+   Whoever has an agent without ACP writes an ACP adapter for it, in any language. We need no plug-in format of our own.
+5. The four permission words (ask first, edits ok, auto, plan only) are matched to each agent's own. No match: not offered.
+
+## How a window and a phone talk to the engine
+- One language for all: commands in, answers and events out, as JSON. First a picture of everything, then only changes, with a number.
+  After a lost connection: "I have up to 5120", and only the rest comes.
+- **On the PC:** a named pipe that only this Windows user can open. No port, nothing on the network.
+- **Phone, later:** the same language over a web connection, off until switched on, only home network or Tailscale, with pairing. It gets
+  fewer commands: it can't add agents or change start commands, because those run programs on the PC.
+- A slow screen never holds up the engine: it is dropped and catches up when it connects again.
+
+## Safe on other people's PCs
+- Only the user's own settings say which program is started, never a file in a project.
+- A new project folder asks once "do you trust this folder?", because agents run things a project sets up.
+- We never read, show or store an agent's login. Sign-in happens in the agent's own program.
+- The app says it when a chat costs extra money, as far as the agent tells: another company's model inside Grok, or an API key.
+- Nothing is sent anywhere by the app itself.
+
+## Riskiest parts, and the smallest test for each
+1. **A chat outlives the engine.** Fake agent counts to 10,000 while the engine is ended by force 100 times. The saved history must hold
+   every number once.
+2. **Never sent twice.** End the engine, the keeper or the agent by force at every step of sending. The fake agent counts what it got:
+   never two, and every "unclear" shows up as a question.
+3. **Keepers on Windows.** Start the engine from a terminal, from another app and at login, then close that. The keeper must live, and no
+   window may flash up. Known trap: Windows ends a program's children with it when they share a "job".
+4. **One set of commands for two different agents.** Feed the recordings of the live chats of 2026-12-26 to both plug-ins: the same story
+   must give the same events.
+5. **Really any agent.** A third ACP agent runs with only a name and a start command.
+6. **Agents change under us.** Parts of what we use are not in the docs (Claude's approval flag, its week limit, Grok's limits). A
+   small live check per agent says in a minute what no longer fits; a missing extra hides its part of the screen, no more.
+7. **The database survives.** End the engine while it writes, fill the disk, damage the file: it never starts empty over old data.
+
+## Build choices
+- Rust; one workspace, small crates: `core` (events, commands), `keeper`, `store`, `agents`, `engine`, `cli`, `fake-agent`.
+- SQLite built in, so nobody installs a database.
+- Built for Windows. What is Windows only stays in one place, so other systems aren't ruled out.
+- To save memory an idle agent is ended after 30 minutes and resumed with the next message. Its chat stays as it was.
