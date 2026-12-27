@@ -9,7 +9,7 @@ pub struct Options { pub after: u64, /** Skip what is there already. */ pub only
 
 /// Whether anything more is to be expected without the user.
 #[derive(Default)]
-struct Rest { status: Status, /** Held by the engine, not given to the agent yet. */ held: HashSet<MessageId>, /** After a crash nothing goes out before the chat is resumed. */ paused: bool, /** The agent took a message up, and its turn has not started yet. */ starting: bool, unclear: HashSet<MessageId> }
+struct Rest { status: Status, /** Held by the engine, not given to the agent yet. */ held: HashSet<MessageId>, /** The agent ended while something is held. What comes of that is told right behind: the next agent, or a notice. */ ended: bool, /** Nothing goes out before the chat is resumed. */ paused: bool, /** The agent took a message up, and its turn has not started yet. */ starting: bool, unclear: HashSet<MessageId> }
 
 impl Rest {
     fn apply(&mut self, e: &EventBody) {
@@ -23,8 +23,9 @@ impl Rest {
                 self.starting = *state == MessageState::TakenUp && !self.status.in_turn() || self.starting && *state != MessageState::Answered;
             }
             EventBody::TurnStarted | EventBody::TurnEnded { .. } => self.starting = false,
-            EventBody::RunEnded { end, .. } => (self.paused, self.starting) = (*end != RunEnd::Asked, false),
-            EventBody::RunStarted { .. } => self.paused = false,
+            EventBody::RunEnded { .. } => (self.ended, self.paused, self.starting) = (!self.held.is_empty(), false, false),
+            EventBody::RunStarted { .. } => (self.ended, self.paused) = (false, false),
+            EventBody::Notice { .. } if self.ended => (self.ended, self.paused) = (false, true),
             _ => {}
         }
     }
@@ -34,7 +35,7 @@ impl Rest {
             ChatState::Closed => true,
             // Waiting: work of its own goes on in the background, and then so does the chat.
             ChatState::Working | ChatState::Waiting => false,
-            _ => !self.starting && (self.held.is_empty() || self.paused),
+            _ => !self.starting && !self.ended && (self.held.is_empty() || self.paused),
         }
     }
 }
@@ -133,10 +134,14 @@ mod tests {
         }
         // It goes out by itself once the chat is resumed.
         let died = E::RunEnded { run, end: RunEnd::Died { code: None } };
-        assert!(at_rest(&[added.clone(), moved(MessageState::Waiting), died.clone()]));
+        let waits = E::Notice { level: NoticeLevel::Warning, text: "it waits".into() };
+        assert!(at_rest(&[added.clone(), moved(MessageState::Waiting), died.clone(), waits.clone()]));
+        assert!(at_rest(&[E::TurnStarted, done_before.clone(), died.clone()]));
+        // The next agent is told right behind.
+        assert!(!at_rest(&[added.clone(), moved(MessageState::Waiting), died.clone()]));
         assert!(!at_rest(&[added.clone(), moved(MessageState::Waiting), died, E::RunStarted { run, resumed: true }]));
         // Work in the background goes on.
         assert!(!at_rest(&[E::TurnStarted, E::TurnEnded { end: TurnEnd::Finished, need: Some(Need::Waiting("a build".into())) }]));
-        assert!(at_rest(&[added, E::RunEnded { run, end: RunEnd::CouldNotStart { reason: "r".into() } }]));
+        for end in [RunEnd::CouldNotStart { reason: "r".into() }, RunEnd::Asked] { assert!(at_rest(&[added.clone(), E::RunEnded { run, end }, waits.clone()])); }
     }
 }

@@ -40,18 +40,18 @@ impl Heart {
                 self.start(id, Want { chat: ChatId::new(), agent, folder, resume: None, model, effort, permissions, folders }, message)
             }
             Command::Send { chat, text, attachments, when } => self.send(id, chat, text, attachments, when),
-            command @ (Command::Stop { .. } | Command::Close { .. } | Command::Delete { .. } | Command::Set { .. } | Command::Answer { .. }) => {
+            command @ (Command::Stop { .. } | Command::Close { .. } | Command::Delete { .. } | Command::Set { .. } | Command::Answer { .. } | Command::Resume { .. }) => {
                 let done = match command {
                     Command::Stop { chat } => self.stop(id, chat),
                     Command::Close { chat } => self.close(id, chat),
                     Command::Set { chat, setting } => self.set(id, chat, setting),
                     Command::Delete { chat } => self.delete(id, chat),
                     Command::Answer { chat, ask, answer } => self.answer_ask(id, chat, ask, answer),
+                    Command::Resume { chat } => self.resume(id, chat),
                     _ => return,
                 };
                 match done { Ok(true) => Ok(Reply::Ok), Ok(false) => { self.asking.insert(id, vec![screen]); return } Err(e) => Err(e) }
             }
-            Command::Resume { chat } => self.resume(id, chat),
             Command::Rename { chat, title } => self.rename(id, chat, &title),
             Command::File { chat, area } => self.done(id, |w| w.file_chat(chat, area)).map(|()| { self.line_changed(chat); Reply::Ok }),
             Command::AddArea { project, name: typed, parent } => self.add_area(id, project, &typed, parent),
@@ -162,12 +162,14 @@ impl Heart {
         Ok(reply)
     }
 
-    /// The agent is started again without a new message. What still waits goes to it.
-    fn resume(&mut self, id: CommandId, chat: ChatId) -> Result<Reply, Problem> {
+    /// The agent is started again without a new message. What still waits goes to it. `false`: it isn't known yet whether the last one is still
+    /// there; the answer comes when it is, or when the next one is started.
+    fn resume(&mut self, id: CommandId, chat: ChatId) -> Result<bool, Problem> {
         let (c, at) = (self.chat(chat)?, now());
         match self.run_of(chat) {
             Some(r) if r.ending() || r.given_up => return Err(failed("the agent of this chat is just being ended; try again in a moment")),
-            Some(_) => return self.add(id, chat, vec![]).map(|()| Reply::Ok),
+            Some(r) if !r.is_open() => { r.resuming.push(id); return Ok(false); }
+            Some(_) => return self.add(id, chat, vec![]).map(|()| true),
             None if c.status.running => return Err(failed(UNREACHABLE)),
             None => {}
         }
@@ -182,10 +184,10 @@ impl Heart {
         })?;
         self.saved(chat, events);
         self.connect(r, Duration::ZERO);
-        Ok(Reply::Ok)
+        Ok(true)
     }
 
-    /// `false`: the answer comes when the user's is saved, for which the agent's log must have been read. Only the first one counts.
+    /// `false`: the answer comes when the agent has the user's, for which its log must have been read. Only the first one counts.
     fn answer_ask(&mut self, id: CommandId, chat: ChatId, ask: AskId, answer: Answer) -> Result<bool, Problem> {
         let c = self.chat(chat)?;
         let state = self.store.ask(chat, &ask)?.map(|a| a.state);

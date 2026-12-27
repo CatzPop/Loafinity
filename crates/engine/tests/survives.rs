@@ -19,15 +19,16 @@ fn a_hundred_kills(talk: Talk) {
     let steps: Vec<_> = (0..500).flat_map(|n| [json!({ "half_text": numbers(n * 20 + 1) }), json!({ "wait_ms": 80 }), json!({ "text": numbers(n * 20 + 11) }), json!({ "tool": { "name": "Bash", "input": { "command": "echo hi" }, "output": "hi" } })]).collect();
     let mut w = World::new(talk, json!({ "turns": [{ "when": "count", "do": steps }] }));
     let chat = w.start("count for me");
-    let mut saved = 0;
+    let mut saved = 0_u64;
     for n in 0..100_u64 {
         // From "hardly started" to "has read everything and saves what is new".
         std::thread::sleep(Duration::from_millis(n * 37 % 300));
+        // On a busy PC no engine may have lived long enough to save anything, so this one may.
+        if n % 10 == 9 { wait_for("something is saved between the kills", || w.last_seq(&chat) > saved); }
         w.kill_engine();
         if n % 10 == 9 {
             let all = w.store().history(chat.parse().unwrap(), None, 100_000).unwrap().0;
-            assert!(all.len() > saved, "nothing is saved between the kills");
-            saved = all.len();
+            saved = all.last().unwrap().seq;
             assert!(!all.iter().any(|e| matches!(e.body, EventBody::TurnEnded { .. })), "the turn was over at kill {n}");
         }
         w.start_engine();

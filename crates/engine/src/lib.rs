@@ -13,9 +13,11 @@
 //!   dropped, except its own lines for the agent: the keeper ignores those it had.
 //! - A message is saved as `Sent` before it goes to the keeper. After a restart what is still `Sent` is handed over again, with the same line id.
 //! - `Stop` and `Set` are answered when the keeper has them, `Close` and `Delete` when the agent has ended. A screen that got no answer asks again.
-//! - An answer to a question is saved before it goes to the keeper, and the first one counts. After a restart what is still `Given` is handed
-//!   over again, with the same line id.
-//! - A message that waits when its agent ends starts the next one if the agent was idle; else the chat says that it waits.
+//! - An answer to a question is saved before it goes to the keeper, and the first one counts. Who gave it is told when it is in the log. After a
+//!   restart what is still `Given` is handed over again, with the same line id.
+//! - A setting is saved before it goes to the keeper, until the agent has answered it or has ended: then the next one starts with it.
+//! - A message that waits when its agent ends starts the next one if the agent was idle; else the chat says that it waits. So it does too when
+//!   the agent ended before its first turn: the next one might end the same way, and so on for good.
 //! - A setting an agent can't take while it runs ends it between two turns, and the next message starts it again with that.
 
 mod commands;

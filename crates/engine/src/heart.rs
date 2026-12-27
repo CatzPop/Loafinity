@@ -3,7 +3,7 @@
 //! What agents do is taken from the queue as it comes and saved together, one write per run. Everything else waits for that write, so whatever a
 //! screen asks or is told, the history is as far as the plug-ins are. Commands are in `commands`, what goes to the agents in `runs`.
 
-use crate::{link::Says, runs::{Run, next_run}, screens::{self, Screen, Seen}};
+use crate::{link::Says, runs::{Run, keep_unanswered, next_run}, screens::{self, Screen, Seen}};
 use loaf_core::{Millis, command::*, event::*, ids::*};
 use loaf_pipe::Listener;
 use loaf_store::{After, SavedAgent, Store};
@@ -135,19 +135,23 @@ impl Heart {
             self.save(id);
             if self.runs.get(&id).is_some_and(|r| r.stir) { self.advance(id); }
             for (c, result) in self.runs.get_mut(&id).map(Run::had).unwrap_or_default() { self.finish(c, result); }
+            for c in self.runs.get_mut(&id).map(Run::answered).unwrap_or_default() { self.answer(c, Ok(Reply::Ok)); }
         }
     }
 
     fn save(&mut self, id: RunId) {
         let Some(run) = self.runs.get_mut(&id) else { return };
         let (chat, agent, ended, closed) = (run.chat, run.agent.clone(), run.ended, run.ended && !run.closing.is_empty());
-        let (may_go_on, deleted) = (run.may_go_on(), !run.deleting.is_empty());
+        let (may_go_on, deleted, resuming) = (run.may_go_on(), !run.deleting.is_empty(), run.resuming.clone());
         // Told again each time a log is played.
         let (new, abilities) = (run.unsaved(), run.abilities.take().filter(|new| !matches!(self.store.agent(&agent), Ok(Some(a)) if a.abilities == *new)));
         // Its end is what those wait for.
         let (answers, left_over) = if ended { (run.answers(), run.left_over()) } else { (vec![], vec![]) };
         let limits = new.records.iter().flat_map(|r| &r.events).any(|e| matches!(e, EventBody::LimitsSeen { .. }));
         let (mut events, mut next) = (vec![], None);
+        // The user asked for the next one, and only a later close or delete takes that back.
+        let go_on = !resuming.is_empty() && !closed && !deleted;
+        let mut resumed = if go_on { Ok(Reply::Ok) } else { Err(Problem::Failed { text: "the agent of this chat was just being ended".into() }) };
         let to_save = !new.records.is_empty() || !new.extra.is_empty();
         if to_save || abilities.is_some() {
             let (folder, keeper) = (&self.folder, &self.keeper);
@@ -158,21 +162,25 @@ impl Heart {
                 let at = now();
                 events.extend(w.add_events(chat, at, new.extra)?);
                 events.extend(w.add_events(chat, at, left_over)?);
-                if ended && !deleted && w.messages(MessageState::Waiting)?.iter().any(|m| m.chat == chat) {
+                if ended { keep_unanswered(w, id, &[])?; }
+                let waits = ended && w.messages(MessageState::Waiting)?.iter().any(|m| m.chat == chat);
+                if ended && !deleted && (waits || go_on) {
                     // A message that came just as the agent ended by itself: the next one is saved together with that end, or it would seem
                     // that nothing more comes. After a crash in the middle of something the user decides.
-                    let go_on = may_go_on && !w.messages(MessageState::Sent)?.iter().any(|m| m.chat == chat);
+                    let go_on = go_on || may_go_on && !w.messages(MessageState::Sent)?.iter().any(|m| m.chat == chat);
                     if go_on && let Some(c) = w.chat(chat)? {
-                        match next_run(w, folder, keeper, c) { Ok(r) => next = Some(r), Err(e) => tracing::error!(%chat, "no new agent for a message that waits: {e}") }
+                        match next_run(w, folder, keeper, c) { Ok(r) => next = Some(r), Err(e) => { tracing::error!(%chat, "no new agent to go on: {e}"); if !resuming.is_empty() { resumed = Err(e); } } }
                     }
                     let what = match &next {
-                        Some(r) => { w.add_run(chat, &r.spec, &r.start.spec.log, &r.start.spec.pipe, at)?; EventBody::RunStarted { run: r.spec.run, resumed: r.spec.resume.is_some() } }
-                        None => EventBody::Notice { level: NoticeLevel::Warning, text: "A message still waits. It goes to the agent when the chat is resumed, or together with the next message.".into() },
+                        None if !waits => None,
+                        Some(r) => { w.add_run(chat, &r.spec, &r.start.spec.log, &r.start.spec.pipe, at)?; Some(EventBody::RunStarted { run: r.spec.run, resumed: r.spec.resume.is_some() }) }
+                        None => Some(EventBody::Notice { level: NoticeLevel::Warning, text: "A message still waits. It goes to the agent when the chat is resumed, or together with the next message.".into() }),
                     };
-                    events.extend(w.add_events(chat, at, vec![what])?);
+                    events.extend(w.add_events(chat, at, what.into_iter().collect())?);
                 }
                 if closed { events.extend(w.add_events(chat, at, vec![EventBody::Closed])?); }
                 for (c, result) in &answers { w.command_done(*c, at, result)?; }
+                if ended { for c in &resuming { w.command_done(*c, at, &resumed)?; } }
                 Ok(events)
             });
             events = match saved { Ok(e) => e, Err(e) => return self.not_saved(id, &e) };
@@ -192,8 +200,10 @@ impl Heart {
         if !behind { for screen in self.screens.iter().filter(|(_, s)| matches!(s.watching.get(&chat), Some(Seen::Events))).map(|(id, _)| *id).collect::<Vec<_>>() { self.unfinished(screen, chat); } }
         if limits || abilities.is_some() { self.agent_changed(&agent); }
         if ended {
-            let deleting = self.runs.remove(&id).map(|r| r.deleting).unwrap_or_default();
+            let (deleting, given) = self.runs.remove(&id).map(|mut r| (std::mem::take(&mut r.deleting), r.all_answers())).unwrap_or_default();
             for (c, result) in answers { self.answer(c, result); }
+            for c in given { self.answer(c, Ok(Reply::Ok)); }
+            for c in resuming { self.answer(c, resumed.clone()); }
             if !deleting.is_empty() {
                 let result = self.remove(chat, &deleting);
                 for c in deleting { self.answer(c, result.clone()); }

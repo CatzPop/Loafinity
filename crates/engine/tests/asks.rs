@@ -115,6 +115,31 @@ fn a_chat_goes_on_after_a_crash_and_after_it_was_closed() {
     }); });
 }
 
+/// The next one would most likely end the same way, so it isn't started for ever. The chat says that the message waits.
+#[test]
+fn an_agent_that_ends_before_its_first_turn_is_not_started_again_by_itself() {
+    std::thread::scope(|s| for talk in [Talk::Claude, Talk::Acp] { s.spawn(move || {
+        let w = World::new(talk, json!({}));
+        let chat = w.start("hello");
+        w.at_rest(&chat);
+        w.loaf(&["close", &chat]);
+        w.script(json!({ "wont_start": "it is broken" }));
+        assert_eq!(w.loaf(&["resume", &chat])["kind"], "ok");
+        wait_for("it ends", || !w.line(&chat).running);
+        assert_eq!(w.loaf(&["send", &chat, "one"])["kind"], "accepted");
+        let tail = w.at_rest(&chat);
+        let starts = |all: &[Event]| count(all, |e| matches!(e, EventBody::RunStarted { .. }));
+        let waits = |all: &[Event]| count(all, |e| matches!(e, EventBody::Notice { level: NoticeLevel::Warning, text } if text.starts_with("A message still waits")));
+        assert_eq!((starts(&tail), waits(&tail)), (3, 1), "{tail:#?}");
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        assert_eq!((starts(&w.history(&chat)), w.line(&chat).running), (3, false));
+        w.script(json!({}));
+        w.loaf(&["send", &chat, "two"]);
+        wait_for("both are answered", || text(&w.history(&chat)).ends_with("You said: one\nYou said: two"));
+        w.loaf(&["close", &chat]);
+    }); });
+}
+
 #[test]
 fn a_message_that_waits_for_a_sign_in_goes_out_when_the_chat_is_resumed() {
     let w = World::new(Talk::Acp, json!({ "signed_out": true }));

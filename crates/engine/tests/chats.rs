@@ -101,8 +101,10 @@ fn a_message_in_a_turn_and_one_for_after_it() {
         let chat = w.start("count for me");
         wait_for("the turn begins", || w.history(&chat).iter().any(|e| matches!(e.body, EventBody::TurnStarted)));
         for m in ["one", "two"] { assert_eq!(w.loaf(&["send", &chat, m, "--after-turn"])["kind"], "accepted"); }
-        assert_eq!(count(&w.history(&chat), |e| matches!(e, EventBody::MessageMoved { state: MessageState::Sent, .. })), 1);
         let all = w.at_rest(&chat);
+        let sent: Vec<_> = all.iter().filter(|e| matches!(e.body, EventBody::MessageMoved { state: MessageState::Sent, .. })).map(|e| e.seq).collect();
+        let ended = all.iter().find(|e| matches!(e.body, EventBody::TurnEnded { .. })).unwrap().seq;
+        assert!(sent.len() == 3 && sent[0] < ended && ended < sent[1], "one for after the turn went into it: {sent:?}, {ended}");
         no_gaps(&all);
         let text = text(&all);
         assert!(text.contains("\n100") && text.find("You said: one") < text.find("You said: two") && text.contains("You said: one"), "{text}\n{}", w.log());

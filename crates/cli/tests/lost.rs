@@ -2,7 +2,7 @@
 
 mod stand_in;
 
-use loaf_core::{command::*, event::*};
+use loaf_core::{command::*, event::*, ids::*};
 use serde_json::{Value, json};
 use stand_in::*;
 use std::time::Duration;
@@ -112,6 +112,26 @@ async fn ends_when_the_agent_asks() {
     e.state().add(chat, EventBody::Asked { ask: Ask { id: "r:1".into(), tool: None, title: "Run".into(), details: "echo \u{1b}[8mhidden".into(), what: AskWhat::Approval { options: vec![], deny_with_reason: false } } });
     let r = end(watch(&e, &[&chat.to_string(), "--until-rest"])).await;
     assert!(r.code == 0 && r.out.contains("YOUR TURN") && r.out.contains(r"echo \u{1b}[8mhidden"), "{r:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sees_whether_a_message_that_waits_starts_the_next_agent() {
+    let e = Engine::start();
+    for (end, goes_on) in [(RunEnd::Died { code: None }, true), (RunEnd::Died { code: None }, false), (RunEnd::Asked, false)] {
+        let chat = e.chat(FOLDER);
+        let (run, m) = (RunId::new(), MessageId::new());
+        let add = |body| e.state().add(chat, body);
+        add(EventBody::TurnStarted);
+        let w = watch(&e, &[&chat.to_string(), "--until-rest", "--json"]);
+        e.until("watched", |s| Engine::watched(s, chat)).await;
+        // One by one, as they come over the pipe.
+        for body in [EventBody::MessageAdded { message: m, text: "t".into(), attachments: vec![] }, done(), EventBody::RunEnded { run, end }, EventBody::SettingChanged { setting: Setting::Model("m".into()) }] { add(body); tokio::time::sleep(Duration::from_millis(50)).await; }
+        if goes_on {
+            for body in [EventBody::RunStarted { run: RunId::new(), resumed: true }, EventBody::MessageMoved { message: m, state: MessageState::Sent }, EventBody::TurnStarted, EventBody::MessageMoved { message: m, state: MessageState::TakenUp }, done()] { add(body); }
+        } else { add(EventBody::Notice { level: NoticeLevel::Warning, text: "it waits".into() }); }
+        let r = self::end(w).await;
+        assert_eq!(seqs(&lines(&r)), (1..=if goes_on { 10 } else { 6 }).collect::<Vec<_>>(), "{}", r.err);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

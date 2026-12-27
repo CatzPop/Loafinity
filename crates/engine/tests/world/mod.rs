@@ -86,6 +86,7 @@ impl World {
     /// All events, once the chat is at rest.
     pub fn at_rest(&self, chat: &str) -> Vec<Event> { events(&self.watch(chat, &["--until-rest"]).all()) }
     pub fn history(&self, chat: &str) -> Vec<Event> { serde_json::from_value(self.loaf(&["history", chat, "--limit", "100000"])["events"].clone()).unwrap() }
+    pub fn last_seq(&self, chat: &str) -> u64 { self.loaf(&["history", chat, "--limit", "1"])["events"][0]["seq"].as_u64().unwrap_or(0) }
     pub fn line(&self, chat: &str) -> ChatLine {
         let all: Vec<ChatLine> = serde_json::from_value(self.loaf(&["list"])["chats"].clone()).unwrap();
         all.into_iter().find(|c| c.id.to_string() == chat).unwrap()

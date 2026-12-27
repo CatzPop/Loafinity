@@ -9,8 +9,8 @@ use crate::{heart::{Heart, Msg, now}, link::{self, Says, Start}};
 use loaf_agent_acp::Acp;
 use loaf_agent_claude::Claude;
 use loaf_core::{command::*, event::*, ids::*, keeper::*, plugin::*, status::Status};
-use loaf_store::{AskState, FromRecord, SavedChat, Store};
-use std::{collections::{HashSet, VecDeque}, env, path::{Path, PathBuf}, time::Duration};
+use loaf_store::{AskState, FromRecord, SavedAsk, SavedChat, Store, Writer};
+use std::{collections::{BTreeMap, HashSet, VecDeque}, env, path::{Path, PathBuf}, time::Duration};
 use tokio::sync::mpsc::UnboundedSender;
 
 /// A full disk, or a keeper that can't take a line now.
@@ -47,23 +47,32 @@ pub(crate) struct Run {
     undelivered: Vec<SendLine>,
     /// All that is in the log as given to the agent.
     passed_on: HashSet<LineId>,
-    /// The line of a message or a stop that hasn't come back in the log. Until then the plug-in doesn't know of it, and would let a second
-    /// message go, or an answer to a question that is being stopped.
-    line_out: Option<LineId>,
+    /// The lines of a message or of stops that haven't come back in the log. Until then the plug-in doesn't know of them, and would let a
+    /// second message go, or an answer to a question that is being stopped.
+    not_back: HashSet<LineId>,
     /// Messages the agent was given and hasn't taken up. One for after the turn waits for them: they may be a turn that is about to begin.
     on_way: HashSet<MessageId>,
+    /// Messages the agent has read and not answered yet. Its turn may be about to begin.
+    taken: HashSet<MessageId>,
     /// After a restart: what was sent, but maybe never got to the keeper. `None`: not looked up yet.
     again: Option<VecDeque<MessageId>>,
-    /// A `Stop`, a `Set` or an `Answer`, with the line that does it once it could be made. An answer is done when it is saved, and has none.
+    /// A `Stop`, a `Set` or an `Answer`, with the line that does it once it could be made. An answer leaves the list when it is saved, and has none.
     orders: Vec<(CommandId, ToAgent, Option<LineId>)>,
+    /// Answers that are saved, also as done. Who gave one is told when its line is in the log: until then the question is still shown.
+    answering: Vec<(CommandId, LineId)>,
+    answered: Vec<CommandId>,
+    /// These want the chat to go on, asked before it was known whether the agent is still there.
+    pub resuming: Vec<CommandId>,
     /// These commands closed it.
     pub closing: Vec<CommandId>,
     /// These want its chat deleted, once it has ended.
     pub deleting: Vec<CommandId>,
     /// It is being ended because it can't take these while it runs. The next message starts one that has them.
     restarting: Vec<(CommandId, Setting)>,
-    /// Settings the agent was given and hasn't answered.
-    unanswered: Vec<(LineId, Setting)>,
+    /// Settings that were made into a line and not answered by the agent. Also in the database, before the line goes out: see `UNANSWERED`.
+    pub unanswered: Vec<(LineId, Setting)>,
+    /// Its log couldn't be read to the end, so what isn't in it may have been there.
+    unread: bool,
     /// What came of orders: the agent has them, or can't take them.
     had: Vec<(CommandId, Result<Reply, Problem>)>,
     records: Vec<FromRecord>,
@@ -101,15 +110,15 @@ impl Run {
         let file = log.with_extension("spec");
         let start = Start { program, spec: KeeperSpec { run: spec.run, chat, launch: plugin.launch(), log, pipe }, file, fresh: saved == 0 };
         Self {
-            chat, agent, talk, spec, start, plugin, link: 0, to: None, goal: None, open: false, lost: 0, at: 0, saved, shown: saved, ready: Readiness::No, was_ready: false, given_up: false, undelivered: vec![], passed_on: HashSet::new(), line_out: None, on_way: HashSet::new(),
-            again: None, orders: vec![], closing: vec![], deleting: vec![], restarting: vec![], unanswered: vec![], had: vec![], records: vec![], extra: vec![], order: vec![], unfinished: vec![], tools: HashSet::new(), undone: None, ended: false, abilities: None, stir: false, timer: false,
+            chat, agent, talk, spec, start, plugin, link: 0, to: None, goal: None, open: false, lost: 0, at: 0, saved, shown: saved, ready: Readiness::No, was_ready: false, given_up: false, undelivered: vec![], passed_on: HashSet::new(), not_back: HashSet::new(), on_way: HashSet::new(), taken: HashSet::new(),
+            again: None, orders: vec![], answering: vec![], answered: vec![], resuming: vec![], closing: vec![], deleting: vec![], restarting: vec![], unanswered: vec![], unread: false, had: vec![], records: vec![], extra: vec![], order: vec![], unfinished: vec![], tools: HashSet::new(), undone: None, ended: false, abilities: None, stir: false, timer: false,
         }
     }
 
     /// The same run from the start of its log, because something of it couldn't be saved. `saved`: up to there it is.
     fn anew(self, saved: u64) -> Self {
         let new = Self::new(self.chat, (self.agent, self.talk), self.spec, self.start.spec.log, self.start.spec.pipe, self.start.program, saved);
-        Self { shown: self.shown.max(saved), undelivered: self.undelivered, orders: self.orders.into_iter().map(|(c, o, _)| (c, o, None)).collect(), closing: self.closing, deleting: self.deleting, restarting: self.restarting, had: self.had, given_up: self.given_up, ..new }
+        Self { shown: self.shown.max(saved), undelivered: self.undelivered, orders: self.orders.into_iter().map(|(c, o, _)| (c, o, None)).collect(), closing: self.closing, deleting: self.deleting, restarting: self.restarting, had: self.had, answering: self.answering, answered: self.answered, resuming: self.resuming, unanswered: self.unanswered, given_up: self.given_up, ..new }
     }
 
     /// The plug-in isn't yet where the screens are, so what is being written now isn't known.
@@ -144,8 +153,9 @@ impl Run {
 
     fn try_open(&mut self) {
         // A keeper takes lines from its first record on.
-        if self.open || self.at == 0 || self.to.is_none() || self.goal.is_none_or(|g| self.at < g) { return; }
+        if self.open || self.ended || self.at == 0 || self.to.is_none() || self.goal.is_none_or(|g| self.at < g) { return; }
         (self.open, self.stir) = (true, true);
+        self.had.extend(self.resuming.drain(..).map(|c| (c, Ok(Reply::Ok))));
         self.lines_out();
     }
 
@@ -161,13 +171,20 @@ impl Run {
         self.undelivered.push(l);
     }
 
+    /// The same for a line without which nothing else may go.
+    fn deliver_alone(&mut self, l: SendLine) {
+        if self.passed_on.contains(&l.id) { return; }
+        self.not_back.insert(l.id.clone());
+        self.deliver(l);
+    }
+
     /// The keeper has this line.
     fn arrived(&mut self, id: &LineId) {
         self.undelivered.retain(|l| l.id != *id);
-        let (had, unanswered) = (&mut self.had, &mut self.unanswered);
-        self.orders.retain(|(c, what, line)| {
+        let had = &mut self.had;
+        self.orders.retain(|(c, _, line)| {
             let has = line.as_ref() == Some(id);
-            if has { had.push((*c, Ok(Reply::Ok))); if let ToAgent::Set { setting, .. } = what { unanswered.push((id.clone(), setting.clone())); } }
+            if has { had.push((*c, Ok(Reply::Ok))); }
             !has
         });
     }
@@ -179,7 +196,9 @@ impl Run {
             Said::Out { id, .. } => {
                 self.passed_on.insert(id.clone());
                 self.arrived(id);
-                if self.line_out.as_ref() == Some(id) { (self.line_out, self.stir) = (None, true); }
+                self.stir |= self.not_back.remove(id);
+                let answered = &mut self.answered;
+                self.answering.retain(|(c, line)| { if line == id { answered.push(*c); } line != id });
             }
             // Its answer carries the id of the line, a yes or a no.
             Said::In { line, .. } => self.unanswered.retain(|(id, _)| !line.contains(&id.0)),
@@ -211,6 +230,8 @@ impl Run {
     }
 
     fn gone(&mut self, why: Option<String>) {
+        // It may have been in the middle of something that isn't in what could be read.
+        if why.is_some() || self.at < self.saved { (self.undone, self.unread) = (Some(true), true); }
         let mut events = vec![];
         let end = match why {
             Some(reason) if self.at == 0 && self.saved == 0 => RunEnd::CouldNotStart { reason },
@@ -239,7 +260,10 @@ impl Run {
         match e {
             EventBody::ToolStarted { tool, .. } => { self.tools.insert(tool.clone()); }
             EventBody::ToolEnded { tool, .. } => { self.tools.remove(tool); }
-            EventBody::MessageMoved { message, .. } => self.stir |= self.on_way.remove(message),
+            EventBody::MessageMoved { message, state } => {
+                self.stir |= self.on_way.remove(message);
+                if *state == MessageState::TakenUp { self.taken.insert(*message); } else { self.stir |= self.taken.remove(message); }
+            }
             EventBody::TurnEnded { end: TurnEnd::Failed { .. }, .. } if !self.was_ready && !self.ended && !self.given_up => { self.given_up = true; self.end(); }
             _ => {}
         }
@@ -270,6 +294,10 @@ impl Run {
     }
 
     pub fn had(&mut self) -> Vec<(CommandId, Result<Reply, Problem>)> { std::mem::take(&mut self.had) }
+    /// Answers the agent has now. That they are done is saved already.
+    pub fn answered(&mut self) -> Vec<CommandId> { std::mem::take(&mut self.answered) }
+    /// The same at its end, when it has no more to say: they were saved, and that it ended the chat shows.
+    pub fn all_answers(&mut self) -> Vec<CommandId> { self.answered.drain(..).chain(self.answering.drain(..).map(|a| a.0)).collect() }
     /// What its end answers. A `deleting` one isn't among them: it waits for more than that.
     pub fn answers(&self) -> Vec<(CommandId, Result<Reply, Problem>)> {
         let orders = self.orders.iter().map(|(c, what, _)| (*c, if matches!(what, ToAgent::Answer { .. }) { Err(Problem::AskGone) } else { Ok(Reply::Ok) }));
@@ -277,17 +305,22 @@ impl Run {
     }
     /// It ended by itself while it had nothing to do, so a message that still waits may start the next one. Not if it never worked on anything:
     /// the next one might end the same way, and so on for good.
-    pub fn may_go_on(&self) -> bool { self.undone == Some(false) && self.closing.is_empty() && self.deleting.is_empty() && !self.given_up }
+    pub fn may_go_on(&self) -> bool { self.undone == Some(false) && self.taken.is_empty() && self.closing.is_empty() && self.deleting.is_empty() && !self.given_up }
     /// Settings it never got or never answered, for the next one. In the order they were given: a restart begins only when nothing is on its way.
     pub fn left_over(&self) -> Vec<EventBody> {
         let orders = self.orders.iter().filter_map(|o| match &o.1 { ToAgent::Set { setting, .. } => Some(setting), _ => None });
-        self.unanswered.iter().map(|u| &u.1).chain(self.restarting.iter().map(|r| &r.1)).chain(orders).map(|s| EventBody::SettingChanged { setting: s.clone() }).collect()
+        // One that never got to it, and that nobody waits for: the engine ended before it could hand it over.
+        self.unanswered.iter().filter(|u| self.unread || self.passed_on.contains(&u.0)).map(|u| &u.1).chain(self.restarting.iter().map(|r| &r.1)).chain(orders).map(|s| EventBody::SettingChanged { setting: s.clone() }).collect()
     }
 
+    /// It is there, and all it did is read.
+    pub fn is_open(&self) -> bool { self.open }
     /// Somebody asked for its end, so it takes no more messages.
     pub fn ending(&self) -> bool { !(self.closing.is_empty() && self.deleting.is_empty() && self.restarting.is_empty()) }
     /// Nothing is on its way to it, as far as this run knows.
-    pub fn idle(&self) -> bool { self.ready == Readiness::ForTurn && self.on_way.is_empty() && self.orders.is_empty() }
+    pub fn idle(&self) -> bool { self.ready == Readiness::ForTurn && self.on_way.is_empty() && self.taken.is_empty() && self.orders.is_empty() }
+    /// The first answer that isn't behind a stop: that may take the question away.
+    fn next_answer(&self) -> Option<usize> { self.orders.iter().take_while(|o| !matches!(o.1, ToAgent::Stop { .. })).position(|o| matches!(o.1, ToAgent::Answer { .. })) }
     pub fn needs_new_start(&self, command: CommandId, setting: &Setting) -> bool {
         // Before it is ready, "not now" means something else.
         matches!(setting, Setting::Folders(_)) || self.was_ready && matches!(self.plugin.compose(&ToAgent::Set { command, setting: setting.clone() }), Err(Refused::NotNow(_)))
@@ -303,6 +336,22 @@ impl Run {
 
 /// A line the keeper would refuse for good. Its length counts as JSON text, which is six times as long at most.
 fn too_long(l: &SendLine) -> bool { l.line.len() > MAX_LINE / 6 && serde_json::to_string(&l.line).is_ok_and(|j| j.len() > MAX_LINE) }
+
+/// The settings its agent hasn't answered, by run. Only those of runs without an end.
+const UNANSWERED: &str = "unanswered";
+
+/// Writes down what of this run is unanswered. An entry that has been answered since does no harm: the answer is in the log, which is read again.
+pub(crate) fn keep_unanswered(w: &Writer, run: RunId, list: &[(LineId, Setting)]) -> loaf_store::Result<()> {
+    let mut all: BTreeMap<String, Vec<(LineId, Setting)>> = match w.setting(UNANSWERED) {
+        Ok(all) => all.unwrap_or_default(),
+        // Not written over. Then only an engine that is ended at the wrong moment forgets one.
+        Err(loaf_store::Error::Unreadable(why)) => { tracing::error!("the settings without an answer can't be read: {why}"); return Ok(()) }
+        Err(e) => return Err(e),
+    };
+    let changed = if list.is_empty() { all.remove(&run.to_string()).is_some() } else { all.insert(run.to_string(), list.to_vec()).is_none_or(|old| old != list) };
+    if changed { w.set_setting(UNANSWERED, &all)?; }
+    Ok(())
+}
 
 /// The lines for a message. `Err(None)`: not now; `Err(Some(why))`: never.
 fn lines_for(store: &loaf_store::Store, plugin: &dyn Plugin, m: &loaf_store::SavedMessage) -> loaf_store::Result<Result<Vec<SendLine>, Option<String>>> {
@@ -332,12 +381,17 @@ impl Heart {
     /// After a start of the engine: the runs without an end. Their keepers may still be there.
     pub(crate) fn take_over(&mut self) -> loaf_store::Result<()> {
         let agents = self.store.agents()?;
+        let mut unanswered: BTreeMap<String, Vec<(LineId, Setting)>> = match self.store.setting(UNANSWERED) {
+            Ok(all) => all.unwrap_or_default(),
+            Err(e) => { tracing::error!("the settings without an answer can't be read: {e}"); BTreeMap::new() }
+        };
         // Chat by chat, so one that can't be read doesn't keep the others from going on. It still counts as running, and gets no second agent.
         for c in self.store.chats()?.into_iter().filter(|c| c.running) {
             let runs = match self.store.runs(c.id) { Ok(r) => r, Err(e) => { tracing::error!(chat = %c.id, "the agent of this chat is left alone: {e}"); continue } };
             let Some(talk) = agents.iter().find(|a| a.setup.id == c.agent).map(|a| a.setup.talk) else { tracing::error!(chat = %c.id, "nobody knows how to talk with \"{}\" now, so it is left alone", c.agent); continue };
             for r in runs.into_iter().filter(|r| !r.ended) {
-                let run = Run::new(c.id, (c.agent.clone(), talk), r.spec, r.log, r.pipe, self.keeper.clone(), r.read_pos);
+                let mut run = Run::new(c.id, (c.agent.clone(), talk), r.spec, r.log, r.pipe, self.keeper.clone(), r.read_pos);
+                run.unanswered = unanswered.remove(&run.spec.run.to_string()).unwrap_or_default();
                 self.connect(run, Duration::ZERO);
             }
         }
@@ -383,11 +437,12 @@ impl Heart {
     /// What came from its log couldn't be saved, so it is as if it was never read.
     pub(crate) fn not_saved(&mut self, id: RunId, why: &loaf_store::Error) {
         tracing::error!(run = %id, "what an agent did isn't saved yet: {why}");
-        let Some(run) = self.runs.remove(&id) else { return };
+        let Some(mut run) = self.runs.remove(&id) else { return };
         let saved = match self.store.run(id) {
             Ok(Some(r)) => r.read_pos,
             Ok(None) => {
-                for c in run.answers().into_iter().map(|a| a.0).chain(run.deleting) { self.finish(c, Err(Problem::NotThere { what: "chat".into() })); }
+                for c in run.all_answers() { self.answer(c, Ok(Reply::Ok)); }
+                for c in run.answers().into_iter().map(|a| a.0).chain(run.deleting).chain(run.resuming) { self.finish(c, Err(Problem::NotThere { what: "chat".into() })); }
                 return;
             }
             Err(_) => run.saved,
@@ -408,14 +463,27 @@ impl Heart {
             let Some(run) = self.runs.get_mut(&id) else { return Ok(()) };
             run.stir = false;
             let chat = run.chat;
-            if !run.open || run.ending() || run.given_up || run.line_out.is_some() { return Ok(()); }
+            if !run.open || run.ending() || run.given_up || !run.not_back.is_empty() { return Ok(()); }
             // Before the stops: one may be meant for such a message, and must come behind it.
             if run.again.is_none() {
                 let sent = sent_in(&self.store, chat, id)?;
-                if let Some(run) = self.runs.get_mut(&id) { run.on_way = sent.iter().copied().collect(); run.again = Some(sent); }
-                // The engine may have died between saving an answer and handing it over.
-                for (_, ask, answer) in self.store.answers_given()?.into_iter().filter(|a| a.0 == chat) {
-                    let Some(run) = self.runs.get_mut(&id) else { return Ok(()) };
+                // The engine may have died between saving an answer and handing it over. All is read before anything is noted as done: when
+                // one can't be, all of this comes again.
+                let asks: Vec<AskId> = self.store.chat(chat)?.map(|c| c.status.open_asks().cloned().collect()).unwrap_or_default();
+                let mut given = vec![];
+                for ask in asks {
+                    match self.store.ask(chat, &ask) {
+                        Ok(Some(SavedAsk { state: AskState::Given, answer: Some(answer), .. })) => given.push((ask, answer)),
+                        Ok(_) => {}
+                        // It stays so, and nothing else is to wait for it.
+                        Err(loaf_store::Error::Unreadable(why)) => tracing::error!(run = %id, "an answer isn't given again, it can't be read: {why}"),
+                        Err(e) => return Err(e),
+                    }
+                }
+                let Some(run) = self.runs.get_mut(&id) else { return Ok(()) };
+                run.on_way = sent.iter().copied().collect();
+                run.again = Some(sent);
+                for (ask, answer) in given {
                     match run.plugin.compose(&ToAgent::Answer { ask, answer }) { Ok(lines) => for l in lines { run.deliver(l); }, Err(e) => tracing::warn!(run = %id, "an answer isn't given again: {e}") }
                 }
                 continue;
@@ -431,24 +499,29 @@ impl Heart {
                 };
                 if let Some(lines) = lines {
                     run.again.as_mut().map(VecDeque::pop_front);
-                    for l in lines.into_iter().filter(|l| !run.passed_on.contains(&l.id)).collect::<Vec<_>>() { run.line_out = Some(l.id.clone()); run.deliver(l); }
+                    for l in lines { run.deliver_alone(l); }
                     continue;
                 }
             }
 
-            // One at a time, so that the second answer to a question finds the first one. Not past a stop: that may take the question away.
-            if let Some(i) = run.orders.iter().take_while(|o| !matches!(o.1, ToAgent::Stop { .. })).position(|o| matches!(o.1, ToAgent::Answer { .. })) {
+            // One at a time, so that the second answer to a question finds the first one.
+            if let Some(i) = run.next_answer() {
                 let (command, what, _) = run.orders[i].clone();
                 let ToAgent::Answer { ask, answer } = &what else { continue };
                 let lines = match self.store.ask(chat, ask)?.map(|a| a.state) {
-                    Some(AskState::Open) => run.plugin.compose(&what).map_err(|e| match e { Refused::CannotDo => Problem::CannotDo, Refused::NotNow(text) => Problem::Failed { text }, Refused::NoSuchAsk(_) => Problem::AskGone }),
+                    Some(AskState::Open) => run.plugin.compose(&what).map_err(|e| match e { Refused::CannotDo => Problem::CannotDo, Refused::NotNow(text) => Problem::Failed { text }, Refused::NoSuchAsk(_) => Problem::AskGone })
+                        // Saved, it would use the question up and never arrive.
+                        .and_then(|lines| if lines.iter().any(too_long) { Err(Problem::Failed { text: "the answer is too long for the agent".into() }) } else { Ok(lines) }),
                     state => Err(no_answer(state)),
                 };
                 // First saved: an engine that dies now hands it over again, and nobody else can answer meanwhile.
                 if lines.is_ok() { self.store.write(|w| { w.give_answer(chat, ask, answer)?; w.command_done(command, now(), &Ok(Reply::Ok)) })?; }
                 run.orders.remove(i);
                 match lines {
-                    Ok(lines) => { for l in lines { run.deliver(l); } self.answer(command, Ok(Reply::Ok)); }
+                    Ok(lines) => match lines.last().filter(|l| !run.passed_on.contains(&l.id)).map(|l| l.id.clone()) {
+                        Some(last) => { run.answering.push((command, last)); for l in lines { run.deliver(l); } }
+                        None => self.answer(command, Ok(Reply::Ok)),
+                    },
                     Err(e) => self.finish(command, Err(e)),
                 }
                 continue;
@@ -464,7 +537,16 @@ impl Heart {
                 match run.plugin.compose(&what) {
                     Ok(lines) => for l in lines {
                         // It was on its way before a restart.
-                        if run.passed_on.contains(&l.id) { run.had.push((command, Ok(Reply::Ok))); } else { run.orders[i].2 = Some(l.id.clone()); if !setting { run.line_out = Some(l.id.clone()); } run.deliver(l); }
+                        if run.passed_on.contains(&l.id) { run.had.push((command, Ok(Reply::Ok))); continue; }
+                        if let ToAgent::Set { setting, .. } = &what && !run.unanswered.iter().any(|u| u.0 == l.id) {
+                            let mut list = run.unanswered.clone();
+                            list.push((l.id.clone(), setting.clone()));
+                            // First saved: an engine that is ended before the agent answers still knows it for the next one.
+                            self.store.write(|w| keep_unanswered(w, id, &list))?;
+                            run.unanswered = list;
+                        }
+                        run.orders[i].2 = Some(l.id.clone());
+                        if setting { run.deliver(l); } else { run.deliver_alone(l); }
                     },
                     Err(Refused::CannotDo) if setting => run.had.push((command, Err(Problem::CannotDo))),
                     Err(_) if setting => if let ToAgent::Set { setting, .. } = what { not_now.push((command, setting)); },
@@ -482,13 +564,13 @@ impl Heart {
                 }
                 continue;
             }
-            if at_work || run.line_out.is_some() { return Ok(()); }
+            if at_work || !run.not_back.is_empty() { return Ok(()); }
             // The stop had nothing to stop.
-            if run.orders.iter().any(|o| matches!(o.1, ToAgent::Answer { .. })) { continue; }
+            if run.next_answer().is_some() { continue; }
 
             let ready = run.ready;
             if ready == Readiness::No { return Ok(()); }
-            let after = ready == Readiness::ForTurn && run.on_way.is_empty();
+            let after = ready == Readiness::ForTurn && run.on_way.is_empty() && run.taken.is_empty();
             let Some(m) = self.store.messages(MessageState::Waiting)?.into_iter().find(|m| m.chat == chat && (m.when != When::After || after)) else { return Ok(()) };
             let moved = |state| EventBody::MessageMoved { message: m.id, state };
             let (events, lines) = match lines_for(&self.store, &*run.plugin, &m)? {
@@ -505,7 +587,7 @@ impl Heart {
             self.saved(chat, events);
             let Some(run) = self.runs.get_mut(&id) else { return Ok(()) };
             if !lines.is_empty() { run.on_way.insert(m.id); }
-            for l in lines { run.line_out = Some(l.id.clone()); run.deliver(l); }
+            for l in lines { run.deliver_alone(l); }
         }
     }
 }
