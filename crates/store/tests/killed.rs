@@ -7,11 +7,10 @@ mod common;
 use common::*;
 use loaf_core::{event::*, ids::*};
 use loaf_store::*;
-use std::{fs, io::{BufRead, BufReader, Read, Write}, os::windows::process::CommandExt, path::Path, process::{Command, Stdio}, thread, time::Duration};
+use std::{fs, io::{BufRead, BufReader, Read, Write}, path::Path, process::{Command, Stdio}, thread, time::Duration};
 
 const LANES: u64 = 8;
 const KILLS: u64 = 125;
-const NO_WINDOW: u32 = 0x0800_0000;
 
 fn id(n: u64) -> MessageId { MessageId(uuid::Uuid::from_u128(u128::from(n) + 1)) }
 fn events_of(n: u64) -> Vec<EventBody> {
@@ -78,8 +77,8 @@ fn lane(nr: u64) -> (u64, u64) {
     let dir = tempfile::tempdir().unwrap();
     let (mut chance, mut confirmed, mut writing) = (Chance(nr + 1), 0, 0);
     for i in 1..=KILLS {
-        let mut child = Command::new(std::env::current_exe().unwrap()).args(["engine", "--exact", "--ignored", "--nocapture"]).env("LOAF_KILL_DIR", dir.path())
-            .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).creation_flags(NO_WINDOW).spawn().unwrap();
+        let mut child = no_window(&mut Command::new(std::env::current_exe().unwrap())).args(["engine", "--exact", "--ignored", "--nocapture"]).env("LOAF_KILL_DIR", dir.path())
+            .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
         let mut out = BufReader::new(child.stdout.take().unwrap());
         let mut said = String::new();
         // Three of four while it is surely writing; the others at any moment, also while it makes or opens the file.

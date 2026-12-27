@@ -2,7 +2,7 @@
 
 use crate::{Error, Result, Store, line};
 use rusqlite::{Connection, ErrorCode, OpenFlags, Transaction, TransactionBehavior, backup::Backup, config::DbConfig};
-use std::{cell::Cell, ffi::OsString, fs::{self, File, TryLockError}, io::{self, Read}, path::{Path, PathBuf}, time::{Duration, Instant}};
+use std::{cell::Cell, ffi::OsString, fs::{self, File, OpenOptions, TryLockError}, io::{self, Read}, path::{Path, PathBuf}, time::{Duration, Instant}};
 
 /// Brings the tables from one version to the next.
 pub(crate) type Step = fn(&Connection) -> Result<()>;
@@ -19,10 +19,12 @@ const OURS: i32 = 0x4C6F_6166;
 const PATIENCE: Duration = Duration::from_secs(3);
 
 pub(crate) fn open(file: &Path, steps: &[Step]) -> Result<Store> {
-    if let Some(folder) = file.parent() { fs::create_dir_all(folder)?; }
+    if let Some(folder) = file.parent() { make_folder(folder)?; }
     let lock = lock(file)?;
     if !file.try_exists()? { make(file, steps)?; }
     let conn = check(file, steps.len() as i64, PATIENCE)?;
+    only_ours(file);
+    really_write(&conn)?;
     let version = version(&conn)?;
     if version < steps.len() as i64 {
         copy(&conn, file, version)?;
@@ -31,8 +33,6 @@ pub(crate) fn open(file: &Path, steps: &[Step]) -> Result<Store> {
     // Now it is ours to write.
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)?;
     conn.pragma_update(None, "foreign_keys", true)?;
-    // A saved message must also survive a power cut, so Windows is told to really write it.
-    conn.pragma_update(None, "synchronous", "FULL")?;
     conn.pragma_update(None, "journal_size_limit", 64 << 20)?;
     let mode: String = conn.pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get(0))?;
     if mode != "wal" { return Err(Error::Refused(format!("the history file can't be used here (journal mode {mode})"))); }
@@ -42,6 +42,44 @@ pub(crate) fn open(file: &Path, steps: &[Step]) -> Result<Store> {
     Ok(store)
 }
 
+/// A saved message must also survive a power cut, so the system is told to really write it. A Mac does that only when asked for `fullfsync`;
+/// elsewhere that changes nothing.
+fn really_write(conn: &Connection) -> Result<()> {
+    conn.pragma_update(None, "synchronous", "FULL")?;
+    Ok(conn.pragma_update(None, "fullfsync", true)?)
+}
+
+/// The history is for this user only. On Windows the user's own folder sees to that; on Mac and Linux others can often look into it, so each
+/// file says so itself. What SQLite puts beside a file gets the rights of that file.
+fn new_file() -> OpenOptions {
+    let mut o = File::options();
+    o.write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    o
+}
+
+/// One that is there already stays as it is: it may be the user's choice.
+fn make_folder(folder: &Path) -> io::Result<()> {
+    let mut b = fs::DirBuilder::new();
+    b.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+    b.create(folder)
+}
+
+/// A file that others may read, such as one put back from a backup, is closed to them. A disk that knows no rights can still be used.
+#[cfg(unix)]
+fn only_ours(file: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    for f in [file.to_path_buf(), beside(file, "-wal"), beside(file, "-shm")] {
+        let done = fs::metadata(&f).and_then(|m| if m.permissions().mode() & 0o077 == 0 { Ok(()) } else { fs::set_permissions(&f, fs::Permissions::from_mode(0o600)) });
+        if let Err(e) = done && e.kind() != io::ErrorKind::NotFound { tracing::warn!(file = %f.display(), "others may be able to read this file: {e}"); }
+    }
+}
+#[cfg(not(unix))]
+fn only_ours(_: &Path) {}
+
 fn beside(file: &Path, end: &str) -> PathBuf {
     let mut name: OsString = file.into();
     name.push(end);
@@ -50,11 +88,11 @@ fn beside(file: &Path, end: &str) -> PathBuf {
 
 /// A second engine would read on from the same place, so only one may have the file.
 fn lock(file: &Path) -> Result<File> {
-    let lock = File::options().create(true).truncate(false).write(true).open(beside(file, ".lock"))?;
+    let lock = new_file().open(beside(file, ".lock"))?;
     for _ in 0..40 {
         match lock.try_lock() {
             Ok(()) => return Ok(lock),
-            // Windows may take a moment to let go of what a dead engine held.
+            // The system may take a moment to let go of what a dead engine held.
             Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(25)),
             Err(TryLockError::Error(e)) => return Err(e.into()),
         }
@@ -70,19 +108,26 @@ fn make(file: &Path, steps: &[Step]) -> Result<()> {
     }
     let new = fresh(file, ".new")?;
     let conn = Connection::open(&new)?;
+    really_write(&conn)?;
     change(&conn, steps, 0)?;
     conn.pragma_update_and_check(None, "journal_mode", "WAL", |_| Ok(()))?;
     conn.close().map_err(|(_, e)| e)?;
     Ok(fs::rename(new, file)?)
 }
 
-/// The name of a file to build something in; what an earlier try left there goes.
+/// An empty file to build something in; what an earlier try left there goes.
 fn fresh(file: &Path, end: &str) -> Result<PathBuf> {
+    clear(file, end)?;
+    let new = beside(file, end);
+    new_file().open(&new)?;
+    Ok(new)
+}
+fn clear(file: &Path, end: &str) -> Result<()> {
     let new = beside(file, end);
     for f in [new.clone(), beside(&new, "-wal"), beside(&new, "-shm"), beside(&new, "-journal")] {
         match fs::remove_file(f) { Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()), _ => {} }
     }
-    Ok(new)
+    Ok(())
 }
 
 fn check(file: &Path, known: i64, patience: Duration) -> Result<Connection> {
@@ -120,12 +165,13 @@ fn copy(conn: &Connection, file: &Path, version: i64) -> Result<()> {
     let new = fresh(file, ".copy")?;
     let made = (|| {
         let mut to = Connection::open(&new)?;
+        really_write(&to)?;
         Backup::new(conn, &mut to)?.run_to_completion(4096, Duration::ZERO, None)?;
         to.close().map_err(|(_, e)| e)?;
         Ok(fs::rename(&new, beside(file, &format!(".v{version}")))?)
     })();
     // Half a copy on a full disk only makes things worse.
-    if made.is_err() { let _ = fresh(file, ".copy"); }
+    if made.is_err() { let _ = clear(file, ".copy"); }
     made
 }
 
@@ -194,6 +240,38 @@ mod tests {
         fs::remove_file(beside(&file, ".v1")).unwrap();
         drop(open(&file, TWO).unwrap());
         assert!(!files(dir.path()).contains_key("l.db.v1"));
+    }
+
+    #[test]
+    fn what_is_saved_is_really_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = open(&dir.path().join("l.db"), STEPS).unwrap();
+        let is = |what| s.conn.pragma_query_value(None, what, |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!((is("synchronous"), is("fullfsync")), (2, 1));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_this_user_can_read_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |f: &Path| fs::metadata(f).unwrap().permissions().mode() & 0o777;
+        let all = |dir: &Path| fs::read_dir(dir).unwrap().map(|f| f.unwrap().path()).map(|f| (f.file_name().unwrap().to_str().unwrap().to_owned(), mode(&f))).collect::<BTreeMap<_, _>>();
+        let top = tempfile::tempdir().unwrap();
+        let dir = top.path().join("a").join("b");
+        let file = dir.join("l.db");
+        let mut s = open(&file, STEPS).unwrap();
+        s.write(|w| fill(w, "hello")).unwrap();
+        assert_eq!((mode(&dir), mode(dir.parent().unwrap())), (0o700, 0o700));
+        let want = |names: &[&str]| names.iter().map(|n| (n.to_string(), 0o600)).collect::<BTreeMap<_, _>>();
+        assert_eq!(all(&dir), want(&["l.db", "l.db-shm", "l.db-wal", "l.db.lock"]));
+        drop(s);
+        // Put back from a backup, with its last changes beside it, in a folder of the user's; and the copy before the tables change.
+        let (dir, file, _) = old();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        for f in ["l.db", "l.db-wal"] { fs::set_permissions(dir.path().join(f), fs::Permissions::from_mode(0o644)).unwrap(); }
+        let s = open(&file, TWO).unwrap();
+        assert_eq!((all(dir.path()), mode(dir.path())), (want(&["l.db", "l.db-shm", "l.db-wal", "l.db.lock", "l.db.v1"]), 0o755));
+        drop(s);
     }
 
     #[test]

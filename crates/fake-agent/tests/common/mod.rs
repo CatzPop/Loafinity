@@ -3,10 +3,16 @@
 
 use loaf_fake_agent::tally::{self, Got};
 use serde_json::{Value, json};
-use std::{io::{BufRead, BufReader, Read, Write}, os::windows::process::CommandExt, path::Path, process::{Child, ChildStdin, Command, Stdio}, sync::mpsc::{Receiver, channel}, time::Duration};
+use std::{io::{BufRead, BufReader, Read, Write}, path::Path, process::{Child, ChildStdin, Command, Stdio}, sync::mpsc::{Receiver, channel}, time::Duration};
 
-const NO_WINDOW: u32 = 0x0800_0000;
 const LONG: Duration = Duration::from_secs(20);
+
+/// No window of its own; only Windows would open one.
+fn no_window(c: &mut Command) -> &mut Command {
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(c, 0x0800_0000);
+    c
+}
 
 pub struct Agent { child: Child, input: Option<ChildStdin>, lines: Receiver<String>, /** All it said so far. */ pub said: Vec<Value> }
 
@@ -15,8 +21,8 @@ impl Agent {
         let work = dir.join("work");
         std::fs::create_dir_all(&work).unwrap();
         std::fs::write(dir.join("script.json"), script.to_string()).unwrap();
-        let mut child = Command::new(env!("CARGO_BIN_EXE_loaf-fake-agent")).args(["--dialect", dialect, "--script"]).arg(dir.join("script.json")).arg("--dir").arg(dir).args(more)
-            .current_dir(work).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).creation_flags(NO_WINDOW).spawn().unwrap();
+        let mut child = no_window(&mut Command::new(env!("CARGO_BIN_EXE_loaf-fake-agent"))).args(["--dialect", dialect, "--script"]).arg(dir.join("script.json")).arg("--dir").arg(dir).args(more)
+            .current_dir(work).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
         let (tell, lines) = channel();
         let out = BufReader::new(child.stdout.take().unwrap());
         std::thread::spawn(move || for l in out.lines() { if l.map_or(true, |l| tell.send(l).is_err()) { break } });

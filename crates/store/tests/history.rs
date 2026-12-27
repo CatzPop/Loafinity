@@ -206,15 +206,39 @@ fn a_command_done_twice_gives_the_same_answer() {
 }
 
 #[test]
+fn one_folder_is_one_project_however_it_is_written() {
+    let (_dir, mut s) = store();
+    let mut same = |a: &str, b: &str| s.write(|w| Ok(w.project_for(Path::new(a))?.id == w.project_for(Path::new(b))?.id)).unwrap();
+    assert!(!same(DEMO, OTHER));
+    #[cfg(windows)]
+    assert!(same(r"C:\Work\Demo", "c:/work/demo/"));
+    #[cfg(unix)]
+    {
+        assert!(same("/Work/Demo", "/Work//./Demo/") && same("/", "//"));
+        // Two folders, and a name with a `\` in it.
+        assert!(!same("/Work/Demo", "/work/demo") && !same("/Work/Demo", r"/Work\Demo"));
+    }
+    // A Mac's disk mostly doesn't tell capitals apart, but it can: then a trusted folder must not vouch for the other one.
+    #[cfg(target_os = "macos")]
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let [big, small] = ["Work", "work"].map(|n| dir.path().join(n));
+        std::fs::create_dir(&big).unwrap();
+        let two = std::fs::create_dir(&small).is_ok();
+        println!("this disk tells capitals apart: {two}");
+        assert_eq!(same(big.to_str().unwrap(), small.to_str().unwrap()), !two);
+    }
+}
+
+#[test]
 fn projects_and_areas() {
     let (_dir, mut s) = store();
-    let (p, q) = s.write(|w| Ok((w.project_for(Path::new(r"C:\Work\Demo"))?, w.project_for(Path::new(r"C:\Work\Other"))?))).unwrap();
+    let (p, q) = s.write(|w| Ok((w.project_for(Path::new(DEMO))?, w.project_for(Path::new(OTHER))?))).unwrap();
     assert_eq!((p.name.as_str(), p.trusted), ("Demo", false));
-    assert_eq!(s.write(|w| w.project_for(Path::new("c:/work/demo/"))).unwrap(), p);
     s.write(|w| { w.trust(p.id, true)?; w.rename_project(p.id, "My demo") }).unwrap();
     assert_eq!(s.projects().unwrap(), [Project { trusted: true, name: "My demo".into(), ..p.clone() }, q.clone()]);
 
-    let c = s.write(|w| chat_in(w, r"C:\work\demo", "fake")).unwrap();
+    let c = s.write(|w| chat_in(w, DEMO, "fake")).unwrap();
     let (top, mid, low) = s.write(|w| { let top = w.add_area(p.id, "top", None)?; let mid = w.add_area(p.id, "mid", Some(top.id))?; let low = w.add_area(p.id, "low", Some(mid.id))?; w.file_chat(c, Some(mid.id))?; Ok((top, mid, low)) }).unwrap();
     s.write(|w| { w.remove_area(mid.id)?; w.rename_area(low.id, "lower") }).unwrap();
     assert_eq!(s.areas().unwrap(), [top.clone(), Area { parent: Some(top.id), name: "lower".into(), ..low.clone() }]);

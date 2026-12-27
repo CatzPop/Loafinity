@@ -6,6 +6,16 @@ use loaf_store::*;
 use std::path::PathBuf;
 
 pub const FILE: &str = "loafinity.db";
+/// Two folders that need not be there.
+pub const DEMO: &str = if cfg!(windows) { r"C:\Work\Demo" } else { "/Work/Demo" };
+pub const OTHER: &str = if cfg!(windows) { r"C:\Work\Other" } else { "/Work/Other" };
+
+/// No window of its own; only Windows would open one.
+pub fn no_window(c: &mut std::process::Command) -> &mut std::process::Command {
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(c, 0x0800_0000);
+    c
+}
 
 pub fn spec(run: RunId) -> RunSpec {
     let agent = Launch { program: "agent.exe".into(), cwd: r"C:\work\demo".into(), ..Default::default() };

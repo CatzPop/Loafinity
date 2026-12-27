@@ -1,12 +1,15 @@
-//! For tests: a disk that is full after so many more bytes. It stands between SQLite and Windows, and answers as SQLite's own Windows part
-//! does when the disk is full. Only for the thread that asks for it, so tests can run side by side.
+//! For tests: a disk that is full after so many more bytes. It stands between SQLite and the system, and answers as SQLite's own part
+//! for that system does when the disk is full. Only for the thread that asks for it, so tests can run side by side.
 
 use rusqlite::ffi::*;
 use std::{cell::Cell, ffi::{c_int, c_void}, ptr, sync::OnceLock};
 
 thread_local! { static LEFT: Cell<Option<i64>> = const { Cell::new(None) }; }
-static REAL: OnceLock<sqlite3_io_methods> = OnceLock::new();
-static OURS: OnceLock<sqlite3_io_methods> = OnceLock::new();
+
+/// The functions of one open file: SQLite sees `ours`, which must stay first, and we find the real ones behind it. On Mac and Linux a database
+/// has other ones than the files beside it, because only the database is locked.
+#[repr(C)]
+struct Methods { ours: sqlite3_io_methods, real: *const sqlite3_io_methods }
 
 type OpenFn = unsafe extern "C" fn(*mut sqlite3_vfs, sqlite3_filename, *mut sqlite3_file, c_int, *mut c_int) -> c_int;
 static OPEN: OnceLock<OpenFn> = OnceLock::new();
@@ -29,22 +32,22 @@ fn install() {
 }
 
 unsafe extern "C" fn open_ours(vfs: *mut sqlite3_vfs, name: sqlite3_filename, file: *mut sqlite3_file, flags: c_int, out: *mut c_int) -> c_int {
-    // SAFETY: called by SQLite with what the real function expects. Every file it opens has the same functions.
+    // SAFETY: called by SQLite with what the real function expects. The new table is never freed, so it outlives the file.
     unsafe {
         let rc = OPEN.get().unwrap()(vfs, name, file, flags, out);
         if rc == SQLITE_OK && !(*file).pMethods.is_null() {
             let real = (*file).pMethods;
-            REAL.get_or_init(|| ptr::read(real));
-            (*file).pMethods = OURS.get_or_init(|| sqlite3_io_methods { xWrite: Some(write_ours), ..ptr::read(real) });
+            let ours = Box::leak(Box::new(Methods { ours: sqlite3_io_methods { xWrite: Some(write_ours), ..ptr::read(real) }, real }));
+            (*file).pMethods = ptr::from_mut(ours).cast();
         }
         rc
     }
 }
 
 unsafe extern "C" fn write_ours(file: *mut sqlite3_file, data: *const c_void, len: c_int, at: sqlite3_int64) -> c_int {
-    // SAFETY: as above.
+    // SAFETY: only `open_ours` hands out this function, always in a `Methods`.
     unsafe {
-        let real = REAL.get().unwrap();
+        let real = &*(*(*file).pMethods.cast::<Methods>()).real;
         if let Some(left) = LEFT.get() {
             let mut size = 0;
             let rc = real.xFileSize.unwrap()(file, &mut size);

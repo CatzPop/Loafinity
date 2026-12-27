@@ -165,5 +165,25 @@ impl<'a> Writer<'a> {
     }
 }
 
-/// Windows doesn't tell capitals apart, nor `/` from `\`.
+/// Two spellings of one folder give the same key. Windows doesn't tell capitals apart, nor `/` from `\`.
+#[cfg(windows)]
 pub(crate) fn folder_key(folder: &str) -> String { folder.replace('/', "\\").trim_end_matches('\\').to_lowercase() }
+
+/// `Work` and `work` are two folders, and `\` is a letter like any other.
+#[cfg(all(unix, not(target_os = "macos")))]
+pub(crate) fn folder_key(folder: &str) -> String { plain(folder) }
+
+/// Whether capitals count is up to the disk, and most don't tell them apart. So the disk is asked if the small letters lead to the same folder:
+/// a project is trusted, and a wrong guess would give that trust to another folder.
+#[cfg(target_os = "macos")]
+pub(crate) fn folder_key(folder: &str) -> String {
+    use std::os::unix::fs::MetadataExt;
+    let plain = plain(folder);
+    let small = plain.to_lowercase();
+    let id = |f: &str| std::fs::metadata(f).map(|m| (m.dev(), m.ino())).ok();
+    if id(&plain).is_some_and(|i| id(&small) == Some(i)) { small } else { plain }
+}
+
+/// Without a `/` at the end, a `//` or a `/./`.
+#[cfg(unix)]
+fn plain(folder: &str) -> String { Path::new(folder).components().collect::<std::path::PathBuf>().to_string_lossy().into_owned() }

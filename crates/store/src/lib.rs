@@ -83,7 +83,7 @@ pub struct Store {
     file: PathBuf,
     /// Damage was met while working. From then on nothing is written any more.
     broken: Cell<bool>,
-    /// Held as long as the store is open, and let go by Windows when the engine dies: one engine at a time.
+    /// Held as long as the store is open, and let go by the system when the engine dies: one engine at a time.
     _lock: File,
 }
 
