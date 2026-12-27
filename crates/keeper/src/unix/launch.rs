@@ -29,11 +29,11 @@ pub(crate) fn launch(program: &Path, spec: &Path, together: Option<&Together>) -
     }) };
     let mut child = spawn(&mut c)?;
     drop(to);
-    let mut pid = [0; 4];
-    // The last one, if it had to be tried again.
-    let mut told = false;
-    while !told || more(&from) { from.read_exact(&mut pid)?; told = true; }
-    let pid = i32::from_ne_bytes(pid);
+    // All of it is there by now: one number for each try, and the last one counts. Not read to its end: another program that was started in this instant
+    // may hold it open. There is room for more tries than `spawn` makes.
+    let mut told = [0; 4096];
+    let len = loop { match from.read(&mut told) { Err(e) if e.kind() == io::ErrorKind::Interrupted => {} r => break r? } };
+    let pid = i32::from_ne_bytes(*told[..len].last_chunk().ok_or(io::ErrorKind::UnexpectedEof)?);
     // Else `wait` closes it.
     let input = child.stdin.take();
     child.wait()?;
@@ -41,12 +41,6 @@ pub(crate) fn launch(program: &Path, spec: &Path, together: Option<&Together>) -
     let free = !held || service::leave(pid);
     drop(input);
     Ok(Started { pid: pid.cast_unsigned(), free })
-}
-
-/// Whether there is something to read right now.
-fn more(from: &io::PipeReader) -> bool {
-    let mut p = libc::pollfd { fd: from.as_raw_fd(), events: libc::POLLIN, revents: 0 };
-    unsafe { libc::poll(&mut p, 1, 0) == 1 && p.revents & libc::POLLIN != 0 }
 }
 
 #[cfg(target_os = "linux")]
@@ -69,8 +63,10 @@ mod service {
 
     /// Asks this user's systemd to take the program out. `false`: it is still in there, so it ends with the service.
     pub fn leave(pid: i32) -> bool {
+        // Where it is counts, not the answer: that can come too late.
+        let out = || !ends(&pid.to_string()) && Path::new(&format!("/proc/{pid}")).exists();
         // When the PC has no memory left, only the program that took it ends, and not all of the chat. Older ones don't know that word for a scope.
-        ask(pid, &["OOMPolicy", "s", "continue"]) || ends(&pid.to_string()) && ask(pid, &[])
+        ask(pid, &["OOMPolicy", "s", "continue"]) || out() || ask(pid, &[]) || out()
     }
 
     fn ask(pid: i32, more: &[&str]) -> bool {
