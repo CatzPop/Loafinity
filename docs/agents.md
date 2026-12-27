@@ -4,13 +4,13 @@ Research of 2026-12-26 for the core design. How sure each fact is:
 - **[seen]** seen on this PC. **[catz]** what Catz Code's working code relies on today; not tried again for this file.
 - **[source]** read in the agent's own source code. **[docs]** only from its official docs.
 
-Nothing was installed and no test used a plan. So nothing about a live chat is [seen] yet.
+Live tests so far, all 2026-12-26 with the user's OK: three tiny Claude chats on Haiku; Grok Build installed and connected, not signed in.
 
 ## Side by side
 | | Claude Code | Grok Build | OpenCode | Codex |
 |---|---|---|---|---|
 | Connection | own, JSON lines | ACP v1 | ACP v1 | own (app-server); an ACP adapter exists |
-| On this PC | 2.1.354 [seen] | not installed [seen] | not installed [seen] | program not found, a login file is there [seen] |
+| On this PC | 2.1.354 [seen] | 2.0.25, not signed in [seen] | not installed [seen] | program not found, a login file is there [seen] |
 | Approval choices | allow, allow with a remembered rule, deny with a reason | once, always, reject | once, always, reject | once, for the session, with a rule, more |
 | Message during a turn | read in the same turn, held, or interrupts: our choice | waits in line; can be sent now, which ends the turn | refused with an error | can be added to the running turn |
 | Resume by id | yes | yes | yes | yes |
@@ -18,14 +18,27 @@ Nothing was installed and no test used a plan. So nothing about a live chat is [
 | Plan limits | percent and reset time | its own extra request | none found | own request and message |
 
 ## Claude Code
+**Seen live, 2.1.354**
+- `initialize` lists the models with their effort levels, before any message.
+- An approval waits as long as we do. It carries the command, and rules to offer for "always".
+- A message sent while an approval was open was read in the same turn, after the tool ran. The one result named both messages.
+- Every message is reported as `queued`, `started` and `completed`, with our own `uuid` (`command_lifecycle`; not in the docs I read).
+- Stop: the turn ended within 0.1 s, with an error result, and the text so far was kept. That result shows 0 tokens, so token use
+  of a stopped turn must come from elsewhere.
+- Limits came by themselves in each chat that ran a tool: percent and reset time for 5 hours and week (`unifiedWindows`). The stopped
+  chat got none.
+- **Crash** (ended by force while an approval was open), then resumed: it did nothing by itself, and the open approval and its tool
+  call were gone. Our message was in Claude's own history file under our `uuid`.
+- **The same message sent again with the same `uuid` was run again.** Claude doesn't stop doubles. But the engine can: look for the
+  `uuid` in the history before sending again.
+
+**From docs and Catz Code**
 - Started with `claude -p`, JSON lines in and out, and stays open for more messages. [docs, catz]
 - **Approvals:** arrive as `control_request` / `can_use_tool`, answered with `control_response`. The flag Catz Code uses for it,
   `--permission-prompt-tool stdio`, isn't in the docs, which describe only the Agent SDK and an MCP tool. [catz] It could change
   in an update.
 - **Message during a turn:** `priority` picks: `next` (default) is read in the same turn after the running tool calls, `later`
   waits for the end, `now` breaks in. [docs]
-- **Sent twice or lost?** Each message can carry our own `uuid`, and the turn names the `uuid`s it answered. [docs] That tells us
-  what arrived. The docs don't say that sending the same `uuid` twice is safe.
 - **Resume:** `--resume <id>`. A cut-off turn stays cut off until the next message, or goes on by itself with a setting. [docs]
 - **Stop:** an `interrupt` request; the turn then ends with a result. [docs, catz]
 - **Models and permissions:** the model list comes with the `initialize` answer, which costs no tokens. [catz] Model and permission
@@ -51,7 +64,11 @@ Nothing was installed and no test used a plan. So nothing about a live chat is [
   Codex. [seen: `cdn.agentclientprotocol.com/registry/v1/latest/registry.json`] The app could offer it as a pick list.
 
 ## Grok Build
-The source read is of 2026-09-29, so the program of today can differ.
+**Seen live, 2.0.25, not signed in:** answers `initialize` in about 2 s; offers load, resume, list and close, and images; one sign-in
+method, `grok.com`. Ends by itself when its input closes. Before sign-in it lists only the model "Auto".
+
+**Warning:** the public source is of 2026-09-29 and is another build than the one installed ("unified"). It already differs: the
+sign-in method, and a field that names the shell. So every [source] line below must be seen live before we build on it.
 - `grok agent stdio`; add `--no-auto-update`. Has a Windows version. [docs]
 - **Sign-in:** in the browser with `grok login`. Then an `authenticate` request, with a method Grok lists itself. [docs]
 - **Resume:** offers both load and resume, and keeps every chat on disk. [source, docs]
@@ -77,18 +94,17 @@ The user has no access. The program is not on the path, and `~/.codex/auth.json`
 ## What this means for the design
 1. **The engine owns the line of waiting messages.** Every agent handles a message during a turn differently, and one refuses it.
 2. **"Nothing sent twice" can't be promised by the agent.** The engine writes each message down before sending it. After a crash
-   it compares with the agent's history, and when it can't tell, it asks the user rather than sending again.
+   it compares with the agent's history (works for Claude, seen), and when it can't tell, it asks the user rather than sending again.
 3. **A running chat must outlive the engine.** The agent talks only to the program that started it, so a small keeper program
    per chat must hold that line and write down everything. If the keeper dies too, the turn is lost but the chat can be resumed.
 4. **Limits and token use are extras per agent.** The common part can't rely on them; Grok needs a small add-on on top of ACP.
 5. **An open approval doesn't survive the agent's own death.** It must then show as gone, not as still waiting.
 
-## To see for ourselves, once allowed
-1. Claude, no tokens: the `initialize` answer.
-2. Grok, no message: `initialize`, sign-in, model list and `x.ai/billing`.
-3. Both, a few tiny messages: an approval, stop, a message during a turn, token use.
-4. Both: end the agent in the middle of a turn, then resume it.
-5. Both: does the agent's own history show whether our last message arrived?
+## Still to see for ourselves
+Claude is done. Left for Grok, after the user signs in:
+1. No message: sign-in, model list, limits.
+2. A few tiny messages: an approval, stop, a message during a turn, token use.
+3. End it in the middle of a turn, then resume. Does its own history show whether our last message arrived?
 
 ## Sources
 - Claude Code: https://code.claude.com/docs/en/headless, `/agent-sdk/typescript`, `/agent-sdk/streaming-vs-single-mode`, `/legal-and-compliance`
