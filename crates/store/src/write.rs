@@ -173,15 +173,11 @@ pub(crate) fn folder_key(folder: &str) -> String { folder.replace('/', "\\").tri
 #[cfg(all(unix, not(target_os = "macos")))]
 pub(crate) fn folder_key(folder: &str) -> String { plain(folder) }
 
-/// Whether capitals count is up to the disk, and most don't tell them apart. So the disk is asked if the small letters lead to the same folder:
-/// a project is trusted, and a wrong guess would give that trust to another folder.
+/// Whether capitals count, and which of two ways to write an `é`, is up to the disk. So the name is taken as the disk has it: a project is trusted,
+/// and a guess could give that trust to another folder. A folder that isn't there now goes by the name as given, so at worst it is asked about again.
 #[cfg(target_os = "macos")]
 pub(crate) fn folder_key(folder: &str) -> String {
-    use std::os::unix::fs::MetadataExt;
-    let plain = plain(folder);
-    let small = plain.to_lowercase();
-    let id = |f: &str| std::fs::metadata(f).map(|m| (m.dev(), m.ino())).ok();
-    if id(&plain).is_some_and(|i| id(&small) == Some(i)) { small } else { plain }
+    std::fs::canonicalize(folder).ok().and_then(|f| f.into_os_string().into_string().ok()).unwrap_or_else(|| plain(folder))
 }
 
 /// Without a `/` at the end, a `//` or a `/./`.

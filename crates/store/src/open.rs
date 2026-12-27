@@ -22,8 +22,10 @@ pub(crate) fn open(file: &Path, steps: &[Step]) -> Result<Store> {
     if let Some(folder) = file.parent() { make_folder(folder)?; }
     let lock = lock(file)?;
     if !file.try_exists()? { make(file, steps)?; }
-    let conn = check(file, steps.len() as i64, PATIENCE)?;
-    only_ours(file);
+    let conn = check(file, steps.len() as i64, PATIENCE);
+    // Also one that is damaged or newer: what it says can still be read. Not a file of another program.
+    if !matches!(conn, Err(Error::NotOurs)) { only_ours(file, steps.len()); }
+    let conn = conn?;
     really_write(&conn)?;
     let version = version(&conn)?;
     if version < steps.len() as i64 {
@@ -68,17 +70,19 @@ fn make_folder(folder: &Path) -> io::Result<()> {
     b.create(folder)
 }
 
-/// A file that others may read, such as one put back from a backup, is closed to them. A disk that knows no rights can still be used.
+/// What others may read, such as files put back from a backup, is closed to them, the copies of older versions too. A disk that knows no rights
+/// can still be used.
 #[cfg(unix)]
-fn only_ours(file: &Path) {
+fn only_ours(file: &Path, known: usize) {
     use std::os::unix::fs::PermissionsExt;
-    for f in [file.to_path_buf(), beside(file, "-wal"), beside(file, "-shm")] {
+    let copies = (1..=known).map(|v| beside(file, &format!(".v{v}")));
+    for f in ["", "-wal", "-shm", ".lock"].map(|end| beside(file, end)).into_iter().chain(copies) {
         let done = fs::metadata(&f).and_then(|m| if m.permissions().mode() & 0o077 == 0 { Ok(()) } else { fs::set_permissions(&f, fs::Permissions::from_mode(0o600)) });
         if let Err(e) = done && e.kind() != io::ErrorKind::NotFound { tracing::warn!(file = %f.display(), "others may be able to read this file: {e}"); }
     }
 }
 #[cfg(not(unix))]
-fn only_ours(_: &Path) {}
+fn only_ours(_: &Path, _: usize) {}
 
 fn beside(file: &Path, end: &str) -> PathBuf {
     let mut name: OsString = file.into();
@@ -268,10 +272,21 @@ mod tests {
         // Put back from a backup, with its last changes beside it, in a folder of the user's; and the copy before the tables change.
         let (dir, file, _) = old();
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
-        for f in ["l.db", "l.db-wal"] { fs::set_permissions(dir.path().join(f), fs::Permissions::from_mode(0o644)).unwrap(); }
+        let loose = |dir: &Path| for f in all(dir).keys() { fs::set_permissions(dir.join(f), fs::Permissions::from_mode(0o644)).unwrap(); };
+        loose(dir.path());
         let s = open(&file, TWO).unwrap();
         assert_eq!((all(dir.path()), mode(dir.path())), (want(&["l.db", "l.db-shm", "l.db-wal", "l.db.lock", "l.db.v1"]), 0o755));
         drop(s);
+        // The copy of the older version and the lock too, and files this app doesn't open: one that is newer, and one that is damaged.
+        loose(dir.path());
+        drop(open(&file, TWO).unwrap());
+        assert_eq!(all(dir.path()), want(&["l.db", "l.db.lock", "l.db.v1"]));
+        for (damaged, why) in [(false, "newer"), (true, "damaged")] {
+            if damaged { fs::write(&file, "not a database").unwrap(); }
+            loose(dir.path());
+            assert!(open(&file, STEPS).is_err());
+            assert!(all(dir.path()).values().all(|m| *m == 0o600), "{why}: {:?}", all(dir.path()));
+        }
     }
 
     #[test]

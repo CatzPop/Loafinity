@@ -227,6 +227,9 @@ fn one_folder_is_one_project_however_it_is_written() {
         let two = std::fs::create_dir(&small).is_ok();
         println!("this disk tells capitals apart: {two}");
         assert_eq!(same(big.to_str().unwrap(), small.to_str().unwrap()), !two);
+        let [one, other] = ["Caf\u{e9}", "Cafe\u{301}"].map(|n| dir.path().join(n));
+        std::fs::create_dir(&one).unwrap();
+        assert!(same(one.to_str().unwrap(), other.to_str().unwrap()));
     }
 }
 

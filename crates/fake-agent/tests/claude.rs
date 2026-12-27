@@ -19,7 +19,7 @@ fn result(a: &mut Agent) -> Value { a.until("a result", |v| v["type"] == "result
 fn answer(a: &mut Agent, ask: &Value, r: Value) { a.send(json!({ "type": "control_response", "response": { "subtype": "success", "request_id": ask["request_id"], "response": r } })) }
 fn allow(ask: &Value) -> Value { json!({ "behavior": "allow", "updatedInput": ask["request"]["input"] }) }
 fn stop(a: &mut Agent) { a.send(json!({ "type": "control_request", "request_id": "s", "request": { "subtype": "interrupt" } })) }
-fn history(dir: &Path) -> String { std::fs::read_to_string(claude_history_file(&dir.join("home"), &dir.join("work"), CHAT)).unwrap_or_default() }
+fn history(dir: &Path) -> String { std::fs::read_to_string(claude_history_file(&dir.join("home"), &work(dir), CHAT)).unwrap_or_default() }
 /// What kind of line each is, without repeats in a row.
 fn shape(said: &[Value]) -> Vec<String> {
     let mut all: Vec<String> = said.iter().map(|v| {

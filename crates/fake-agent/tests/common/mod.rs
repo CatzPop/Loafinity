@@ -3,7 +3,7 @@
 
 use loaf_fake_agent::tally::{self, Got};
 use serde_json::{Value, json};
-use std::{io::{BufRead, BufReader, Read, Write}, path::Path, process::{Child, ChildStdin, Command, Stdio}, sync::mpsc::{Receiver, channel}, time::Duration};
+use std::{io::{BufRead, BufReader, Read, Write}, path::{Path, PathBuf}, process::{Child, ChildStdin, Command, Stdio}, sync::mpsc::{Receiver, channel}, time::Duration};
 
 const LONG: Duration = Duration::from_secs(20);
 
@@ -57,6 +57,12 @@ impl Agent {
     pub fn runs(&mut self) -> bool { self.child.try_wait().unwrap().is_none() }
 }
 impl Drop for Agent { fn drop(&mut self) { _ = self.child.kill(); _ = self.child.wait(); } }
+
+/// The agent's project folder as the agent itself sees it: a Mac's temporary folder is a link, and a program is told where that leads.
+pub fn work(dir: &Path) -> PathBuf {
+    let work = dir.join("work");
+    if cfg!(unix) { work.canonicalize().unwrap() } else { work }
+}
 
 pub fn got(dir: &Path) -> Vec<Got> { tally::read(dir).unwrap() }
 /// How often this message came in, and how often it was taken up.

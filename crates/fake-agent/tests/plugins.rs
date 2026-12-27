@@ -97,7 +97,7 @@ fn story(claude: bool, grok: bool) -> (Vec<String>, Tokens) {
     // Did it arrive? Each agent its own way.
     match b.p.history() {
         HistoryWay::File { under, name } => {
-            let path = loaf_fake_agent::claude_history_file(&dir.join("home"), &dir.join("work"), &session.0);
+            let path = loaf_fake_agent::claude_history_file(&dir.join("home"), &work(dir), &session.0);
             assert!(path.starts_with(under) && path.ends_with(name));
             assert_eq!((b.p.arrived(&file(path.clone()), first), b.p.arrived(&file(path), MessageId::new())), (Arrived::Yes, Arrived::No));
         }
