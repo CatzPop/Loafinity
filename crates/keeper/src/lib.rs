@@ -12,14 +12,28 @@
 //! on its pipe, everything there is to know is in the log. A log without [`Said::Ended`](loaf_core::keeper::Said) at the end means that
 //! the keeper itself was ended.
 
-mod job;
 pub mod log;
 mod programs;
 mod run;
-mod spawn;
 mod start;
+mod together;
 
-pub use job::{Together, hold_all_for_a_test, usual_memory};
+// What each system does its own way.
+#[cfg_attr(windows, path = "windows/job.rs")]
+#[cfg_attr(unix, path = "unix/job.rs")]
+mod job;
+#[cfg_attr(windows, path = "windows/launch.rs")]
+#[cfg_attr(unix, path = "unix/launch.rs")]
+mod launch;
+#[cfg_attr(windows, path = "windows/procs.rs")]
+#[cfg_attr(unix, path = "unix/procs.rs")]
+mod procs;
+#[cfg_attr(windows, path = "windows/spawn.rs")]
+#[cfg_attr(unix, path = "unix/spawn.rs")]
+mod spawn;
+
+pub use job::hold_all_for_a_test;
 pub use programs::left_running;
 pub use run::run;
-pub use start::{Program, Started, place, start, why_not_started};
+pub use start::{Program, Started, place, start, why_not_started, write_spec};
+pub use together::{Together, usual_memory};

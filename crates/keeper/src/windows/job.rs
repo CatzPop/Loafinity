@@ -3,12 +3,14 @@
 //!
 //! The keeper itself is in neither. Under the limit it would end with its chat as soon as the agents have used up everything.
 
-use crate::{programs::began, spawn::{Agent, Lines, Program}};
+use crate::{spawn::{Agent, Lines, Program}, together::Together};
 use loaf_core::ids::RunId;
-use std::{fs, io, mem::{size_of, zeroed}, path::Path, ptr::{null, null_mut}, sync::Once};
+use std::{io, mem::{size_of, zeroed}, ptr::{null, null_mut}, sync::Once};
 use windows_sys::Win32::{
     Foundation::{CloseHandle, ERROR_ACCESS_DENIED, ERROR_COMMITMENT_LIMIT, HANDLE},
     System::{
+        Console::SetConsoleCtrlHandler,
+        Diagnostics::Debug::{SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SetErrorMode},
         JobObjects::{
             AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, OpenJobObjectW, JOB_OBJECT_LIMIT, JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_JOB_MEMORY, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
             JOB_OBJECT_LIMIT_PRIORITY_CLASS, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation, SetInformationJobObject, TerminateJobObject,
@@ -18,30 +20,18 @@ use windows_sys::Win32::{
     },
 };
 
-/// What all agents of an engine share, also after it was started again (but see [`Together::job`]): the job goes on as long as one of its keepers does.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Together { pub name: String, /** In bytes, all of them together. The newest keeper's counts. */ pub memory: u64, /** Its process, and when that began: Windows gives out the number again. */ pub engine: String }
-
-impl Together {
-    /// For this program, an engine that keeps its history in `data`. Another folder, another job.
-    pub fn new(data: &Path, memory: u64) -> Self {
-        // However it is written. The sum is written out here, because another version of the engine must come to the same name: Rust's own may change.
-        let data = fs::canonicalize(data).unwrap_or_else(|_| data.into()).to_string_lossy().to_lowercase();
-        let sum = data.bytes().fold(0xcbf2_9ce4_8422_2325, |h: u64, b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3));
-        Self { name: format!("loaf-agents-{sum:016x}"), memory, engine: format!("{}-{}", std::process::id(), began(unsafe { GetCurrentProcess() }).unwrap_or(0)) }
-    }
-    /// The job's name. `held`: the keeper is in a job itself. The first one of these puts the shared job inside of that, for good, and whoever joins it
-    /// would end with that job. So the free ones stay among themselves, and so do the held ones of each engine: only those are in the same jobs for sure.
-    /// The price: when a held engine starts again, its new agents have a limit of their own beside that of the old ones, until those end.
-    /// Nobody can tell whether the new engine is in the same jobs as the old one, and a chat that ends with a stranger is worse than too much memory.
-    pub fn job(&self, held: bool) -> String { if held { format!("{}-{}", self.name, self.engine) } else { self.name.clone() } }
+/// The PC's memory in bytes; 0: not known.
+pub(crate) fn all_memory() -> u64 {
+    let mut m = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+    if unsafe { GlobalMemoryStatusEx(&mut m) } == 0 { 0 } else { m.ullTotalPhys }
 }
 
-/// Three quarters of the PC's memory, and at least 4 GB.
-pub fn usual_memory() -> u64 {
-    let mut m = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
-    let all = if unsafe { GlobalMemoryStatusEx(&mut m) } == 0 { 0 } else { m.ullTotalPhys };
-    (all / 4 * 3).max(4 << 30)
+/// Before anything else, and for the agent too, which inherits it.
+pub(crate) fn settle() {
+    // Windows would show a message when an agent crashes.
+    unsafe { SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX) };
+    // Whoever started us may have switched Ctrl+C off. The agent couldn't stop what it runs that way.
+    unsafe { SetConsoleCtrlHandler(None, 0) };
 }
 
 /// The job that holds the agent of this run and all it starts. An engine of another version looks for it, so this never changes.
@@ -125,6 +115,9 @@ impl Jobs {
     }
 
     pub fn end_all(&self) { unsafe { TerminateJobObject(self.own.0, 1) }; }
+
+    /// After the agent has ended: what it started and left behind goes too. Its code.
+    pub fn over(&self, agent: &Agent) -> Option<i32> { self.end_all(); agent.code() }
 }
 
 fn in_a_job() -> bool {
@@ -144,32 +137,3 @@ pub fn hold_all_for_a_test() {
 }
 
 pub(crate) fn ok(answer: i32) -> io::Result<()> { if answer == 0 { Err(io::Error::last_os_error()) } else { Ok(()) } }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Else a chat could come into the jobs of an engine that ended long ago, and end with them.
-    #[test]
-    fn a_held_engine_shares_with_no_other() {
-        let t = Together::new("x".as_ref(), 1);
-        assert_eq!(t, Together::new("x".as_ref(), 1), "all its keepers are told the same");
-        let (pid, time) = t.engine.split_once('-').unwrap();
-        assert_eq!(pid.parse(), Ok(std::process::id()));
-        assert!(time.parse::<u64>().unwrap() > 0);
-        let later = Together { engine: format!("{pid}-{time}1"), ..t.clone() };
-        assert!(later.job(true) != t.job(true) && later.job(false) == t.job(false));
-    }
-
-    #[test]
-    fn one_name_per_folder() {
-        let dir = tempfile::tempdir().unwrap();
-        let name = |p: &str| Together::new(p.as_ref(), 1).name;
-        let path = dir.path().to_str().unwrap();
-        assert_eq!(name(path), name(&path.to_uppercase()));
-        assert_eq!(name(path), name(&format!("{path}\\.\\")));
-        assert_ne!(name(path), name(&format!("{path}\\other")));
-        // Never changes: an engine of another version must find the job of the one before.
-        assert_eq!(name(r"no:such\Folder"), "loaf-agents-44cf37cccf04d401");
-    }
-}

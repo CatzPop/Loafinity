@@ -522,6 +522,7 @@ dependencies = [
 name = "loaf-keeper"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "loaf-core",
  "loaf-pipe",
  "serde",

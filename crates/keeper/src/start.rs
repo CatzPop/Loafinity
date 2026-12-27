@@ -1,25 +1,23 @@
 //! For the engine: starting a keeper so that it lives on without the engine.
 
-use crate::job::Together;
-use std::{fs, hash::Hasher, io, mem::{size_of, zeroed}, os::windows::ffi::OsStrExt, path::{Path, PathBuf, absolute}, ptr::{null, null_mut}};
-use windows_sys::Win32::{
-    Foundation::{CloseHandle, ERROR_ACCESS_DENIED},
-    System::{JobObjects::IsProcessInJob, Threading::{CREATE_BREAKAWAY_FROM_JOB, CreateProcessW, DETACHED_PROCESS, PROCESS_INFORMATION, STARTUPINFOW}},
-};
+use crate::{launch::launch, spawn::may_run, together::Together};
+use loaf_core::keeper::KeeperSpec;
+use std::{env::consts::EXE_SUFFIX, fs::{self, DirBuilder, OpenOptions}, hash::Hasher, io::{self, Write}, path::{Path, PathBuf, absolute}};
 
-/// Puts a copy of the keeper's program in `folder`, once per version, and gives its path. A running keeper keeps its file locked, so
-/// it runs from the copy and the app itself can be replaced. Copies of other versions go, unless a keeper still runs from them.
+/// Puts a copy of the keeper's program in `folder`, once per version, and gives its path. On Windows a running keeper keeps its file
+/// locked, so it runs from the copy and the app itself can be replaced. Copies of other versions go; on Windows not those a keeper still runs from.
+/// Elsewhere that one runs on without its file.
 pub fn place(folder: &Path, program: &Path) -> io::Result<PathBuf> {
     let bytes = fs::read(program)?;
     let mut hash = std::hash::DefaultHasher::new();
     hash.write(&bytes);
-    let name = format!("loaf-keeper-{:016x}.exe", hash.finish());
+    let name = format!("loaf-keeper-{:016x}{EXE_SUFFIX}", hash.finish());
     let copy = folder.join(&name);
-    fs::create_dir_all(folder)?;
-    if fs::read(&copy).ok().as_ref() != Some(&bytes) {
+    make_folder(folder)?;
+    if fs::read(&copy).ok().as_ref() != Some(&bytes) || !may_run(&copy) {
         // First under another name, so a half copy is never started.
         let half = folder.join(format!("{name}.{}.tmp", std::process::id()));
-        fs::write(&half, &bytes).and_then(|()| fs::rename(&half, &copy)).inspect_err(|_| { fs::remove_file(&half).ok(); })?;
+        write_new(&half, &bytes, 0o700).and_then(|()| fs::rename(&half, &copy)).inspect_err(|_| { fs::remove_file(&half).ok(); })?;
     }
     for e in fs::read_dir(folder)?.flatten() {
         let other = e.file_name();
@@ -31,7 +29,7 @@ pub fn place(folder: &Path, program: &Path) -> io::Result<PathBuf> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Started {
     pub pid: u32,
-    /// `false`: whatever started the engine may take the keeper down with it, and Windows doesn't let us prevent it.
+    /// `false`: whatever started the engine may take the keeper down with it, and the system doesn't let us prevent it.
     pub free: bool,
 }
 
@@ -40,51 +38,37 @@ pub struct Started {
 pub struct Program { pub path: PathBuf, pub together: Option<Together> }
 impl Program {
     /// As [`start`] does.
-    pub fn start(&self, spec: &Path) -> io::Result<Started> { start_with(&self.path, spec, self.together.as_ref()) }
+    pub fn start(&self, spec: &Path) -> io::Result<Started> { launch(&absolute(&self.path)?, &absolute(spec)?, self.together.as_ref()) }
 }
 
 /// Starts a keeper with a [`loaf_core::keeper::KeeperSpec`] in a file. The keeper deletes the file once it has read it, because it can hold keys.
 ///
 /// Then connect to its pipe. When nobody answers there and there is no log either, [`why_not_started`] tells more.
-pub fn start(program: &Path, spec: &Path) -> io::Result<Started> { start_with(program, spec, None) }
+pub fn start(program: &Path, spec: &Path) -> io::Result<Started> { launch(&absolute(program)?, &absolute(spec)?, None) }
 
-fn start_with(program: &Path, spec: &Path, together: Option<&Together>) -> io::Result<Started> {
-    let (program, spec) = (absolute(program)?, absolute(spec)?);
-    // In a job (of a terminal, or of a program that started the engine) it would end with that job. Not every job lets it go.
-    match launch(&program, &spec, together, CREATE_BREAKAWAY_FROM_JOB) {
-        Err(e) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => launch(&program, &spec, together, 0),
-        r => r,
-    }
+/// Writes the file for [`start`] so that no other user can read it at any time.
+pub fn write_spec(file: &Path, spec: &KeeperSpec) -> io::Result<()> { write_new(file, &serde_json::to_vec(spec)?, 0o600) }
+
+/// In place of what is there. `mode`: who may do what with it on Mac and Linux, from its first instant; on Windows the folder decides.
+pub(crate) fn write_new(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
+    match fs::remove_file(path) { Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e), _ => {} }
+    with_mode(OpenOptions::new().write(true).create_new(true), mode).open(path)?.write_all(bytes)
 }
 
-/// Not with Rust's own `Command`: that one hands down every handle that can be inherited. The keeper would then keep, for example, the
-/// pipe of `loaf | more` open for as long as the chat lives.
-fn launch(program: &Path, spec: &Path, together: Option<&Together>, more: u32) -> io::Result<Started> {
-    let wide = |s: &std::ffi::OsStr| s.encode_wide().chain([0]).collect::<Vec<u16>>();
-    // No path holds a `"`, and neither ends in a `\`.
-    let mut line = std::ffi::OsString::from("\"");
-    line.push(program);
-    line.push("\" \"");
-    line.push(spec);
-    line.push("\"");
-    // Without a space or a `"` in the name.
-    if let Some(t) = together { line.push(format!(" {} {} {}", t.name, t.memory, t.engine)); }
-    let mut line = wide(&line);
-    // Not in a folder of the user, or that one couldn't be deleted.
-    let home = program.parent().map(|p| wide(p.as_os_str()));
-    unsafe {
-        let start = STARTUPINFOW { cb: size_of::<STARTUPINFOW>() as u32, ..zeroed() };
-        let mut p: PROCESS_INFORMATION = zeroed();
-        // Detached: without a console, so none can flash up and closing a terminal doesn't reach it.
-        let done = CreateProcessW(wide(program.as_os_str()).as_ptr(), line.as_mut_ptr(), null(), null(), 0, DETACHED_PROCESS | more, null(), home.as_ref().map_or(null(), |h| h.as_ptr()), &start, &mut p);
-        if done == 0 { return Err(io::Error::last_os_error()); }
-        // Jobs can lie within jobs, and it only leaves those that allow it.
-        let mut in_job = 0;
-        let known = IsProcessInJob(p.hProcess, null_mut(), &mut in_job) != 0;
-        CloseHandle(p.hThread);
-        CloseHandle(p.hProcess);
-        Ok(Started { pid: p.dwProcessId, free: known && in_job == 0 })
-    }
+pub(crate) fn with_mode(o: &mut OpenOptions, mode: u32) -> &mut OpenOptions {
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(o, mode);
+    #[cfg(windows)]
+    let _ = mode;
+    o
+}
+
+/// Those it makes are closed to other users.
+pub(crate) fn make_folder(path: &Path) -> io::Result<()> {
+    let mut b = DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+    b.recursive(true).create(path)
 }
 
 pub(crate) fn failed_file(spec: &Path) -> PathBuf { spec.with_extension("failed") }
@@ -109,5 +93,27 @@ mod tests {
         let two = place(&bin, &exe).unwrap();
         assert!(two != one && !one.exists());
         assert_eq!(fs::read_dir(&bin).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_may_run_and_the_rest_is_for_this_user_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let (exe, bin, spec) = (dir.path().join("k"), dir.path().join("bin"), dir.path().join("spec"));
+        fs::write(&exe, "one").unwrap();
+        let copy = place(&bin, &exe).unwrap();
+        assert_eq!((mode(&bin), mode(&copy)), (0o700, 0o700));
+        fs::set_permissions(&copy, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(mode(&place(&bin, &exe).unwrap()), 0o700, "one that may not run is made again");
+        // Also over one that others could read.
+        fs::write(&spec, "").unwrap();
+        fs::set_permissions(&spec, fs::Permissions::from_mode(0o644)).unwrap();
+        let s = KeeperSpec { run: loaf_core::ids::RunId::new(), chat: loaf_core::ids::ChatId::new(), launch: Default::default(), log: dir.path().join("logs").join("log"), pipe: "none".into() };
+        write_spec(&spec, &s).unwrap();
+        assert_eq!((mode(&spec), serde_json::from_slice::<KeeperSpec>(&fs::read(&spec).unwrap()).unwrap()), (0o600, s.clone()));
+        crate::log::Log::create(&s.log).unwrap();
+        assert_eq!((mode(&s.log), mode(s.log.parent().unwrap())), (0o600, 0o700));
     }
 }

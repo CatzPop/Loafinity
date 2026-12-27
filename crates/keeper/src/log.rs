@@ -1,5 +1,6 @@
 //! The log of one run: one [`Record`] per line, counted from 1 without gaps.
 
+use crate::start::{make_folder, with_mode};
 use loaf_core::{Millis, keeper::{Record, Said}};
 use serde::Serialize;
 use std::{fs::{File, OpenOptions}, io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write}, path::Path, sync::{Arc, atomic::{AtomicU64, Ordering::SeqCst}}, time::{SystemTime, UNIX_EPOCH}};
@@ -23,8 +24,8 @@ pub(crate) struct Log {
 impl Log {
     /// Fails when the file is there already: a log belongs to one run and is never written over.
     pub fn create(path: &Path) -> io::Result<Self> {
-        if let Some(folder) = path.parent() { std::fs::create_dir_all(folder)?; }
-        let file = OpenOptions::new().write(true).create_new(true).open(path)?;
+        if let Some(folder) = path.parent() { make_folder(folder)?; }
+        let file = with_mode(OpenOptions::new().write(true).create_new(true), 0o600).open(path)?;
         Ok(Self { file, len: Arc::default(), last: 0, marks: vec![], torn: false, #[cfg(test)] fail_after: None })
     }
 

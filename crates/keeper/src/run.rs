@@ -2,7 +2,7 @@
 //!
 //! An engine is served from the log file, never from memory: so a slow engine costs nothing, and what it gets is written down for sure.
 
-use crate::{job::{Jobs, Together}, log::{Log, Reader}, spawn::{Agent, Program, is_script}, start::failed_file};
+use crate::{job::{Jobs, settle}, log::{Log, Reader}, spawn::{Agent, Program, find_in, is_path}, start::{failed_file, write_new}, together::Together};
 use loaf_core::{ids::LineId, keeper::*};
 use loaf_pipe::{Listener, ReadError};
 use std::{
@@ -10,7 +10,6 @@ use std::{
     sync::{Arc, Mutex, MutexGuard, atomic::{AtomicUsize, Ordering::SeqCst}, mpsc}, thread, time::{Duration, Instant},
 };
 use tokio::sync::{mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel}, watch};
-use windows_sys::Win32::System::{Console::SetConsoleCtrlHandler, Diagnostics::Debug::{SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SetErrorMode}};
 
 /// The first word of an engine must come within this time.
 const HELLO_WITHIN: Duration = Duration::from_secs(5);
@@ -54,10 +53,7 @@ struct State {
 
 /// Returns when the agent has ended and nobody needs this keeper any more. `together`: what its agent shares with those of other keepers.
 pub fn run(spec: &Path, together: Option<&Together>) -> io::Result<()> {
-    // Windows would show a message when an agent crashes. The agent inherits this.
-    unsafe { SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX) };
-    // Whoever started us may have switched Ctrl+C off. The agent would inherit that too, and couldn't stop what it runs that way.
-    unsafe { SetConsoleCtrlHandler(None, 0) };
+    settle();
     let text = std::fs::read(spec)?;
     std::fs::remove_file(spec).ok();
     let begin = || {
@@ -69,7 +65,7 @@ pub fn run(spec: &Path, together: Option<&Together>) -> io::Result<()> {
         let jobs = Jobs::new(s.run, together)?;
         Ok::<_, io::Error>((s, runtime, listener, log, jobs))
     };
-    let (s, runtime, listener, log, jobs) = begin().inspect_err(|e| { std::fs::write(failed_file(spec), e.to_string()).ok(); })?;
+    let (s, runtime, listener, log, jobs) = begin().inspect_err(|e| { write_new(&failed_file(spec), e.to_string().as_bytes(), 0o600).ok(); })?;
     let k = Keeper::new(s, log, jobs);
     // Beside it: with a full disk the first record has to wait, and an engine must get an answer all the same.
     let k1 = k.clone();
@@ -81,15 +77,12 @@ pub fn run(spec: &Path, together: Option<&Together>) -> io::Result<()> {
 fn start_agent(k: &Arc<Keeper>) {
     let could_not = |reason: String| { k.state().running = false; k.write(Said::CouldNotStart { reason }); };
     let l = &k.spec.launch;
-    let program = match find(&l.program, l.env.0.iter().find(|(n, _)| n.eq_ignore_ascii_case("path")).map(|(_, v)| v.into()).or_else(|| env::var_os("PATH"))) {
+    let program = match find(&l.program, l.env.0.iter().find(|(n, _)| is_path(n)).map(|(_, v)| v.into()).or_else(|| env::var_os("PATH"))) {
         Some(p) => p,
         None => return could_not(format!("there is no program {}", l.program.display())),
     };
     if !l.cwd.is_dir() { return could_not(format!("there is no folder {}", l.cwd.display())); }
-    let mut env = l.env.0.clone();
-    // A `.cmd` starts others by their bare names, and Windows would look for those in the project folder first.
-    if is_script(&program) { env.entry("NoDefaultCurrentDirectoryInExePath".into()).or_insert_with(|| "1".into()); }
-    let (agent, (mut stdin, stdout, stderr)) = match k.jobs.start(&Program { file: &program, args: &l.args, env, cwd: &l.cwd }) { Ok(a) => a, Err(e) => return could_not(k.jobs.why_not(&e)) };
+    let (agent, (mut stdin, stdout, stderr)) = match k.jobs.start(&Program { file: &program, args: &l.args, env: &l.env.0, cwd: &l.cwd }) { Ok(a) => a, Err(e) => return could_not(k.jobs.why_not(&e)) };
     let (tx, rx) = mpsc::channel::<String>();
     // In one step: whoever has read this record can send.
     k.write_and(Said::Started { pid: agent.pid }, |s| if !s.asked_to_end { s.to_agent = Some(tx) });
@@ -111,13 +104,12 @@ fn start_agent(k: &Arc<Keeper>) {
 
 /// Where the program is. A bare name is looked up like in a terminal, but never in the project folder: a project may not decide what runs.
 fn find(program: &Path, path: Option<OsString>) -> Option<PathBuf> {
-    let folders = match program.components().count() {
+    let folders: Vec<_> = match program.components().count() {
         1 if !program.has_root() => env::split_paths(&path?).filter(|f| f.is_absolute()).collect(),
         _ if program.is_absolute() => vec![PathBuf::new()],
         _ => return None,
     };
-    let endings: &[&str] = if program.extension().is_some_and(|e| ["exe", "com", "cmd", "bat"].iter().any(|k| e.eq_ignore_ascii_case(k))) { &[""] } else { &[".exe", ".com", ".cmd", ".bat"] };
-    folders.iter().flat_map(|f| endings.iter().map(move |e| { let mut p = f.join(program).into_os_string(); p.push(e); PathBuf::from(p) })).find(|p| p.is_file())
+    find_in(&folders, program)
 }
 
 /// Reads lines to the end. A line gets no longer than `max` as JSON text; `true` says that something was cut off.
@@ -202,14 +194,14 @@ impl Keeper {
     }
 
     fn see_it_end(&self, agent: &Agent, all_read: mpsc::Receiver<()>) {
-        let code = agent.wait();
+        agent.wait();
         let asked = {
             let mut s = self.state();
             (s.running, s.to_agent) = (false, None);
             s.asked_to_end
         };
         // What it started and left behind goes too; it would keep the output open as well.
-        self.jobs.end_all();
+        let code = self.jobs.over(agent);
         // Not given up while something waits for a full disk, nor right after that: more may come behind it.
         let mut full = false;
         while let Err(mpsc::RecvTimeoutError::Timeout) = all_read.recv_timeout(LAST_OUTPUT) {
@@ -354,7 +346,7 @@ mod tests {
     async fn a_full_disk_makes_everything_wait_and_loses_nothing() {
         let dir = tempfile::tempdir().unwrap();
         // Gives back what it gets.
-        let launch = Launch { program: "findstr".into(), args: vec!["^".into()], cwd: dir.path().into(), ..Default::default() };
+        let launch = Launch { program: if cfg!(windows) { "findstr" } else { "cat" }.into(), args: if cfg!(windows) { vec!["^".into()] } else { vec![] }, cwd: dir.path().into(), ..Default::default() };
         let spec = KeeperSpec { run: RunId::new(), chat: ChatId::new(), launch, log: dir.path().join("log"), pipe: format!("loaf-test-{}", uuid::Uuid::new_v4()) };
         let listener = Listener::bind(&spec.pipe).unwrap();
         let jobs = Jobs::new(spec.run, None).unwrap();
@@ -416,6 +408,26 @@ mod tests {
         assert_eq!(lines("y".repeat(98).as_bytes(), 100), [("y".repeat(98), false)]);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_program_is_never_taken_from_the_project() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (first, second) = (dir.path().join("a"), dir.path().join("b"));
+        for (f, mode) in [(&first, 0o644), (&second, 0o755)] {
+            std::fs::create_dir(f).unwrap();
+            std::fs::write(f.join("tool"), "").unwrap();
+            std::fs::set_permissions(f.join("tool"), std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+        std::fs::create_dir(first.join("folder")).unwrap();
+        let path = || Some(env::join_paths(["".into(), ".".into(), first.clone(), second.clone()]).unwrap());
+        assert_eq!(find("tool".as_ref(), path()), Some(second.join("tool")), "the first one may not be run");
+        assert_eq!(find(&second.join("tool"), None), Some(second.join("tool")));
+        assert_eq!(find(&first.join("tool"), None), None);
+        for p in ["other", "./Cargo.toml", "src/main.rs", "folder", "..", "", "Tool.exe"] { assert_eq!(find(p.as_ref(), path()), None, "{p}"); }
+    }
+
+    #[cfg(windows)]
     #[test]
     fn a_program_is_never_taken_from_the_project() {
         let dir = tempfile::tempdir().unwrap();
