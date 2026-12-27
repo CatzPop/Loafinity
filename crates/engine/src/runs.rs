@@ -53,12 +53,16 @@ pub(crate) struct Run {
     on_way: HashSet<MessageId>,
     /// After a restart: what was sent, but maybe never got to the keeper. `None`: not looked up yet.
     again: Option<VecDeque<MessageId>>,
-    /// With the line that does it, once it could be made.
-    stops: Vec<(CommandId, Option<LineId>)>,
+    /// A `Stop` or a `Set`, with the line that does it once it could be made.
+    orders: Vec<(CommandId, ToAgent, Option<LineId>)>,
     /// These commands closed it.
     pub closing: Vec<CommandId>,
-    /// Stops the agent has.
-    stopped: Vec<CommandId>,
+    /// These want its chat deleted, once it has ended.
+    pub deleting: Vec<CommandId>,
+    /// It is being ended because it can't take these while it runs. The next message starts one that has them.
+    restarting: Vec<(CommandId, Setting)>,
+    /// What came of orders: the agent has them, or can't take them.
+    had: Vec<(CommandId, Result<Reply, Problem>)>,
     records: Vec<FromRecord>,
     /// Events without a record, behind those of the records.
     extra: Vec<EventBody>,
@@ -93,14 +97,14 @@ impl Run {
         let start = Start { program, spec: KeeperSpec { run: spec.run, chat, launch: plugin.launch(), log, pipe }, file, fresh: saved == 0 };
         Self {
             chat, agent, talk, spec, start, plugin, link: 0, to: None, goal: None, open: false, lost: 0, at: 0, saved, shown: saved, ready: Readiness::No, was_ready: false, given_up: false, undelivered: vec![], passed_on: HashSet::new(), message_out: None, on_way: HashSet::new(),
-            again: None, stops: vec![], closing: vec![], stopped: vec![], records: vec![], extra: vec![], order: vec![], unfinished: vec![], tools: HashSet::new(), ended: false, abilities: None, stir: false, timer: false,
+            again: None, orders: vec![], closing: vec![], deleting: vec![], restarting: vec![], had: vec![], records: vec![], extra: vec![], order: vec![], unfinished: vec![], tools: HashSet::new(), ended: false, abilities: None, stir: false, timer: false,
         }
     }
 
     /// The same run from the start of its log, because something of it couldn't be saved. `saved`: up to there it is.
     fn anew(self, saved: u64) -> Self {
         let new = Self::new(self.chat, (self.agent, self.talk), self.spec, self.start.spec.log, self.start.spec.pipe, self.start.program, saved);
-        Self { shown: self.shown.max(saved), undelivered: self.undelivered, stops: self.stops.into_iter().map(|(c, _)| (c, None)).collect(), closing: self.closing, stopped: self.stopped, given_up: self.given_up, ..new }
+        Self { shown: self.shown.max(saved), undelivered: self.undelivered, orders: self.orders.into_iter().map(|(c, o, _)| (c, o, None)).collect(), closing: self.closing, deleting: self.deleting, restarting: self.restarting, had: self.had, given_up: self.given_up, ..new }
     }
 
     /// The plug-in isn't yet where the screens are, so what is being written now isn't known.
@@ -113,7 +117,7 @@ impl Run {
             Says::Up(to) => {
                 (self.goal, self.open) = (None, false);
                 self.to = Some(to);
-                if !self.closing.is_empty() || self.given_up { self.end(); }
+                if self.ending() || self.given_up { self.end(); }
             }
             Says::Down => { self.lost += 1; return Next::Connect; }
             Says::Gone(why) => self.gone(why),
@@ -155,8 +159,8 @@ impl Run {
     /// The keeper has this line.
     fn arrived(&mut self, id: &LineId) {
         self.undelivered.retain(|l| l.id != *id);
-        let stopped = &mut self.stopped;
-        self.stops.retain(|(c, line)| { let has = line.as_ref() == Some(id); if has { stopped.push(*c); } !has });
+        let had = &mut self.had;
+        self.orders.retain(|(c, _, line)| { let has = line.as_ref() == Some(id); if has { had.push((*c, Ok(Reply::Ok))); } !has });
     }
 
     fn record(&mut self, r: Record) {
@@ -248,15 +252,31 @@ impl Run {
         if saved { self.saved = self.saved.max(self.at); }
     }
 
-    pub fn stopped(&mut self) -> Vec<CommandId> { std::mem::take(&mut self.stopped) }
-    /// Every command that waits for something of this run.
-    pub fn commands(&self) -> Vec<CommandId> { self.closing.iter().chain(&self.stopped).chain(self.stops.iter().map(|s| &s.0)).copied().collect() }
-
-    pub fn stop(&mut self, command: CommandId) { self.stops.push((command, None)); self.stir = true; }
-    pub fn close(&mut self, command: CommandId) {
-        if self.closing.is_empty() { self.end(); }
-        self.closing.push(command);
+    pub fn had(&mut self) -> Vec<(CommandId, Result<Reply, Problem>)> { std::mem::take(&mut self.had) }
+    /// What its end answers. A `deleting` one isn't among them: it waits for more than that.
+    pub fn answers(&self) -> Vec<(CommandId, Result<Reply, Problem>)> {
+        let done = self.closing.iter().chain(self.orders.iter().map(|o| &o.0)).chain(self.restarting.iter().map(|r| &r.0));
+        done.map(|c| (*c, Ok(Reply::Ok))).chain(self.had.iter().cloned()).collect()
     }
+    /// Settings that never got to it, for the next one.
+    pub fn left_over(&self) -> Vec<EventBody> {
+        let orders = self.orders.iter().filter_map(|o| match &o.1 { ToAgent::Set { setting, .. } => Some(setting), _ => None });
+        orders.chain(self.restarting.iter().map(|r| &r.1)).map(|s| EventBody::SettingChanged { setting: s.clone() }).collect()
+    }
+
+    /// Somebody asked for its end, so it takes no more messages.
+    pub fn ending(&self) -> bool { !(self.closing.is_empty() && self.deleting.is_empty() && self.restarting.is_empty()) }
+    /// Nothing is on its way to it, as far as this run knows.
+    pub fn idle(&self) -> bool { self.ready == Readiness::ForTurn && self.on_way.is_empty() && self.orders.is_empty() }
+    pub fn needs_new_start(&self, command: CommandId, setting: &Setting) -> bool {
+        // Before it is ready, "not now" means something else.
+        matches!(setting, Setting::Folders(_)) || self.was_ready && matches!(self.plugin.compose(&ToAgent::Set { command, setting: setting.clone() }), Err(Refused::NotNow(_)))
+    }
+    pub fn order(&mut self, command: CommandId, what: ToAgent) { self.orders.push((command, what, None)); self.stir = true; }
+    pub fn close(&mut self, command: CommandId) { self.end_once(); self.closing.push(command); }
+    pub fn delete(&mut self, command: CommandId) { self.end_once(); self.deleting.push(command); }
+    pub fn restart(&mut self, command: CommandId, setting: Setting) { self.end_once(); self.restarting.push((command, setting)); }
+    fn end_once(&self) { if !self.ending() { self.end(); } }
     /// It is new, so nothing was sent to it before.
     pub fn nothing_sent(mut self) -> Self { self.again = Some(VecDeque::new()); self }
 }
@@ -264,9 +284,26 @@ impl Run {
 /// A line the keeper would refuse for good. Its length counts as JSON text, which is six times as long at most.
 fn too_long(l: &SendLine) -> bool { l.line.len() > MAX_LINE / 6 && serde_json::to_string(&l.line).is_ok_and(|j| j.len() > MAX_LINE) }
 
-fn to_agent(m: &loaf_store::SavedMessage) -> ToAgent {
-    let paths = m.attachments.iter().filter_map(|a| match a { Attachment::Path { path } => Some(path.clone()), Attachment::Image { .. } => None }).collect();
-    ToAgent::Message { message: m.id, text: m.text.clone(), images: vec![], paths, now: false }
+/// The lines for a message. `Err(None)`: not now; `Err(Some(why))`: never.
+fn lines_for(store: &loaf_store::Store, plugin: &dyn Plugin, m: &loaf_store::SavedMessage) -> loaf_store::Result<Result<Vec<SendLine>, Option<String>>> {
+    let (mut images, mut paths) = (vec![], vec![]);
+    for a in &m.attachments {
+        match a {
+            Attachment::Path { path } => paths.push(path.clone()),
+            Attachment::Image { name, .. } => match store.image(name) {
+                Ok(Some(i)) => images.push(i),
+                Ok(None) => return Ok(Err(Some(format!("its picture {name} isn't there any more")))),
+                Err(loaf_store::Error::Unreadable(why)) => return Ok(Err(Some(why))),
+                Err(e) => return Err(e),
+            },
+        }
+    }
+    let pictures = !images.is_empty();
+    Ok(plugin.compose(&ToAgent::Message { message: m.id, text: m.text.clone(), images, paths, now: false }).map_err(|e| match e {
+        Refused::NotNow(_) => None,
+        Refused::CannotDo if pictures => Some("this agent takes no pictures".into()),
+        e => Some(e.to_string()),
+    }))
 }
 
 impl Heart {
@@ -343,7 +380,7 @@ impl Heart {
         let saved = match self.store.run(id) {
             Ok(Some(r)) => r.read_pos,
             Ok(None) => {
-                for c in run.commands() { self.finish(c, Err(Problem::NotThere { what: "chat".into() })); }
+                for c in run.answers().into_iter().map(|a| a.0).chain(run.deleting) { self.finish(c, Err(Problem::NotThere { what: "chat".into() })); }
                 return;
             }
             Err(_) => run.saved,
@@ -351,7 +388,7 @@ impl Heart {
         self.connect(run.anew(saved), AFTER_NOT_SAVED);
     }
 
-    /// Lets out what can go to the agent now: a stop, and else the next message.
+    /// Lets out what can go to the agent now: a stop or a setting, and else the next message.
     pub(crate) fn advance(&mut self, id: RunId) {
         if let Err(e) = self.try_advance(id) {
             tracing::error!(run = %id, "a message has to wait: {e}");
@@ -364,7 +401,7 @@ impl Heart {
             let Some(run) = self.runs.get_mut(&id) else { return Ok(()) };
             run.stir = false;
             let chat = run.chat;
-            if !run.open || !run.closing.is_empty() || run.given_up || run.message_out.is_some() { return Ok(()); }
+            if !run.open || run.ending() || run.given_up || run.message_out.is_some() { return Ok(()); }
             // Before the stops: one may be meant for such a message, and must come behind it.
             if run.again.is_none() {
                 let sent = sent_in(&self.store, chat, id)?;
@@ -373,11 +410,11 @@ impl Heart {
             }
             let mut at_work = false;
             if let Some(m) = run.again.as_ref().and_then(|a| a.front().copied()) {
-                let lines = match self.store.message(m)?.filter(|m| m.state == MessageState::Sent).map(|m| run.plugin.compose(&to_agent(&m))) {
+                let lines = match self.store.message(m)?.filter(|m| m.state == MessageState::Sent).map(|m| lines_for(&self.store, &*run.plugin, &m)).transpose()? {
                     Some(Ok(lines)) => Some(lines),
                     // The agent works on it. Asked again when that changes.
-                    Some(Err(Refused::NotNow(_))) => { at_work = true; None }
-                    Some(Err(e)) => { tracing::error!(run = %id, message = %m, "a message can't be sent again: {e}"); run.on_way.remove(&m); Some(vec![]) }
+                    Some(Err(None)) => { at_work = true; None }
+                    Some(Err(Some(e))) => { tracing::error!(run = %id, message = %m, "a message can't be sent again: {e}"); run.on_way.remove(&m); Some(vec![]) }
                     None => { run.on_way.remove(&m); Some(vec![]) }
                 };
                 if let Some(lines) = lines {
@@ -387,19 +424,23 @@ impl Heart {
                 }
             }
 
-            for i in 0..run.stops.len() {
-                let (command, None) = run.stops[i].clone() else { continue };
-                match run.plugin.compose(&ToAgent::Stop { command }) {
+            for i in 0..run.orders.len() {
+                let (command, what, None) = run.orders[i].clone() else { continue };
+                let setting = matches!(what, ToAgent::Set { .. });
+                if setting && !run.was_ready { continue; }
+                match run.plugin.compose(&what) {
                     Ok(lines) => for l in lines {
                         // It was on its way before a restart.
-                        if run.passed_on.contains(&l.id) { run.stopped.push(command); } else { run.stops[i].1 = Some(l.id.clone()); run.deliver(l); }
+                        if run.passed_on.contains(&l.id) { run.had.push((command, Ok(Reply::Ok))); } else { run.orders[i].2 = Some(l.id.clone()); run.deliver(l); }
                     },
+                    Err(Refused::CannotDo) if setting => run.had.push((command, Err(Problem::CannotDo))),
+                    Err(e) if setting => run.had.push((command, Err(Problem::Failed { text: e.to_string() }))),
                     // Nothing runs any more, which is what was wanted.
-                    Err(e) => { tracing::info!(run = %id, "nothing to stop: {e}"); run.stopped.push(command); }
+                    Err(e) => { tracing::info!(run = %id, "nothing to stop: {e}"); run.had.push((command, Ok(Reply::Ok))); }
                 }
             }
-            let stopped = run.stopped.clone();
-            run.stops.retain(|s| !stopped.contains(&s.0));
+            let had: Vec<_> = run.had.iter().map(|h| h.0).collect();
+            run.orders.retain(|o| !had.contains(&o.0));
             if at_work { return Ok(()); }
 
             let ready = run.ready;
@@ -407,12 +448,12 @@ impl Heart {
             let after = ready == Readiness::ForTurn && run.on_way.is_empty();
             let Some(m) = self.store.messages(MessageState::Waiting)?.into_iter().find(|m| m.chat == chat && (m.when != When::After || after)) else { return Ok(()) };
             let moved = |state| EventBody::MessageMoved { message: m.id, state };
-            let (events, lines) = match run.plugin.compose(&to_agent(&m)) {
+            let (events, lines) = match lines_for(&self.store, &*run.plugin, &m)? {
                 Ok(lines) if !lines.iter().any(too_long) => (vec![moved(MessageState::Sent)], lines),
-                Err(Refused::NotNow(_)) => return Ok(()),
+                Err(None) => return Ok(()),
                 // It would hold up everything behind it for good.
                 no => {
-                    let why = no.err().map_or_else(|| "it is too long".into(), |e| e.to_string());
+                    let why = no.err().flatten().unwrap_or_else(|| "it is too long".into());
                     (vec![EventBody::Notice { level: NoticeLevel::Error, text: format!("A message was not sent: {why}") }, moved(MessageState::TakenBack)], vec![])
                 }
             };

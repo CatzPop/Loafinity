@@ -1,8 +1,8 @@
 //! What a screen can ask. The answer to a command that changes something is saved together with the change, so the same id twice does it once.
 
 use crate::{heart::{Heart, now}, runs::{Want, busy}, screens::Seen};
-use loaf_core::{command::*, event::*, ids::*, status::ChatState};
-use loaf_store::{After, NewChat};
+use loaf_core::{command::*, event::*, ids::*, keeper::MAX_LINE, plugin::{Abilities, ImageData, ToAgent}, status::ChatState};
+use loaf_store::{After, NewChat, Writer};
 use std::{path::PathBuf, time::Duration};
 
 /// A longer first line is cut to be a title.
@@ -15,15 +15,16 @@ fn title(text: &str) -> Option<EventBody> {
     Some(EventBody::TitleChanged { title, by: TitleBy::FirstMessage })
 }
 
-/// Refused before anything is saved.
-fn can_send(attachments: &[Attachment], when: When) -> Result<(), Problem> {
-    if attachments.iter().any(|a| matches!(a, Attachment::Image { .. })) || when == When::Now { return Err(failed("the engine can't do this yet")); }
-    Ok(())
+/// A name the user typed.
+fn name(typed: &str) -> Result<String, Problem> {
+    let name = typed.split_whitespace().collect::<Vec<_>>().join(" ");
+    if name.is_empty() { Err(failed("the name is empty")) } else { Ok(name.chars().take(TITLE).collect()) }
 }
+const UNREACHABLE: &str = "the agent of this chat can't be reached; the engine's log says why";
 
 impl Heart {
     pub(crate) fn command(&mut self, screen: u64, id: CommandId, command: Command, folder_there: bool) {
-        if matches!(command, Command::Start { .. } | Command::Send { .. } | Command::Stop { .. } | Command::Close { .. }) {
+        if !matches!(command, Command::List | Command::History { .. } | Command::Search { .. } | Command::Usage { .. } | Command::Agents | Command::Watch { .. } | Command::Unwatch { .. }) {
             // Asked again after a lost connection, and still being done.
             if let Some(who) = self.asking.get_mut(&id) { who.push(screen); return; }
             match self.store.command_answer(id) {
@@ -39,8 +40,22 @@ impl Heart {
                 self.start(id, Want { chat: ChatId::new(), agent, folder, resume: None, model, effort, permissions, folders }, message)
             }
             Command::Send { chat, text, attachments, when } => self.send(id, chat, text, attachments, when),
-            Command::Stop { chat } => match self.stop(id, chat) { Ok(true) => Ok(Reply::Ok), Ok(false) => { self.asking.insert(id, vec![screen]); return } Err(e) => Err(e) },
-            Command::Close { chat } => match self.close(id, chat) { Ok(true) => Ok(Reply::Ok), Ok(false) => { self.asking.insert(id, vec![screen]); return } Err(e) => Err(e) },
+            command @ (Command::Stop { .. } | Command::Close { .. } | Command::Delete { .. } | Command::Set { .. }) => {
+                let done = match command {
+                    Command::Stop { chat } => self.stop(id, chat),
+                    Command::Close { chat } => self.close(id, chat),
+                    Command::Set { chat, setting } => self.set(id, chat, setting),
+                    Command::Delete { chat } => self.delete(id, chat),
+                    _ => return,
+                };
+                match done { Ok(true) => Ok(Reply::Ok), Ok(false) => { self.asking.insert(id, vec![screen]); return } Err(e) => Err(e) }
+            }
+            Command::Rename { chat, title } => self.rename(id, chat, &title),
+            Command::File { chat, area } => self.done(id, |w| w.file_chat(chat, area)).map(|()| { self.line_changed(chat); Reply::Ok }),
+            Command::AddArea { project, name: typed, parent } => self.add_area(id, project, &typed, parent),
+            Command::RenameArea { area, name: typed } => name(&typed).and_then(|n| self.done(id, |w| w.rename_area(area, &n))).and_then(|()| self.tell_areas(|a| a.id == area)),
+            Command::RemoveArea { area } => self.remove_area(id, area),
+            Command::AddImage { image } => self.add_image(id, &image),
             Command::Agents if self.looks_for_the_first_time() => return self.agents_later(screen, id),
             Command::Watch { chat, after_seq } => match self.chat(chat) {
                 Ok(_) => {
@@ -86,8 +101,8 @@ impl Heart {
 
     /// The agent is started with the first message: an empty chat costs nothing.
     fn start(&mut self, id: CommandId, w: Want, message: Option<(String, Vec<Attachment>)>) -> Result<Reply, Problem> {
-        if let Some((_, a)) = &message { can_send(a, When::Soon)?; }
         if self.store.agent(&w.agent)?.is_none() { return Err(Problem::NotThere { what: "agent".into() }); }
+        if let Some((_, a)) = &message { self.can_send(&w.agent, a, When::Soon)?; }
         let (chat, agent, folder, at) = (w.chat, w.agent.clone(), w.folder.clone(), now());
         let new_folder = self.store.project_of(&folder)?.is_none();
         let mut events: Vec<EventBody> = [w.model.clone().map(Setting::Model), w.effort.clone().map(Setting::Effort), (w.permissions != Permissions::default()).then_some(Setting::Permissions(w.permissions)), (!w.folders.is_empty()).then(|| Setting::Folders(w.folders.clone()))]
@@ -115,16 +130,16 @@ impl Heart {
 
     /// Also to a chat whose agent has ended: it is started again.
     fn send(&mut self, id: CommandId, chat: ChatId, text: String, attachments: Vec<Attachment>, when: When) -> Result<Reply, Problem> {
-        can_send(&attachments, when)?;
         let (c, at, message) = (self.chat(chat)?, now(), MessageId::new());
+        self.can_send(&c.line.agent, &attachments, when)?;
         let mut run = None;
         match self.run_of(chat) {
-            Some(r) if !r.closing.is_empty() => return Err(failed("this chat is just being closed")),
+            Some(r) if r.ending() => return Err(failed("the agent of this chat is just being ended; send it again in a moment")),
             // The chat shows why.
             Some(r) if r.given_up => return Err(failed("the agent couldn't begin and is just being ended; send it again in a moment")),
             Some(_) => {}
             // Never a second agent beside one that may still work.
-            None if c.status.running => return Err(failed("the agent of this chat can't be reached; the engine's log says why")),
+            None if c.status.running => return Err(failed(UNREACHABLE)),
             None => {
                 let folder = self.folder_of(c.line.project)?;
                 run = Some(self.new_run(Want { chat, agent: c.line.agent, folder, resume: c.session, model: c.line.model, effort: c.line.effort, permissions: c.line.permissions, folders: c.line.folders })?);
@@ -153,8 +168,8 @@ impl Heart {
         let c = self.chat(chat)?;
         if !busy(&c.status) {
             if self.store.messages(MessageState::Waiting)?.iter().any(|m| m.chat == chat) { return Err(failed("nothing is running yet: the message hasn't gone to the agent")); }
-        } else if let Some(r) = self.run_of(chat) { r.stop(id); return Ok(false); }
-        else if c.status.running { return Err(failed("the agent of this chat can't be reached; the engine's log says why")); }
+        } else if let Some(r) = self.run_of(chat) { r.order(id, ToAgent::Stop { command: id }); return Ok(false); }
+        else if c.status.running { return Err(failed(UNREACHABLE)); }
         self.store.write(|w| w.command_done(id, now(), &Ok(Reply::Ok)))?;
         Ok(true)
     }
@@ -163,10 +178,116 @@ impl Heart {
     fn close(&mut self, id: CommandId, chat: ChatId) -> Result<bool, Problem> {
         let c = self.chat(chat)?;
         if let Some(r) = self.run_of(chat) { r.close(id); return Ok(false); }
-        if c.status.running { return Err(failed("the agent of this chat can't be reached; the engine's log says why")); }
+        if c.status.running { return Err(failed(UNREACHABLE)); }
         let events = if c.line.state == ChatState::Closed { vec![] } else { vec![EventBody::Closed] };
         let events = self.store.write(|w| { let e = w.add_events(chat, now(), events)?; w.command_done(id, now(), &Ok(Reply::Ok))?; Ok(e) })?;
         self.saved(chat, events);
         Ok(true)
     }
+
+    /// `false`: the answer comes when the agent has it. What it makes of it, it says itself: then the chat changes.
+    fn set(&mut self, id: CommandId, chat: ChatId, setting: Setting) -> Result<bool, Problem> {
+        let c = self.chat(chat)?;
+        let l = &c.line;
+        let same = match &setting { Setting::Model(m) => l.model.as_ref() == Some(m), Setting::Effort(e) => l.effort.as_ref() == Some(e), Setting::Permissions(p) => l.permissions == *p, Setting::Folders(f) => l.folders == *f };
+        let Some(r) = self.run_of(chat) else {
+            if c.status.running { return Err(failed(UNREACHABLE)); }
+            let events = if same { vec![] } else { vec![EventBody::SettingChanged { setting }] };
+            return self.add(id, chat, events).map(|()| true);
+        };
+        // One that is being ended leaves it to the next.
+        if r.ending() || r.given_up || !r.needs_new_start(id, &setting) { r.order(id, ToAgent::Set { command: id, setting }); return Ok(false); }
+        if same { return self.add(id, chat, vec![]).map(|()| true); }
+        let idle = r.idle() && !busy(&c.status);
+        if !idle || self.waits(chat)? { return Err(failed("the agent is working, and can take this only between two turns")); }
+        // It would begin again without knowing what was said.
+        if !self.store.agent(&l.agent)?.is_some_and(|a| a.abilities.resume) { return Err(Problem::CannotDo); }
+        if let Some(r) = self.run_of(chat) { r.restart(id, setting); }
+        Ok(false)
+    }
+
+    /// `false`: the answer comes when the agent has ended. Without the chat nobody would know of its keeper any more.
+    fn delete(&mut self, id: CommandId, chat: ChatId) -> Result<bool, Problem> {
+        let c = self.chat(chat)?;
+        if let Some(r) = self.run_of(chat) { r.delete(id); return Ok(false); }
+        if c.status.running { return Err(failed(UNREACHABLE)); }
+        self.remove(chat, &[id]).map(|_| true)
+    }
+    /// The logs hold the whole chat too. They go first: a chat without them can be deleted again, but nobody would find logs without a chat.
+    pub(crate) fn remove(&mut self, chat: ChatId, commands: &[CommandId]) -> Result<Reply, Problem> {
+        for r in self.store.runs(chat)? {
+            for f in [r.log.with_extension("spec"), r.log.with_extension("failed"), r.log] {
+                if let Err(e) = std::fs::remove_file(&f) && e.kind() != std::io::ErrorKind::NotFound { return Err(Problem::Failed { text: format!("{} can't be removed: {e}", f.display()) }); }
+            }
+        }
+        self.store.write(|w| { w.delete_chat(chat)?; for c in commands { w.command_done(*c, now(), &Ok(Reply::Ok))?; } Ok(()) })?;
+        self.forget(chat);
+        Ok(Reply::Ok)
+    }
+
+    fn rename(&mut self, id: CommandId, chat: ChatId, title: &str) -> Result<Reply, Problem> {
+        self.chat(chat)?;
+        self.add(id, chat, vec![EventBody::TitleChanged { title: name(title)?, by: TitleBy::User }]).map(|()| Reply::Ok)
+    }
+
+    /// Saves events of a command that is done with that.
+    fn add(&mut self, id: CommandId, chat: ChatId, events: Vec<EventBody>) -> Result<(), Problem> {
+        let events = self.done(id, |w| w.add_events(chat, now(), events))?;
+        self.saved(chat, events);
+        Ok(())
+    }
+    /// A command that is answered with "ok" when `f` is saved.
+    fn done<T>(&mut self, id: CommandId, f: impl FnOnce(&Writer) -> loaf_store::Result<T>) -> Result<T, Problem> {
+        Ok(self.store.write(|w| { let t = f(w)?; w.command_done(id, now(), &Ok(Reply::Ok))?; Ok(t) })?)
+    }
+    fn waits(&self, chat: ChatId) -> Result<bool, Problem> { Ok(self.store.messages(MessageState::Waiting)?.iter().any(|m| m.chat == chat)) }
+
+    // Areas
+
+    fn add_area(&mut self, id: CommandId, project: ProjectId, typed: &str, parent: Option<AreaId>) -> Result<Reply, Problem> {
+        let name = name(typed)?;
+        let area = self.store.write(|w| { let a = w.add_area(project, &name, parent)?; w.command_done(id, now(), &Ok(Reply::AreaAdded { area: a.id }))?; Ok(a) })?;
+        let reply = Reply::AreaAdded { area: area.id };
+        self.tell_all(&FromEngine::Area { area });
+        Ok(reply)
+    }
+    fn remove_area(&mut self, id: CommandId, area: AreaId) -> Result<Reply, Problem> {
+        let inside: Vec<AreaId> = self.store.areas()?.into_iter().filter(|a| a.parent == Some(area)).map(|a| a.id).collect();
+        let chats: Vec<ChatId> = self.store.chats()?.into_iter().filter(|c| c.area == Some(area)).map(|c| c.id).collect();
+        self.done(id, |w| w.remove_area(area))?;
+        // First what moved out of it, so that no screen has something in an area that is gone.
+        self.tell_areas(|a| inside.contains(&a.id))?;
+        for c in chats { self.line_changed(c); }
+        self.tell_all(&FromEngine::AreaRemoved { area });
+        Ok(Reply::Ok)
+    }
+    fn tell_areas(&mut self, which: impl Fn(&Area) -> bool) -> Result<Reply, Problem> {
+        for area in self.store.areas()?.into_iter().filter(which) { self.tell_all(&FromEngine::Area { area }); }
+        Ok(Reply::Ok)
+    }
+
+    // Pictures
+
+    fn add_image(&mut self, id: CommandId, image: &ImageData) -> Result<Reply, Problem> {
+        // An agent that was given nonsense may refuse every message after it, because it stays in its chat.
+        let (kind, data) = (image.mime.strip_prefix("image/").is_some_and(|k| !k.is_empty()), image.base64.trim_end_matches('='));
+        if !kind || data.is_empty() || !image.base64.len().is_multiple_of(4) || !data.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/') { return Err(failed("this is no picture")); }
+        fits(image.base64.len())?;
+        Ok(self.store.write(|w| { let reply = Reply::Image { name: w.add_image(image, now())? }; w.command_done(id, now(), &Ok(reply.clone()))?; Ok(reply) })?)
+    }
+
+    /// Refused before anything is saved.
+    fn can_send(&self, agent: &AgentId, attachments: &[Attachment], when: When) -> Result<(), Problem> {
+        if when == When::Now { return Err(failed("the engine can't do this yet")); }
+        let names: Vec<_> = attachments.iter().filter_map(|a| match a { Attachment::Image { name, .. } => Some(name), Attachment::Path { .. } => None }).collect();
+        if names.is_empty() { return Ok(()); }
+        // One that never ran has told nothing yet: then its plug-in decides when the message goes out.
+        if self.store.agent(agent)?.is_some_and(|a| a.abilities != Abilities::default() && !a.abilities.images) { return Err(Problem::CannotDo); }
+        let mut size = 0;
+        for name in names { size += self.store.image(name)?.ok_or_else(|| Problem::NotThere { what: "picture".into() })?.base64.len(); }
+        fits(size)
+    }
 }
+
+/// All pictures of a message travel in one line to its agent.
+fn fits(size: usize) -> Result<(), Problem> { if size > MAX_LINE - (1 << 20) { Err(failed("too big: the pictures of a message can be 35 MB together")) } else { Ok(()) } }

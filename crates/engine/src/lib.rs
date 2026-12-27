@@ -4,7 +4,7 @@
 //! - `commands`: what a screen can ask. `runs`: an agent at work, and what goes to it. Both are parts of the heart.
 //! - `screens` and `link`: the lines to screens and to a keeper. They decide nothing.
 //!
-//! Not there yet, and refused: pictures, areas, `rename`, `set`, `delete` (board step 20), answers, `take_back`, `settle`, `resume`, "send now" (15),
+//! Not there yet, and refused: answers, `take_back`, `settle`, `resume`, "send now" (15),
 //! `add_agent`, `trust_folder` (11). A message that was sent to an agent that died stays `Sent` (15).
 //!
 //! How nothing is to be lost when the engine dies:
@@ -13,6 +13,7 @@
 //!   dropped, except its own lines for the agent: the keeper ignores those it had.
 //! - A message is saved as `Sent` before it goes to the keeper. After a restart what is still `Sent` is handed over again, with the same line id.
 //! - `Stop` and `Set` are answered when the keeper has them, `Close` and `Delete` when the agent has ended. A screen that got no answer asks again.
+//! - A setting an agent can't take while it runs ends it between two turns, and the next message starts it again with that.
 
 mod commands;
 mod heart;

@@ -134,7 +134,7 @@ impl Heart {
         for id in self.runs.keys().copied().collect::<Vec<_>>() {
             self.save(id);
             if self.runs.get(&id).is_some_and(|r| r.stir) { self.advance(id); }
-            for c in self.runs.get_mut(&id).map(Run::stopped).unwrap_or_default() { self.finish(c, Ok(Reply::Ok)); }
+            for (c, result) in self.runs.get_mut(&id).map(Run::had).unwrap_or_default() { self.finish(c, result); }
         }
     }
 
@@ -143,7 +143,7 @@ impl Heart {
         let (chat, agent, ended, closed) = (run.chat, run.agent.clone(), run.ended, run.ended && !run.closing.is_empty());
         let (new, abilities) = (run.unsaved(), run.abilities.take());
         // Its end is what those wait for.
-        let commands = if ended { run.commands() } else { vec![] };
+        let (answers, left_over) = if ended { (run.answers(), run.left_over()) } else { (vec![], vec![]) };
         let limits = new.records.iter().flat_map(|r| &r.events).any(|e| matches!(e, EventBody::LimitsSeen { .. }));
         let mut events = vec![];
         let to_save = !new.records.is_empty() || !new.extra.is_empty();
@@ -152,8 +152,9 @@ impl Heart {
                 let mut events = w.add_records(id, new.records)?;
                 let at = now();
                 events.extend(w.add_events(chat, at, new.extra)?);
+                events.extend(w.add_events(chat, at, left_over)?);
                 if closed { events.extend(w.add_events(chat, at, vec![EventBody::Closed])?); }
-                for c in &commands { w.command_done(*c, at, &Ok(Reply::Ok))?; }
+                for (c, result) in &answers { w.command_done(*c, at, result)?; }
                 Ok(events)
             });
             events = match saved { Ok(e) => e, Err(e) => return self.not_saved(id, &e) };
@@ -173,8 +174,12 @@ impl Heart {
         if !behind { for screen in self.screens.iter().filter(|(_, s)| matches!(s.watching.get(&chat), Some(Seen::Events))).map(|(id, _)| *id).collect::<Vec<_>>() { self.unfinished(screen, chat); } }
         if let Some(new) = abilities { self.can_do(&agent, &new); } else if limits { self.agent_changed(&agent); }
         if ended {
-            self.runs.remove(&id);
-            for c in commands { self.answer(c, Ok(Reply::Ok)); }
+            let deleting = self.runs.remove(&id).map(|r| r.deleting).unwrap_or_default();
+            for (c, result) in answers { self.answer(c, result); }
+            if !deleting.is_empty() {
+                let result = self.remove(chat, &deleting);
+                for c in deleting { self.answer(c, result.clone()); }
+            }
         }
     }
 
@@ -203,6 +208,13 @@ impl Heart {
             Ok(None) => {}
             Err(e) => tracing::error!(%chat, "the chat can't be read: {e}"),
         }
+    }
+
+    /// The chat is gone.
+    pub(crate) fn forget(&mut self, chat: ChatId) {
+        self.lines.remove(&chat);
+        for s in self.screens.values_mut() { s.watching.remove(&chat); }
+        self.tell_all(&FromEngine::ChatDeleted { chat });
     }
 
     pub(crate) fn tell(&mut self, screen: u64, m: FromEngine) { if self.screens.get(&screen).is_some_and(|s| !s.tell(m)) { self.screens.remove(&screen); } }

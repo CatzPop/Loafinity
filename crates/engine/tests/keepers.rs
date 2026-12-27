@@ -1,5 +1,4 @@
 //! The engine and somebody who plays the keeper, so that a test decides what it says and when.
-#![allow(dead_code, reason = "not all of `world` is used here")]
 
 mod world;
 

@@ -1,4 +1,5 @@
 //! A folder with an engine, its keepers and fake agents, and `loaf` to talk with it. Costs nothing and shows no window.
+#![allow(dead_code, reason = "no test file uses all of it")]
 
 use loaf_core::{command::*, event::*, ids::*, plugin::{Env, RunSpec}};
 use serde_json::Value;
@@ -7,7 +8,7 @@ use std::{io::{BufRead, BufReader}, os::windows::process::CommandExt, path::{Pat
 const NO_WINDOW: u32 = 0x0800_0000;
 
 /// Built by `cargo test -p loaf-engine`; with `--test` cargo leaves them out, or as they were.
-fn program(name: &str) -> PathBuf {
+pub fn program(name: &str) -> PathBuf {
     let p = Path::new(env!("CARGO_BIN_EXE_loaf-engine")).with_file_name("examples").join(format!("{name}.exe"));
     assert!(p.is_file(), "{} isn't there: run `cargo build -p loaf-engine --examples`", p.display());
     p
@@ -54,8 +55,9 @@ impl World {
     }
     pub fn runs(&self) -> PathBuf { self.dir.path().join("data/runs") }
 
-    pub fn start_engine(&mut self) {
-        let e = Program::new(env!("CARGO_BIN_EXE_loaf-engine")).env("LOAF_DATA", self.dir.path().join("data")).env("LOAF_PIPE", &self.pipe).env("LOAF_KEEPER", program("loaf-keeper"))
+    pub fn start_engine(&mut self) { self.start_engine_with(&program("loaf-keeper")); }
+    pub fn start_engine_with(&mut self, keeper: &Path) {
+        let e = Program::new(env!("CARGO_BIN_EXE_loaf-engine")).env("LOAF_DATA", self.dir.path().join("data")).env("LOAF_PIPE", &self.pipe).env("LOAF_KEEPER", keeper)
             .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).creation_flags(NO_WINDOW).spawn().unwrap();
         self.engine = Some(e);
     }
@@ -128,4 +130,24 @@ pub fn count(all: &[Event], f: impl Fn(&EventBody) -> bool) -> usize { all.iter(
 pub fn wait_for(what: &str, mut f: impl FnMut() -> bool) {
     let end = Instant::now() + Duration::from_secs(30);
     while !f() { assert!(Instant::now() < end, "never: {what}"); std::thread::sleep(Duration::from_millis(50)); }
+}
+
+/// A screen that stays connected, and keeps what it was told.
+pub struct Screen { pub r: loaf_pipe::Reader, w: loaf_pipe::Writer, pub told: Vec<FromEngine> }
+impl Screen {
+    pub async fn new(w: &World, watch: Vec<ChatId>) -> Self {
+        let (r, mut to) = loaf_pipe::connect(w.pipe(), Duration::from_secs(20)).await.unwrap();
+        to.send(&ToEngine::Hello { protocol: PROTOCOL, screen: "test".into(), have_pos: None, watch }).await.unwrap();
+        Self { r, w: to, told: vec![] }
+    }
+    pub async fn ask(&mut self, command: Command) -> Result<Reply, Problem> { self.ask_as(CommandId::new(), command).await }
+    pub async fn ask_as(&mut self, id: CommandId, command: Command) -> Result<Reply, Problem> {
+        self.w.send(&ToEngine::Do { id, command }).await.unwrap();
+        loop {
+            match tokio::time::timeout(Duration::from_secs(30), self.r.next()).await.expect("no answer").unwrap().expect("hung up") {
+                FromEngine::Answer { id: of, result } if of == id => return result,
+                m => self.told.push(m),
+            }
+        }
+    }
 }
