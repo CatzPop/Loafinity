@@ -4,6 +4,8 @@ Corrected 2026-12-26 from the draft in the old app (`F:/Catz Code/docs/rebuild/f
 "Today" means Catz Code, which stays Claude only and stays in use beside this app.
 
 **The aim:** one app, written from scratch in Rust, that can run any AI agent the user wants to use.
+**For whom:** other people too, not only the user (2026-12-26). Nothing may depend on this one PC, and everybody signs in to
+their own agents, in the agent's own sign-in. Rules per agent: `docs/agents.md`.
 
 **How "any agent" works**
 - Every agent connects through a plug-in. The engine, history and window know nothing about one particular agent.
@@ -54,7 +56,7 @@ Asked when the engine is done. Until then the lines below show the suggestion.
 | A11 | Warns when one of its own threads hangs | Keep | 2 | |
 | A12 | New: the screens hide what an agent can't do | New | 1 | For example no limit meter for an agent that has no plan limits |
 | A13 | New: bring over projects, chats, areas and token history from Catz Code | New | 2 | Needed before switching over |
-| A14 | New: the user adds an agent with its name and start command | New | 1 | Any agent that speaks ACP |
+| A14 | New: the user adds an agent with its name and start command | New | 1 | Any agent that speaks ACP. Can offer the public ACP list (46 agents) to pick from |
 | A15 | New: each agent is asked what it can do | New | 1 | Resume, message during a turn, limits, token use. The app never guesses |
 | A16 | New: an agent without any such connection, shown in a terminal | New | 2 | No approval buttons or token counts |
 | A17 | New: our own agent that talks straight to a model | New | 2 | Possible later, as one more plug-in |
@@ -81,7 +83,7 @@ Asked when the engine is done. Until then the lines below show the suggestion.
 | B17 | Add a project; can also write starting files for it | Change | 1 | Adding is in 1. Starting files later, for each agent (`CLAUDE.md`, `AGENTS.md`) |
 | B18 | Pause all chats | Keep | 1 | |
 | B19 | One number beside each chat: cost or tokens | Change | 1 | Tokens first; cost with the window, because it needs price lists for each company |
-| B21 | A working chat's line says "writing", "testing", "building 41%", "2nd in line" | Keep | 2 | Build progress comes from this PC's own build queue |
+| B21 | A working chat's line says "writing", "testing", "building 41%", "2nd in line" | Keep | 2 | Build progress comes from this PC's own build queue, so it must be optional |
 | B20 | New: a small mark showing which agent runs the chat | New | 1 | |
 
 ## C. Chats
@@ -235,7 +237,5 @@ These were learned the hard way and hold for any design.
 8. Nothing the app or its tests do comes in front of your window.
 
 ## Still to find out
-- What Grok Build really sends over ACP for approvals, limits, token use, resuming and messages during a turn.
-- Whether the user's Grok plan includes Grok Build.
-- Whether Codex can be reached through ACP, or needs its own plug-in.
+- Seeing live what `docs/agents.md` has only from docs and source, Grok Build first.
 - What bugs the user most about Catz Code.
