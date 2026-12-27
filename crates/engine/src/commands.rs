@@ -86,7 +86,7 @@ impl Heart {
     /// The agent is started with the first message: an empty chat costs nothing.
     fn start(&mut self, id: CommandId, w: Want, message: Option<(String, Vec<Attachment>)>) -> Result<Reply, Problem> {
         if let Some((_, a)) = &message { can_send(a, When::Soon)?; }
-        if !self.store.agents()?.iter().any(|a| a.setup.id == w.agent) { return Err(Problem::NotThere { what: "agent".into() }); }
+        if self.store.agent(&w.agent)?.is_none() { return Err(Problem::NotThere { what: "agent".into() }); }
         let (chat, agent, folder, at) = (w.chat, w.agent.clone(), w.folder.clone(), now());
         let new_folder = self.store.project_of(&folder)?.is_none();
         let mut events: Vec<EventBody> = [w.model.clone().map(Setting::Model), w.effort.clone().map(Setting::Effort), (w.permissions != Permissions::default()).then_some(Setting::Permissions(w.permissions)), (!w.folders.is_empty()).then(|| Setting::Folders(w.folders.clone()))]
@@ -119,6 +119,7 @@ impl Heart {
         let mut run = None;
         match self.run_of(chat) {
             Some(r) if !r.closing.is_empty() => return Err(failed("this chat is just being closed")),
+            Some(r) if r.given_up => return Err(failed("the agent couldn't begin and is just being ended; send it again in a moment")),
             Some(_) => {}
             // Never a second agent beside one that may still work.
             None if c.status.running => return Err(failed("the agent of this chat can't be reached; the engine's log says why")),

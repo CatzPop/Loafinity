@@ -15,7 +15,7 @@ fn no_gaps(all: &[Event]) { assert!(all.iter().enumerate().all(|(i, e)| e.seq ==
 fn starts_streams_sends_stops_and_closes() {
     for talk in BOTH {
         let w = World::new(talk, json!({ "every_ms": 5, "turns": [{ "when": "greet", "do": [{ "text": "a greeting of a few words" }] }, { "when": "hang", "do": [{ "text": "here I stay" }, { "hang": "quiet" }] }] }));
-        assert!(matches!(&serde_json::from_value(w.loaf(&["agents"])).unwrap(), Reply::Agents { agents } if agents.len() == 1 && agents[0].found && agents[0].env_names.is_empty()));
+        wait_for("the agent is found", || matches!(&serde_json::from_value(w.loaf(&["agents"])).unwrap(), Reply::Agents { agents } if agents.len() == 1 && agents[0].found && agents[0].env_names.is_empty()));
         let chat = w.start("greet me\nplease");
         let seen = w.watch(&chat, &["--until-rest"]).all();
         let saved = events(&seen);
@@ -128,4 +128,95 @@ async fn the_same_command_twice_does_it_once() {
     }
     let all = w.history(&chat.to_string());
     assert_eq!((count(&all, |e| matches!(e, EventBody::MessageAdded { .. })), count(&all, |e| matches!(e, EventBody::Closed))), (2, 1));
+}
+
+#[test]
+fn an_agent_that_could_not_sign_in_is_ended_and_the_next_message_starts_a_new_one() {
+    for grok in [false, true] {
+        let w = World::new(Talk::Acp, json!({ "signed_out": true, "grok": grok }));
+        let chat = w.start("hello");
+        wait_for("the agent is ended", || !w.line(&chat).running);
+        assert_eq!(w.line(&chat).state, ChatState::Stopped);
+        w.script(json!({ "grok": grok }));
+        assert_eq!(w.loaf(&["send", &chat, "again"])["kind"], "accepted");
+        wait_for("both are answered", || count(&w.history(&chat), |e| matches!(e, EventBody::MessageMoved { state: MessageState::Answered, .. })) == 2);
+        let all = w.history(&chat);
+        let text = text(&all);
+        assert!(text.find("You said: hello") < text.find("You said: again") && text.contains("You said: hello"), "{text}");
+        assert_eq!(count(&all, |e| matches!(e, EventBody::RunStarted { .. })), 2);
+        w.loaf(&["close", &chat]);
+    }
+}
+
+#[test]
+fn the_input_of_a_tool_that_was_stopped_is_forgotten() {
+    let part = |event| json!({ "raw": { "type": "stream_event", "event": event } });
+    let w = World::new(Talk::Claude, json!({ "turns": [{ "when": "use", "do": [
+        part(json!({ "type": "message_start", "message": { "id": "m1" } })), part(json!({ "type": "content_block_start", "index": 0, "content_block": { "type": "tool_use", "id": "t1", "name": "Bash" } })),
+        part(json!({ "type": "content_block_delta", "index": 0, "delta": { "type": "input_json_delta", "partial_json": "{\"comm" } })), { "hang": "quiet" }] }] }));
+    let is_tool = |m: &FromEngine| matches!(m, FromEngine::Live { live: Live::Tool { .. }, .. });
+    let chat = w.start("use a tool");
+    // Whoever comes while it is being written gets it.
+    w.watch(&chat, &[]).until(is_tool);
+    w.loaf(&["stop", &chat]);
+    w.at_rest(&chat);
+    let mut watch = w.watch(&chat, &[]);
+    watch.until(|m| matches!(m, FromEngine::Event { event: Event { body: EventBody::TurnEnded { .. }, .. } }));
+    w.loaf(&["send", &chat, "hello"]);
+    let seen = watch.until(|m| matches!(m, FromEngine::Event { event: Event { body: EventBody::TurnEnded { .. }, .. } }));
+    assert!(!seen.iter().any(is_tool), "{seen:#?}");
+    w.loaf(&["close", &chat]);
+}
+
+#[test]
+fn a_run_whose_keeper_was_never_started_gets_one_after_a_restart() {
+    let mut w = World::asleep(Talk::Acp, json!({}));
+    let chat = w.half_started(&w.setup(), "hello", false).0.to_string();
+    w.start_engine();
+    let all = w.at_rest(&chat);
+    assert!(text(&all) == "You said: hello" && w.line(&chat).running, "{all:#?}");
+    w.loaf(&["close", &chat]);
+}
+
+#[test]
+fn an_agent_that_cannot_be_read_holds_up_only_its_own_chats() {
+    let mut w = World::new(Talk::Acp, json!({}));
+    let good = w.start("hello");
+    w.at_rest(&good);
+    w.kill_engine();
+    let other = AgentSetup { id: "other".into(), ..w.setup() };
+    w.store().write(|w| w.save_agent(&other)).unwrap();
+    let bad = w.half_started(&other, "hello", false).0.to_string();
+    assert_eq!(rusqlite::Connection::open(w.db()).unwrap().execute("UPDATE agents SET setup = '{}' WHERE id = 'other'", []).unwrap(), 1);
+    w.start_engine();
+    w.loaf(&["send", &good, "still there"]);
+    assert!(text(&w.at_rest(&good)).ends_with("You said: still there"));
+    // Its agent may be at work, so it gets no second one.
+    assert!(w.line(&bad).running);
+    assert_ne!(w.loaf(&["send", &bad, "hello"])["kind"], "accepted");
+    let shop = w.dir.path().join("shop");
+    let no = w.loaf(&["start", "other", "hello", "--folder", shop.to_str().unwrap()]).to_string();
+    assert!(no.contains("can't be read"), "{no}");
+    assert_eq!(count(&w.history(&bad), |e| matches!(e, EventBody::RunStarted { .. })), 1);
+    assert!(w.agent_got().iter().filter(|g| matches!(g.what, What::Started { .. })).count() == 1);
+    w.loaf(&["close", &good]);
+}
+
+#[test]
+fn nothing_is_lost_while_the_history_cannot_be_saved() {
+    let w = World::new(Talk::Claude, json!({ "every_ms": 10, "turns": [{ "when": "count", "do": [{ "count": { "to": 200, "per_block": 5 } }] }] }));
+    let chat = w.start("count for me");
+    let mut watch = w.watch(&chat, &["--until-rest"]);
+    let mut seen = watch.until(|m| matches!(m, FromEngine::Event { event: Event { body: EventBody::Text { .. }, .. } }));
+    // Longer than the engine waits for a lock.
+    let other = rusqlite::Connection::open(w.db()).unwrap();
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    wait_for("the engine can't save", || w.log().contains("isn't saved yet"));
+    other.execute_batch("ROLLBACK").unwrap();
+    seen.extend(watch.all());
+    let (all, seen) = (w.history(&chat), events(&seen));
+    no_gaps(&all);
+    assert!(all.len() - seen.len() <= 1 && all[..seen.len()] == seen, "who watched has seen every event once: {seen:#?}");
+    assert_eq!(text(&all).split_whitespace().map(|n| n.parse().unwrap()).collect::<Vec<u64>>(), (1..=200).collect::<Vec<_>>());
+    w.loaf(&["close", &chat]);
 }

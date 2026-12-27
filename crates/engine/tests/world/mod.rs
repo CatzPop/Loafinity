@@ -1,6 +1,6 @@
 //! A folder with an engine, its keepers and fake agents, and `loaf` to talk with it. Costs nothing and shows no window.
 
-use loaf_core::{command::*, event::*, ids::*, plugin::Env};
+use loaf_core::{command::*, event::*, ids::*, plugin::{Env, RunSpec}};
 use serde_json::Value;
 use std::{io::{BufRead, BufReader}, os::windows::process::CommandExt, path::{Path, PathBuf}, process::{Child, ChildStdout, Command as Program, Stdio}, time::{Duration, Instant}};
 
@@ -17,19 +17,42 @@ pub struct World { pub dir: tempfile::TempDir, pipe: String, engine: Option<Chil
 
 impl World {
     /// With one agent, `fake`, that plays this script.
-    pub fn new(talk: Talk, script: Value) -> Self {
+    pub fn new(talk: Talk, script: Value) -> Self { let mut w = Self::asleep(talk, script); w.start_engine(); w }
+    /// The engine isn't started yet, so the history can be prepared.
+    pub fn asleep(talk: Talk, script: Value) -> Self {
         let dir = tempfile::tempdir().unwrap();
         for d in ["data", "agent", "shop"] { std::fs::create_dir(dir.path().join(d)).unwrap(); }
         let script_file = dir.path().join("script.json");
-        std::fs::write(&script_file, script.to_string()).unwrap();
         let dialect = match talk { Talk::Claude => "claude", Talk::Acp => "acp" };
         let args = ["--dialect", dialect, "--dir", dir.path().join("agent").to_str().unwrap(), "--script", script_file.to_str().unwrap()].map(String::from).to_vec();
         let setup = AgentSetup { id: "fake".into(), name: "Fake".into(), talk, program: program("loaf-fake-agent"), args, env: Env::default() };
-        loaf_store::Store::open(dir.path().join("data/history.db")).unwrap().write(|w| w.save_agent(&setup)).unwrap();
-        let mut w = Self { dir, pipe: format!("loaf-test-{}", CommandId::new()), engine: None };
-        w.start_engine();
+        let w = Self { dir, pipe: format!("loaf-test-{}", CommandId::new()), engine: None };
+        w.script(script);
+        w.store().write(|w| w.save_agent(&setup)).unwrap();
         w
     }
+    /// For the agents that start from now on.
+    pub fn script(&self, script: Value) { std::fs::write(self.dir.path().join("script.json"), script.to_string()).unwrap(); }
+    pub fn setup(&self) -> AgentSetup { self.store().agents().unwrap().into_iter().map(|a| a.setup).find(|s| s.id.0 == "fake").unwrap() }
+
+    /// The history itself. Only while no engine runs.
+    pub fn store(&self) -> loaf_store::Store { loaf_store::Store::open(self.db()).unwrap() }
+    pub fn db(&self) -> PathBuf { self.dir.path().join("data/history.db") }
+    /// A chat as an engine leaves it that died before it started the keeper, or (`sent`) before the keeper got the message.
+    pub fn half_started(&self, setup: &AgentSetup, text: &str, sent: bool) -> (ChatId, RunId, MessageId) {
+        let (chat, run, message, at, shop) = (ChatId::new(), RunId::new(), MessageId::new(), 1, self.dir.path().join("shop"));
+        let spec = RunSpec { run, agent: setup.launch(shop.clone()), resume: None, new_session: SessionId(CommandId::new().to_string()), folders: vec![], model: None, effort: None, permissions: Permissions::default(), note: None, home: self.dir.path().into() };
+        let mut events = vec![EventBody::MessageAdded { message, text: text.into(), attachments: vec![] }, EventBody::RunStarted { run, resumed: false }];
+        if sent { events.push(EventBody::MessageMoved { message, state: MessageState::Sent }); }
+        self.store().write(|w| {
+            let project = w.project_for(&shop)?.id;
+            w.add_chat(&loaf_store::NewChat { id: chat, project, agent: setup.id.clone(), at })?;
+            w.add_run(chat, &spec, &self.runs().join(format!("{run}.log")), &format!("loaf-keeper-{run}"), at)?;
+            w.add_events(chat, at, events)
+        }).unwrap();
+        (chat, run, message)
+    }
+    pub fn runs(&self) -> PathBuf { self.dir.path().join("data/runs") }
 
     pub fn start_engine(&mut self) {
         let e = Program::new(env!("CARGO_BIN_EXE_loaf-engine")).env("LOAF_DATA", self.dir.path().join("data")).env("LOAF_PIPE", &self.pipe).env("LOAF_KEEPER", program("loaf-keeper"))

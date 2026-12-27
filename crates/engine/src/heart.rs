@@ -14,6 +14,8 @@ use tokio::sync::mpsc::{Sender, channel};
 const TOGETHER: usize = 500;
 /// So many older events at once for a screen.
 const PAGE: u32 = 500;
+/// A phone that lost its connection asks again with the same id, maybe days later. 30 days.
+const KEEP_ANSWERS: Millis = 30 * 24 * 60 * 60 * 1000;
 
 pub(crate) enum Msg {
     Screen { id: u64, screen: Screen },
@@ -52,9 +54,10 @@ pub(crate) fn now() -> Millis { SystemTime::now().duration_since(UNIX_EPOCH).map
 
 pub(crate) async fn run(store: Store, folder: PathBuf, keeper: Result<PathBuf, String>, listener: Listener) -> loaf_store::Result<()> {
     let (tx, mut rx) = channel(256);
-    let found = look_for(&store.agents()?);
-    let mut h = Heart { store, tx: tx.clone(), folder, keeper, screens: HashMap::new(), runs: HashMap::new(), asking: HashMap::new(), lines: HashMap::new(), found, looking: false, links: 0 };
+    let mut h = Heart { store, tx: tx.clone(), folder, keeper, screens: HashMap::new(), runs: HashMap::new(), asking: HashMap::new(), lines: HashMap::new(), found: HashMap::new(), looking: false, links: 0 };
     h.take_over()?;
+    h.look_for_agents();
+    if let Err(e) = h.store.write(|w| w.tidy(now().saturating_sub(KEEP_ANSWERS))) { tracing::warn!("old answers to commands are still kept: {e}"); }
     tokio::spawn(screens::listen(listener, tx));
     while let Some(m) = rx.recv().await {
         let mut next = Some(m);

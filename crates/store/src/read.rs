@@ -45,6 +45,7 @@ pub enum AskState {
 pub struct SavedAsk { pub ask: Ask, pub state: AskState, pub answer: Option<Answer> }
 
 const CHAT: &str = "SELECT id, project, area, agent, made, changed, costs_extra, line FROM chats";
+const AGENT: &str = "SELECT setup, tested, abilities FROM agents";
 const RUN: &str = "SELECT chat, spec, log, pipe, started, read_pos, ended FROM runs";
 
 impl Store {
@@ -61,12 +62,18 @@ impl Store {
         })
     }
 
+    /// One that can't be read is left out, so that the others still work; [`Store::agent`] says what is wrong with it.
     pub fn agents(&self) -> Result<Vec<SavedAgent>> {
-        let mut agents = self.all("SELECT setup, tested, abilities FROM agents ORDER BY id", [], |r| {
-            Ok(SavedAgent { setup: serde_json::from_str(&r.get::<_, String>(0)?)?, tested: r.get(1)?, abilities: serde_json::from_str(&r.get::<_, String>(2)?)?, limits: vec![] })
+        let found = self.all(&format!("{AGENT} ORDER BY id"), [], |r| match self.saved_agent(r) {
+            Err(Error::Unreadable(why)) => { tracing::error!("an agent is left out, it can't be read: {why}"); Ok(None) }
+            a => a.map(Some),
         })?;
-        for a in &mut agents { a.limits = self.limits(&a.setup.id)?; }
-        Ok(agents)
+        Ok(found.into_iter().flatten().collect())
+    }
+    pub fn agent(&self, agent: &AgentId) -> Result<Option<SavedAgent>> { self.one(&format!("{AGENT} WHERE id = ?"), [&agent.0], |r| self.saved_agent(r)) }
+    fn saved_agent(&self, r: &Row) -> Result<SavedAgent> {
+        let setup: AgentSetup = serde_json::from_str(&r.get::<_, String>(0)?)?;
+        Ok(SavedAgent { limits: self.limits(&setup.id)?, setup, tested: r.get(1)?, abilities: serde_json::from_str(&r.get::<_, String>(2)?)? })
     }
     /// The limits of the agent's account, as last seen.
     pub fn limits(&self, agent: &AgentId) -> Result<Vec<Limit>> {
@@ -96,7 +103,7 @@ impl Store {
 
     pub fn message(&self, message: MessageId) -> Result<Option<SavedMessage>> { self.one(&message_sql("m.id = ?"), [message.0.as_bytes()], saved_message) }
     /// The messages in this state, of all chats, oldest first. One that can't be read is left out: it can't be sent, it must not hold up
-    /// the others, and its chat shows an error in its place. Every other list gives an error instead: a run or an answer that is quietly missing
+    /// the others, and its chat shows an error in its place. Every other list, but that of the agents, gives an error instead: a run or an answer that is quietly missing
     /// would never be missed.
     pub fn messages(&self, state: MessageState) -> Result<Vec<SavedMessage>> { 
         let found = self.all(&message_sql("m.state = ?"), [word(&state)?], |r| match saved_message(r) {

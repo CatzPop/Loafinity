@@ -41,11 +41,16 @@ pub(crate) struct Run {
     pub saved: u64,
     pub shown: u64,
     ready: Readiness,
+    was_ready: bool,
+    /// It couldn't sign in or open its chat, and never gets ready. It is being ended, so that the next message starts a new one.
+    pub given_up: bool,
     undelivered: Vec<SendLine>,
     /// All that is in the log as given to the agent.
     passed_on: HashSet<LineId>,
     /// The line of a message that hasn't come back in the log. Until then the plug-in doesn't know of it, and would let a second one go.
     message_out: Option<LineId>,
+    /// Messages the agent was given and hasn't taken up. One for after the turn waits for them: they may be a turn that is about to begin.
+    on_way: HashSet<MessageId>,
     /// After a restart: what was sent, but maybe never got to the keeper. `None`: not looked up yet.
     again: Option<VecDeque<MessageId>>,
     /// With the line that does it, once it could be made.
@@ -61,6 +66,8 @@ pub(crate) struct Run {
     order: Vec<Option<Live>>,
     /// What is being written now, for whoever comes in the middle of it.
     pub unfinished: Vec<Live>,
+    /// Running tools.
+    tools: HashSet<ToolId>,
     pub ended: bool,
     pub abilities: Option<Abilities>,
     /// Something changed that may let a line go out.
@@ -85,8 +92,8 @@ impl Run {
         let file = log.with_extension("spec");
         let start = Start { program, spec: KeeperSpec { run: spec.run, chat, launch: plugin.launch(), log, pipe }, file, fresh: saved == 0 };
         Self {
-            chat, agent, talk, spec, start, plugin, link: 0, to: None, goal: None, open: false, lost: 0, at: 0, saved, shown: saved, ready: Readiness::No, undelivered: vec![], passed_on: HashSet::new(), message_out: None,
-            again: None, stops: vec![], closing: vec![], stopped: vec![], records: vec![], extra: vec![], order: vec![], unfinished: vec![], ended: false, abilities: None, stir: false, timer: false,
+            chat, agent, talk, spec, start, plugin, link: 0, to: None, goal: None, open: false, lost: 0, at: 0, saved, shown: saved, ready: Readiness::No, was_ready: false, given_up: false, undelivered: vec![], passed_on: HashSet::new(), message_out: None, on_way: HashSet::new(),
+            again: None, stops: vec![], closing: vec![], stopped: vec![], records: vec![], extra: vec![], order: vec![], unfinished: vec![], tools: HashSet::new(), ended: false, abilities: None, stir: false, timer: false,
         }
     }
 
@@ -105,8 +112,8 @@ impl Run {
         match says {
             Says::Up(to) => {
                 (self.goal, self.open) = (None, false);
-                if !self.closing.is_empty() { to.send(ToKeeper::End { wait_ms: END_WITHIN_MS }).ok(); }
                 self.to = Some(to);
+                if !self.closing.is_empty() || self.given_up { self.end(); }
             }
             Says::Down => { self.lost += 1; return Next::Connect; }
             Says::Gone(why) => self.gone(why),
@@ -123,6 +130,7 @@ impl Run {
         Next::Nothing
     }
 
+    fn end(&self) { if let Some(to) = &self.to { to.send(ToKeeper::End { wait_ms: END_WITHIN_MS }).ok(); } }
     fn cut(&mut self) { (self.to, self.goal, self.open) = (None, None, false); }
 
     fn try_open(&mut self) {
@@ -173,11 +181,11 @@ impl Run {
         let mut events = vec![];
         for o in out {
             match o {
-                Out::Event(e) => { self.finished(&e); if r.pos > self.saved { events.push(e); self.order.push(None); } }
+                Out::Event(e) => { self.happened(&e); if r.pos > self.saved { events.push(e); self.order.push(None); } }
                 Out::Live(l) => { self.written(&l); if r.pos > self.shown { self.order.push(Some(l)); } }
                 // Also from records that are saved: the engine may have died between the saving and this.
                 Out::Send(l) => self.deliver(l),
-                Out::Ready(r) => (self.ready, self.stir) = (r, true),
+                Out::Ready(r) => (self.ready, self.was_ready, self.stir) = (r, self.was_ready || r != Readiness::No, true),
                 Out::Abilities(a) => self.abilities = Some(*a),
                 // For a resume after a crash (board step 15).
                 Out::HistoryHas(_) | Out::HistoryDone => {}
@@ -211,12 +219,19 @@ impl Run {
         }
         self.unfinished.push(l.clone());
     }
-    fn finished(&mut self, e: &EventBody) {
+    fn happened(&mut self, e: &EventBody) {
+        match e {
+            EventBody::ToolStarted { tool, .. } => { self.tools.insert(tool.clone()); }
+            EventBody::ToolEnded { tool, .. } => { self.tools.remove(tool); }
+            EventBody::MessageMoved { message, .. } => self.stir |= self.on_way.remove(message),
+            EventBody::TurnEnded { end: TurnEnd::Failed { .. }, .. } if !self.was_ready && !self.ended && !self.given_up => { self.given_up = true; self.end(); }
+            _ => {}
+        }
         match e {
             EventBody::Text { block: of, .. } | EventBody::Thinking { block: of, .. } => self.unfinished.retain(|u| !matches!(u, Live::Text { block, .. } | Live::Thinking { block, .. } if block == of)),
             EventBody::ToolStarted { tool: of, .. } | EventBody::ToolEnded { tool: of, .. } => self.unfinished.retain(|u| !matches!(u, Live::Tool { tool, .. } if tool == of)),
-            // Some thinking never becomes a finished block.
-            EventBody::TurnEnded { .. } => self.unfinished.retain(|u| matches!(u, Live::Tool { .. })),
+            // Some thinking never becomes a finished block, and what a tool was to be given may be cut off by a stop. Tools in the background go on.
+            EventBody::TurnEnded { .. } => { let tools = &self.tools; self.unfinished.retain(|u| matches!(u, Live::Tool { tool, .. } if tools.contains(tool))); }
             EventBody::RunEnded { .. } => self.unfinished.clear(),
             _ => {}
         }
@@ -239,7 +254,7 @@ impl Run {
 
     pub fn stop(&mut self, command: CommandId) { self.stops.push((command, None)); self.stir = true; }
     pub fn close(&mut self, command: CommandId) {
-        if let Some(to) = self.to.as_ref().filter(|_| self.closing.is_empty()) { to.send(ToKeeper::End { wait_ms: END_WITHIN_MS }).ok(); }
+        if self.closing.is_empty() { self.end(); }
         self.closing.push(command);
     }
     /// It is new, so nothing was sent to it before.
@@ -263,7 +278,7 @@ impl Heart {
         // Chat by chat, so one that can't be read doesn't keep the others from going on. It still counts as running, and gets no second agent.
         for c in self.store.chats()?.into_iter().filter(|c| c.running) {
             let runs = match self.store.runs(c.id) { Ok(r) => r, Err(e) => { tracing::error!(chat = %c.id, "the agent of this chat is left alone: {e}"); continue } };
-            let Some(talk) = agents.iter().find(|a| a.setup.id == c.agent).map(|a| a.setup.talk) else { tracing::error!(chat = %c.id, "nobody knows how to talk with \"{}\" any more, so it is left alone", c.agent); continue };
+            let Some(talk) = agents.iter().find(|a| a.setup.id == c.agent).map(|a| a.setup.talk) else { tracing::error!(chat = %c.id, "nobody knows how to talk with \"{}\" now, so it is left alone", c.agent); continue };
             for r in runs.into_iter().filter(|r| !r.ended) {
                 let run = Run::new(c.id, (c.agent.clone(), talk), r.spec, r.log, r.pipe, self.keeper.clone(), r.read_pos);
                 self.connect(run, Duration::ZERO);
@@ -274,7 +289,7 @@ impl Heart {
 
     /// A run that isn't saved yet, and not started.
     pub(crate) fn new_run(&self, w: Want) -> Result<Run, Problem> {
-        let setup = self.store.agents()?.into_iter().map(|a| a.setup).find(|a| a.id == w.agent).ok_or_else(|| Problem::NotThere { what: "agent".into() })?;
+        let setup = self.store.agent(&w.agent)?.ok_or_else(|| Problem::NotThere { what: "agent".into() })?.setup;
         let mut agent = setup.launch(w.folder);
         // The agent gets the engine's own environment, but its plug-in sees only this one, and must know where Claude keeps its history.
         const FOLDER: &str = "CLAUDE_CONFIG_DIR";
@@ -348,7 +363,30 @@ impl Heart {
         loop {
             let Some(run) = self.runs.get_mut(&id) else { return Ok(()) };
             run.stir = false;
-            if !run.open || !run.closing.is_empty() || run.message_out.is_some() { return Ok(()); }
+            let chat = run.chat;
+            if !run.open || !run.closing.is_empty() || run.given_up || run.message_out.is_some() { return Ok(()); }
+            // Before the stops: one may be meant for such a message, and must come behind it.
+            if run.again.is_none() {
+                let sent = sent_in(&self.store, chat, id)?;
+                if let Some(run) = self.runs.get_mut(&id) { run.on_way = sent.iter().copied().collect(); run.again = Some(sent); }
+                continue;
+            }
+            let mut at_work = false;
+            if let Some(m) = run.again.as_ref().and_then(|a| a.front().copied()) {
+                let lines = match self.store.message(m)?.filter(|m| m.state == MessageState::Sent).map(|m| run.plugin.compose(&to_agent(&m))) {
+                    Some(Ok(lines)) => Some(lines),
+                    // The agent works on it. Asked again when that changes.
+                    Some(Err(Refused::NotNow(_))) => { at_work = true; None }
+                    Some(Err(e)) => { tracing::error!(run = %id, message = %m, "a message can't be sent again: {e}"); run.on_way.remove(&m); Some(vec![]) }
+                    None => { run.on_way.remove(&m); Some(vec![]) }
+                };
+                if let Some(lines) = lines {
+                    run.again.as_mut().map(VecDeque::pop_front);
+                    for l in lines.into_iter().filter(|l| !run.passed_on.contains(&l.id)).collect::<Vec<_>>() { run.message_out = Some(l.id.clone()); run.deliver(l); }
+                    continue;
+                }
+            }
+
             for i in 0..run.stops.len() {
                 let (command, None) = run.stops[i].clone() else { continue };
                 match run.plugin.compose(&ToAgent::Stop { command }) {
@@ -360,30 +398,14 @@ impl Heart {
                     Err(e) => { tracing::info!(run = %id, "nothing to stop: {e}"); run.stopped.push(command); }
                 }
             }
-            let (stopped, chat) = (run.stopped.clone(), run.chat);
+            let stopped = run.stopped.clone();
             run.stops.retain(|s| !stopped.contains(&s.0));
-
-            if run.again.is_none() {
-                let sent = sent_in(&self.store, chat, id)?;
-                if let Some(run) = self.runs.get_mut(&id) { run.again = Some(sent); }
-                continue;
-            }
-            if let Some(m) = run.again.as_ref().and_then(|a| a.front().copied()) {
-                let lines = match self.store.message(m)?.filter(|m| m.state == MessageState::Sent).map(|m| run.plugin.compose(&to_agent(&m))) {
-                    Some(Ok(lines)) => lines,
-                    // The agent works on it. Asked again when that changes.
-                    Some(Err(Refused::NotNow(_))) => return Ok(()),
-                    Some(Err(e)) => { tracing::error!(run = %id, message = %m, "a message can't be sent again: {e}"); vec![] }
-                    None => vec![],
-                };
-                run.again.as_mut().map(VecDeque::pop_front);
-                for l in lines.into_iter().filter(|l| !run.passed_on.contains(&l.id)).collect::<Vec<_>>() { run.message_out = Some(l.id.clone()); run.deliver(l); }
-                continue;
-            }
+            if at_work { return Ok(()); }
 
             let ready = run.ready;
             if ready == Readiness::No { return Ok(()); }
-            let Some(m) = self.store.messages(MessageState::Waiting)?.into_iter().find(|m| m.chat == chat && (m.when != When::After || ready == Readiness::ForTurn)) else { return Ok(()) };
+            let after = ready == Readiness::ForTurn && run.on_way.is_empty();
+            let Some(m) = self.store.messages(MessageState::Waiting)?.into_iter().find(|m| m.chat == chat && (m.when != When::After || after)) else { return Ok(()) };
             let moved = |state| EventBody::MessageMoved { message: m.id, state };
             let (events, lines) = match run.plugin.compose(&to_agent(&m)) {
                 Ok(lines) if !lines.iter().any(too_long) => (vec![moved(MessageState::Sent)], lines),
@@ -398,6 +420,7 @@ impl Heart {
             let events = self.store.write(|w| w.add_events(chat, now(), events))?;
             self.saved(chat, events);
             let Some(run) = self.runs.get_mut(&id) else { return Ok(()) };
+            if !lines.is_empty() { run.on_way.insert(m.id); }
             for l in lines { run.message_out = Some(l.id.clone()); run.deliver(l); }
         }
     }
