@@ -91,7 +91,7 @@ fn played_part() {
             // Not before the test has put it where it belongs.
             lines().next();
             let _inner = env::var("JOBS").is_ok().then(|| { let j = Job::new(JOB_OBJECT_LIMIT_BREAKAWAY_OK); assert!(unsafe { AssignProcessToJobObject(j.0, GetCurrentProcess()) } != 0); j });
-            let together = Together { name: var("TOGETHER"), memory: 1 << 30, engine: std::process::id() };
+            let together = Together { name: var("TOGETHER"), memory: 1 << 30, engine: env::var("ENGINE").unwrap_or_else(|_| Together::new(".".as_ref(), 0).engine) };
             let s = Program { path: var("KEEPER").into(), together: Some(together) }.start(var("SPEC").as_ref()).unwrap();
             fs::write(var("OUT"), format!("{} {}", s.pid, s.free)).unwrap();
             match var("THEN").as_str() {
@@ -403,7 +403,8 @@ async fn a_free_chat_does_not_end_with_one_that_is_not() {
         r.read().await.line("").await;
         assert!(is_in(&r.agent(), &t.job(false)) && !is_in(r.keeper(), &t.job(false)));
     }
-    assert!(is_in(&held.agent(), &Together { engine: terminal.id(), ..t }.job(true)));
+    let began = Proc::open(terminal.id()).unwrap().began() / 10_000 - 11_644_473_600_000;
+    assert!(is_in(&held.agent(), &Together { engine: format!("{}-{began}", terminal.id()), ..t }.job(true)));
     let agent = held.agent();
     drop(outer);
     assert!(held.is_gone() && agent.is_gone());
@@ -433,6 +434,42 @@ async fn a_chat_ends_only_with_what_it_was_started_from() {
     line.deliver("a", "still there").await;
     assert_eq!(line.line("got").await, "got still there");
     for mut c in terminals { c.kill().ok(); c.wait().unwrap(); }
+}
+
+/// The shared job is there, but lies in jobs that the second keeper isn't in: Windows lets its agent in there no more. It gets the same limits alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_that_cannot_share_gets_the_limits_alone() {
+    let (mut first, mut second) = (prepare("echo"), prepare("echo"));
+    let (t, one, other) = (Together { engine: "one-for-both".into(), ..Together::new(first.dir.path(), 1 << 30) }, Job::new(0), Job::new(0));
+    let mut terminals = [&first, &second].map(|r| r.terminal(&t).env("ENGINE", &t.engine).spawn().unwrap());
+    one.take(&terminals[0]);
+    other.take(&terminals[1]);
+    for (r, c) in [&mut first, &mut second].into_iter().zip(&mut terminals) { assert!(!r.go(c)); r.read().await.line("").await; }
+    let (a, b) = (first.agent(), second.agent());
+    assert!(is_in(&a, &t.job(true)) && !is_in(&b, &t.job(true)));
+    for p in [&a, &b] { assert_eq!(priority(p), BELOW_NORMAL_PRIORITY_CLASS); }
+    let own = |r: &Run| memory_limit(&format!("loaf-agent-{}", r.spec.run));
+    assert_eq!((memory_limit(&t.job(true)), own(&first), own(&second)), (Some(t.memory), None, Some(t.memory)));
+    // The end of the first one's jobs is none of the second one's business.
+    drop(one);
+    assert!(first.is_gone() && a.is_gone());
+    let mut line = second.read().await;
+    line.deliver("a", "still there").await;
+    assert_eq!(line.line("got").await, "got still there");
+    for mut c in terminals { c.kill().ok(); c.wait().unwrap(); }
+}
+
+/// What all in the job with this name may take together.
+fn memory_limit(job: &str) -> Option<u64> {
+    let name: Vec<u16> = job.encode_utf16().chain([0]).collect();
+    unsafe {
+        let j = OpenJobObjectW(4, 0, name.as_ptr());
+        assert!(!j.is_null(), "there is no job {job}");
+        let mut i: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        assert!(QueryInformationJobObject(j, JobObjectExtendedLimitInformation, (&raw mut i).cast(), size_of_val(&i) as u32, std::ptr::null_mut()) != 0);
+        CloseHandle(j);
+        (i.BasicLimitInformation.LimitFlags & JOB_OBJECT_LIMIT_JOB_MEMORY != 0).then_some(i.JobMemoryLimit as u64)
+    }
 }
 
 /// Whether it is in the job with this name.

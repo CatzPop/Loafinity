@@ -97,7 +97,7 @@ fn parents() -> io::Result<HashMap<u32, (u32, String)>> {
     }
 }
 
-fn began(process: HANDLE) -> Option<Millis> {
+pub(crate) fn began(process: HANDLE) -> Option<Millis> {
     let mut t = [FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 }; 4];
     let [began, ended, kernel, user] = &mut t;
     if unsafe { GetProcessTimes(process, began, ended, kernel, user) } == 0 { return None; }
