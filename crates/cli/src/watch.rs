@@ -9,7 +9,7 @@ pub struct Options { pub after: u64, /** Skip what is there already. */ pub only
 
 /// Whether anything more is to be expected without the user.
 #[derive(Default)]
-struct Rest { status: Status, /** Held by the engine, not given to the agent yet. */ held: HashSet<MessageId>, /** After a crash nothing goes out before the chat is resumed. */ paused: bool, unclear: HashSet<MessageId> }
+struct Rest { status: Status, /** Held by the engine, not given to the agent yet. */ held: HashSet<MessageId>, /** After a crash nothing goes out before the chat is resumed. */ paused: bool, /** The agent took a message up, and its turn has not started yet. */ starting: bool, unclear: HashSet<MessageId> }
 
 impl Rest {
     fn apply(&mut self, e: &EventBody) {
@@ -20,8 +20,10 @@ impl Rest {
                 self.unclear.remove(message);
                 if *state == MessageState::Waiting { self.held.insert(*message); } else { self.held.remove(message); }
                 if *state == MessageState::Unclear { self.unclear.insert(*message); }
+                self.starting = *state == MessageState::TakenUp && !self.status.in_turn() || self.starting && *state != MessageState::Answered;
             }
-            EventBody::RunEnded { end, .. } => self.paused = *end != RunEnd::Asked,
+            EventBody::TurnStarted | EventBody::TurnEnded { .. } => self.starting = false,
+            EventBody::RunEnded { end, .. } => (self.paused, self.starting) = (*end != RunEnd::Asked, false),
             EventBody::RunStarted { .. } => self.paused = false,
             _ => {}
         }
@@ -32,7 +34,7 @@ impl Rest {
             ChatState::Closed => true,
             // Waiting: work of its own goes on in the background, and then so does the chat.
             ChatState::Working | ChatState::Waiting => false,
-            _ => self.held.is_empty() || self.paused,
+            _ => !self.starting && (self.held.is_empty() || self.paused),
         }
     }
 }
@@ -115,6 +117,7 @@ mod tests {
         let at_rest = |all: &[E]| { let mut r = Rest::default(); all.iter().for_each(|e| r.apply(e)); r.reached() };
         let done = E::TurnEnded { end: TurnEnd::Finished, need: Some(Need::Reply("r".into())) };
         let added = E::MessageAdded { message: m, text: "t".into(), attachments: vec![] };
+        let done_before = done.clone();
         assert!(at_rest(&[]));
         assert!(at_rest(&[E::TurnStarted, done.clone()]));
         assert!(!at_rest(&[E::TurnStarted, done.clone(), added.clone()]));
@@ -123,6 +126,11 @@ mod tests {
         assert!(!at_rest(&[done.clone(), added.clone(), moved(MessageState::Sent), moved(MessageState::TakenUp), E::TurnStarted]));
         assert!(at_rest(&[added.clone(), moved(MessageState::Sent), moved(MessageState::TakenUp), E::TurnStarted, done]));
         assert!(at_rest(&[added.clone(), moved(MessageState::Unclear)]));
+        // At no point between sending and the end of the turn, whichever of the two the plug-in says first.
+        let (sent, taken) = (moved(MessageState::Sent), moved(MessageState::TakenUp));
+        for way in [[added.clone(), sent.clone(), taken.clone(), E::TurnStarted], [added.clone(), sent, E::TurnStarted, taken]] {
+            for n in 1..=way.len() { assert!(!at_rest(&[&[E::TurnStarted, done_before.clone()], &way[..n]].concat()), "after {:?}", way[n - 1]); }
+        }
         // It goes out by itself once the chat is resumed.
         let died = E::RunEnded { run, end: RunEnd::Died { code: None } };
         assert!(at_rest(&[added.clone(), moved(MessageState::Waiting), died.clone()]));
