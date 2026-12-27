@@ -69,8 +69,7 @@ pub fn run(spec: &Path) -> io::Result<()> {
         Ok::<_, io::Error>((s, runtime, listener, log, Job::new()?))
     };
     let (s, runtime, listener, log, job) = begin().inspect_err(|e| { std::fs::write(failed_file(spec), e.to_string()).ok(); })?;
-    let state = State { log, passed_on: HashSet::new(), to_agent: None, running: true, asked_to_end: false, complete: false };
-    let k = Arc::new(Keeper { spec: s, state: Mutex::new(state), last: watch::channel(0).0, engine: watch::channel(0).0, connected: AtomicUsize::new(0), waiting: AtomicUsize::new(0), job });
+    let k = Keeper::new(s, log, job);
     // Beside it: with a full disk the first record has to wait, and an engine must get an answer all the same.
     let k1 = k.clone();
     thread::spawn(move || start_agent(&k1));
@@ -94,11 +93,8 @@ fn start_agent(k: &Arc<Keeper>) {
     let mut child = match child { Ok(c) => c, Err(e) => return could_not(e.to_string()) };
     let (Some(mut stdin), Some(stdout), Some(stderr)) = (child.stdin.take(), child.stdout.take(), child.stderr.take()) else { unreachable!("all three are pipes") };
     let (tx, rx) = mpsc::channel::<String>();
-    k.write(Said::Started { pid: child.id() });
-    {
-        let mut s = k.state();
-        if !s.asked_to_end { s.to_agent = Some(tx); }
-    }
+    // In one step: whoever has read this record can send.
+    k.write_and(Said::Started { pid: child.id() }, |s| if !s.asked_to_end { s.to_agent = Some(tx) });
     if let Err(e) = k.job.take(&child) {
         child.kill().ok();
         k.write(Said::Err { line: format!("loaf-keeper: {e}") });
@@ -177,8 +173,15 @@ fn fitting(text: &str, max: usize) -> usize {
 impl Keeper {
     fn state(&self) -> MutexGuard<'_, State> { self.state.lock().unwrap_or_else(|e| e.into_inner()) }
 
+    fn new(spec: KeeperSpec, log: Log, job: Job) -> Arc<Self> {
+        let state = State { log, passed_on: HashSet::new(), to_agent: None, running: true, asked_to_end: false, complete: false };
+        Arc::new(Self { spec, state: Mutex::new(state), last: watch::channel(0).0, engine: watch::channel(0).0, connected: AtomicUsize::new(0), waiting: AtomicUsize::new(0), job })
+    }
+
+    fn write(&self, what: Said) { self.write_and(what, |_| {}) }
+
     /// Waits as long as the log can't be written. The agent waits with it then, and nothing is lost.
-    fn write(&self, what: Said) {
+    fn write_and(&self, what: Said, then: impl FnOnce(&mut State)) {
         let mut waits = false;
         loop {
             {
@@ -187,6 +190,7 @@ impl Keeper {
                 if s.complete { return; }
                 if let Ok(pos) = s.log.push(&what) {
                     s.complete = matches!(what, Said::Ended { .. } | Said::CouldNotStart { .. });
+                    then(&mut s);
                     self.last.send_replace(pos);
                     if waits { self.waiting.fetch_sub(1, SeqCst); }
                     return;
@@ -207,11 +211,12 @@ impl Keeper {
         };
         // What it started and left behind goes too; it would keep the output open as well.
         self.job.end_all();
-        loop {
-            let before = *self.last.borrow();
-            // Given up only when nothing came for a while, and nothing that came still waits for a full disk.
-            let Err(mpsc::RecvTimeoutError::Timeout) = all_read.recv_timeout(LAST_OUTPUT) else { break };
-            if self.waiting.load(SeqCst) == 0 && *self.last.borrow() == before { break; }
+        // Not given up while something waits for a full disk, nor right after that: more may come behind it.
+        let mut full = false;
+        while let Err(mpsc::RecvTimeoutError::Timeout) = all_read.recv_timeout(LAST_OUTPUT) {
+            let still = self.waiting.load(SeqCst) > 0;
+            if !still && !full { break; }
+            full = still;
         }
         self.write(Said::Ended { code, asked });
     }
@@ -343,6 +348,48 @@ async fn answer(k: Arc<Keeper>, me: u64, mut told: UnboundedReceiver<Tell>, mut 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use loaf_core::{ids::{ChatId, RunId}, plugin::Launch};
+
+    /// From the start, and again while the agent says its last words.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_full_disk_makes_everything_wait_and_loses_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        // Gives back what it gets.
+        let launch = Launch { program: "findstr".into(), args: vec!["^".into()], cwd: dir.path().into(), ..Default::default() };
+        let spec = KeeperSpec { run: RunId::new(), chat: ChatId::new(), launch, log: dir.path().join("log"), pipe: format!("loaf-test-{}", uuid::Uuid::new_v4()) };
+        let listener = Listener::bind(&spec.pipe).unwrap();
+        let k = Keeper::new(spec, Log::create(&dir.path().join("log")).unwrap(), Job::new().unwrap());
+        let full = |n| k.state().log.fail_after = n;
+        full(Some(9));
+        let k1 = k.clone();
+        thread::spawn(move || start_agent(&k1));
+        tokio::spawn(serve(k.clone(), listener));
+        let (mut r, mut w) = loaf_pipe::connect(&k.spec.pipe, HELLO_WITHIN).await.unwrap();
+        let deliver = |id: &str| ToKeeper::Deliver { id: id.into(), line: format!("hello {id}") };
+        w.send(&ToKeeper::Hello { protocol: PROTOCOL }).await.unwrap();
+        let mut next = async || tokio::time::timeout(Duration::from_secs(20), r.next::<FromKeeper>()).await.expect("no answer").unwrap().unwrap();
+        assert!(matches!(next().await, FromKeeper::Hello { last: 0, running: true, .. }));
+        w.send(&deliver("a")).await.unwrap();
+        assert!(matches!(next().await, FromKeeper::NotDelivered { .. }));
+        w.send(&ToKeeper::ReadFrom { pos: 1 }).await.unwrap();
+        full(None);
+        assert!(matches!(next().await, FromKeeper::Record { record: Record { pos: 1, what: Said::Started { .. }, .. } }));
+        // Whoever has read `Started` can send at once.
+        for id in ["a", "b"] { w.send(&deliver(id)).await.unwrap(); }
+        let mut delivered = 0;
+        while delivered < 2 { match next().await { FromKeeper::Delivered { again: false, .. } => delivered += 1, FromKeeper::Record { .. } => {} m => panic!("{m:?}") } }
+        full(Some(9));
+        w.send(&ToKeeper::End { wait_ms: 20_000 }).await.unwrap();
+        // Longer than the last output is waited for otherwise.
+        tokio::time::sleep(LAST_OUTPUT + Duration::from_secs(2)).await;
+        assert!(!k.state().complete);
+        full(None);
+        while !k.state().complete { tokio::time::sleep(Duration::from_millis(20)).await; }
+        let mut log = Reader::open(&k.spec.log, 1).unwrap();
+        let said: Vec<_> = std::iter::from_fn(|| log.next().unwrap()).map(|r| r.what).collect();
+        for id in ["a", "b"] { assert_eq!(said.iter().filter(|s| matches!(s, Said::In { line, .. } if *line == format!("hello {id}"))).count(), 1, "{said:?}"); }
+        assert!(matches!(said.last(), Some(Said::Ended { asked: true, .. })), "{said:?}");
+    }
 
     fn lines(input: &[u8], max: usize) -> Vec<(String, bool)> {
         let mut all = vec![];

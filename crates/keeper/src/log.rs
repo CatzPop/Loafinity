@@ -15,8 +15,9 @@ pub(crate) struct Log {
     marks: Vec<u64>,
     /// A write failed, so there may be a piece of a record at the end.
     torn: bool,
+    /// Every write stops after so many bytes, as on a full disk.
     #[cfg(test)]
-    fail_after: Option<usize>,
+    pub(crate) fail_after: Option<usize>,
 }
 
 impl Log {
@@ -83,7 +84,8 @@ impl Read for Upto {
     }
 }
 
-/// Reads a log, also one that is still being written.
+/// Reads a log. For the engine: only when the keeper is gone, or it could meet a record that the keeper takes back after a failed
+/// write. While the keeper lives, its log is read through the pipe.
 pub struct Reader { from: BufReader<Upto>, line: Vec<u8>, next: u64 }
 
 impl Reader {
