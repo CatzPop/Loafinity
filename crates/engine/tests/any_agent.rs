@@ -165,6 +165,9 @@ fn a_chat_is_marked_while_its_model_costs_extra() {
             wait_for("the mark fits the model", || { let l = w.line(&chat); l.model.as_deref() == Some(model) && l.costs_extra == extra });
         }
     }
+    // A model that isn't in its list doesn't keep the mark of the one before.
+    for model in ["claude-fake", "grok-new"] { assert_eq!(w.loaf(&["set", &chat, "--model", model])["kind"], "ok"); }
+    assert!(!w.line(&chat).costs_extra);
     // Before anything is spent, once its models are known.
     let shop = w.dir.path().join("shop");
     let chat = w.loaf(&["start", "fake", "--model", "claude-fake", "--folder", shop.to_str().unwrap()])["chat"].as_str().unwrap().to_string();
@@ -198,6 +201,10 @@ fn a_chat_paid_with_a_key_is_marked_by_what_its_own_agent_told() {
     let third = w.start("hello");
     w.at_rest(&third);
     assert!(w.line(&third).costs_extra && list().1);
+    // Before a new chat has told: as the agent was paid last.
+    let shop = w.dir.path().join("shop");
+    let empty = w.loaf(&["start", "fake", "--folder", shop.to_str().unwrap()])["chat"].as_str().unwrap().to_string();
+    assert!(w.line(&empty).costs_extra);
     w.loaf(&["rename", &plan, "On a plan"]);
     says(&plan, "more");
     assert!(!w.line(&plan).costs_extra, "the other chat has a key");
@@ -207,7 +214,9 @@ fn a_chat_paid_with_a_key_is_marked_by_what_its_own_agent_told() {
     assert!(w.line(&key).costs_extra);
     says(&key, "again");
     assert!(!w.line(&key).costs_extra);
-    for c in [&key, &plan, &third] { w.loaf(&["close", c]); }
+    says(&empty, "hello");
+    assert!(!w.line(&empty).costs_extra, "it was a guess");
+    for c in [&key, &plan, &third, &empty] { w.loaf(&["close", c]); }
 }
 
 #[tokio::test(flavor = "multi_thread")]

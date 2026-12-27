@@ -344,7 +344,8 @@ async fn run(cli: Cli) -> Result<()> {
             let folders = add_folder.iter().map(|f| find::absolute(f)).collect::<Result<_>>()?;
             let (folder, text) = (find::absolute(&folder)?, message_text(text)?);
             let agent: AgentId = agent.into();
-            if let Some(m) = &model { warn_of_cost(&c.picture, &agent, m); }
+            if c.picture.agents.iter().any(|a| a.id == agent && a.abilities.by_key == Some(true)) { eprintln!("loaf: {} was paid with an API key the last time, which costs extra money", show::clean(&agent.to_string())); }
+            else if let Some(m) = &model { warn_of_cost(&c.picture, &agent, m); }
             let attachments = attachments(&mut c, attach).await?;
             // Without a first message nothing would carry them.
             let text = text.or_else(|| (!attachments.is_empty()).then(String::new));

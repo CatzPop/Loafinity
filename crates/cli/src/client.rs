@@ -86,7 +86,7 @@ impl Client {
     pub async fn ask_once(&mut self, id: CommandId, command: &Command) -> Result<Option<Result<Reply, Problem>>> {
         let Some(link) = &mut self.link else { return Ok(None) };
         let message = ToEngine::Do { id, command: command.clone() };
-        let answer = timeout(command.answer_within(), link.talk(&message, |m| match m {
+        let answer = timeout(command.answer_within(&self.picture.agents), link.talk(&message, |m| match m {
             FromEngine::Answer { id: of, result } if of == id => Ok(result),
             other => Err(Box::new(other)),
         }, Some(id))).await.map_err(|_| NoEngine("the engine doesn't answer; it may still do it".into()))??;

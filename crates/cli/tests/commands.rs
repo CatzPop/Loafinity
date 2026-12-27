@@ -205,8 +205,10 @@ async fn models_and_what_they_cost() {
     let mut dear = e.state().picture.agents[0].clone();
     dear.id = "dear".into();
     (dear.abilities.models[0].id, dear.abilities.models[0].costs_extra) = ("big".into(), true);
+    let mut key = e.state().picture.agents[0].clone();
+    (key.id, key.abilities.by_key) = ("key".into(), Some(true));
     let silent = AgentLine { id: "silent".into(), abilities: Default::default(), ..dear.clone() };
-    e.state().picture.agents.extend([dear, silent]);
+    e.state().picture.agents.extend([dear, silent, key]);
     let r = e.loaf(&["models"]).await;
     for part in ["fake  Fake\n  small  Small  effort: low\n", "big  Small  effort: low  COSTS EXTRA\n", "loaf models silent --ask"] { assert!(r.out.contains(part), "{part}: {}", r.out); }
     assert_eq!(e.loaf(&["models", "fake", "--ask"]).await.out, "fake  Fake\n  small  Small  effort: low\n");
@@ -220,6 +222,8 @@ async fn models_and_what_they_cost() {
         let r = e.loaf(&["start", agent, "--folder", FOLDER, "--model", model]).await;
         assert_eq!((r.code, r.err.contains("costs extra money")), (0, warns), "{agent} {model}: {}", r.err);
     }
+    // Also without a model, when the agent is paid with a key.
+    for (agent, warns) in [("key", true), ("dear", false)] { assert_eq!(e.loaf(&["start", agent, "--folder", FOLDER]).await.err.contains("API key"), warns, "{agent}"); }
     e.state().line(chat).agent = "dear".into();
     assert!(e.loaf(&["set", &chat.to_string(), "--model", "big"]).await.err.contains("costs extra money"));
 }

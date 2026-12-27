@@ -8,7 +8,7 @@
 
 use crate::{Millis, event::*, ids::*, plugin::{Abilities, Env, ImageData, Launch}, status::ChatState};
 use serde::{Deserialize, Serialize};
-use std::{path::PathBuf, time::Duration};
+use std::{path::{Path, PathBuf}, time::Duration};
 
 pub const PROTOCOL: u32 = 1;
 
@@ -105,11 +105,23 @@ pub enum Command {
 
 impl Command {
     /// How long a screen waits for the answer before it takes the engine for stuck. Longer than an agent gets that is asked what it can do.
-    pub fn answer_within(&self) -> Duration { match self { Command::AddAgent { .. } | Command::AskAgent { .. } => WITH_DOWNLOAD + Duration::from_secs(15), _ => Duration::from_secs(60) } }
+    /// `agents`: those the screen knows.
+    pub fn answer_within(&self, agents: &[AgentLine]) -> Duration {
+        let asked = match self {
+            Command::AddAgent { agent } => tells_within(&agent.program),
+            Command::AskAgent { agent } => agents.iter().find(|a| a.id == *agent).map_or(WITH_DOWNLOAD, |a| tells_within(&a.program)),
+            _ => return Duration::from_secs(60),
+        };
+        asked + Duration::from_secs(15)
+    }
 }
 
 /// How long an agent gets to tell what it can do, when it may have to be downloaded first.
 const WITH_DOWNLOAD: Duration = Duration::from_secs(300);
+
+/// Whether this program downloads the agent when it isn't there.
+fn downloads(program: &Path) -> bool { program.file_stem().and_then(|p| p.to_str()).is_some_and(|p| ["npx", "uvx", "bunx", "pnpx"].iter().any(|d| p.eq_ignore_ascii_case(d))) }
+fn tells_within(program: &Path) -> Duration { if downloads(program) { WITH_DOWNLOAD } else { Duration::from_secs(45) } }
 
 /// When a message goes to an agent that is working.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -216,9 +228,9 @@ pub struct AgentSetup { pub id: AgentId, pub name: String, pub talk: Talk, pub p
 impl AgentSetup {
     pub fn launch(&self, cwd: PathBuf) -> Launch { Launch { program: self.program.clone(), args: self.args.clone(), env: self.env.clone(), cwd } }
     /// Whether its start command is a program that downloads the agent when it isn't there.
-    pub fn may_download(&self) -> bool { self.program.file_stem().and_then(|p| p.to_str()).is_some_and(|p| ["npx", "uvx", "bunx", "pnpx"].iter().any(|d| p.eq_ignore_ascii_case(d))) }
+    pub fn may_download(&self) -> bool { downloads(&self.program) }
     /// How long it gets to tell what it can do.
-    pub fn tells_within(&self) -> Duration { if self.may_download() { WITH_DOWNLOAD } else { Duration::from_secs(45) } }
+    pub fn tells_within(&self) -> Duration { tells_within(&self.program) }
 }
 
 /// An agent of the public list. Everything in it was written by strangers.
@@ -284,7 +296,13 @@ mod tests {
             let agent = AgentSetup { id: "x".into(), name: "X".into(), talk: Talk::Acp, program: program.into(), args: vec![], env: Env::default() };
             assert_eq!((agent.may_download(), agent.tells_within() > Duration::from_secs(120)), (long, long), "{program}");
             // Else the screen gives up before the engine can say why.
-            for c in [Command::AskAgent { agent: "x".into() }, Command::AddAgent { agent: agent.clone() }] { assert!(c.answer_within() > agent.tells_within()); }
+            let line = AgentLine { id: "x".into(), name: "X".into(), talk: Talk::Acp, program: program.into(), args: vec![], env_names: vec![], found: None, tested: false, abilities: Abilities::default(), limits: vec![] };
+            for c in [Command::AskAgent { agent: "x".into() }, Command::AddAgent { agent: agent.clone() }] {
+                let within = c.answer_within(std::slice::from_ref(&line));
+                // And one that isn't downloaded is not waited for so long.
+                assert!(within > agent.tells_within() && (long || within <= Duration::from_secs(60)), "{program}: {within:?}");
+            }
+            assert!(Command::AskAgent { agent: "new".into() }.answer_within(&[line]) > WITH_DOWNLOAD, "one the screen doesn't know");
         }
     }
 }

@@ -113,7 +113,9 @@ impl Heart {
 
     /// The agent is started with the first message: an empty chat costs nothing.
     fn start(&mut self, id: CommandId, w: Want, message: Option<(String, Vec<Attachment>)>) -> Result<Reply, Problem> {
-        if self.store.agent(&w.agent)?.is_none() { return Err(Problem::NotThere { what: "agent".into() }); }
+        let Some(a) = self.store.agent(&w.agent)? else { return Err(Problem::NotThere { what: "agent".into() }) };
+        // Paid with a key the last time: so is this chat, until its own agent tells.
+        let key = a.abilities.by_key.filter(|k| *k);
         // Also for an empty chat: the user is asked when it is made, not at its first message.
         for f in std::iter::once(&w.folder).chain(&w.folders) { trusted(&self.store, f)?; }
         if let Some((_, a)) = &message { self.can_send(&w.agent, a, When::Soon)?; }
@@ -132,7 +134,7 @@ impl Heart {
             w.add_chat(&NewChat { id: chat, project: project.id, agent, at })?;
             if let Some(r) = &run { w.add_run(chat, &r.spec, &r.start.spec.log, &r.start.spec.pipe, at)?; }
             let events = w.add_events(chat, at, events)?;
-            mark_costs(w, chat, None)?;
+            mark_costs(w, chat, key, &events)?;
             w.command_done(id, at, &Ok(reply.clone()))?;
             Ok(events)
         })?;
@@ -329,7 +331,7 @@ impl Heart {
 
     /// Saves events of a command that is done with that.
     fn add(&mut self, id: CommandId, chat: ChatId, events: Vec<EventBody>) -> Result<(), Problem> {
-        let events = self.done(id, |w| { let e = w.add_events(chat, now(), events)?; mark_costs(w, chat, None)?; Ok(e) })?;
+        let events = self.done(id, |w| { let e = w.add_events(chat, now(), events)?; mark_costs(w, chat, None, &e)?; Ok(e) })?;
         self.saved(chat, events);
         Ok(())
     }
