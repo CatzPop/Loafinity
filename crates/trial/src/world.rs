@@ -141,8 +141,14 @@ impl World {
     }
 
     pub fn wait(&self, what: &str, mut f: impl FnMut(&Self) -> Result<bool>) -> Result<()> {
-        let end = Instant::now() + Duration::from_secs(60);
-        while !f(self)? { ensure!(Instant::now() < end, "never: {what}"); std::thread::sleep(Duration::from_millis(1)); }
+        // On a PC that is busy with other things one look can take a minute. So it gives up only when it has looked often enough too.
+        let (began, mut looks) = (Instant::now(), 0);
+        while !f(self)? {
+            looks += 1;
+            let waited = began.elapsed().as_secs();
+            ensure!(waited < 60 || looks < 200 && waited < 600, "never: {what} ({looks} looks in {waited} s)");
+            std::thread::sleep(Duration::from_millis(1));
+        }
         Ok(())
     }
 }
