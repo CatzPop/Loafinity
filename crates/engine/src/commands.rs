@@ -1,6 +1,6 @@
 //! What a screen can ask. The answer to a command that changes something is saved together with the change, so the same id twice does it once.
 
-use crate::{heart::{Heart, now}, runs::{Want, busy, next_run, no_answer}, screens::Seen};
+use crate::{heart::{Heart, now}, runs::{Run, Want, busy, next_run, no_answer}, screens::Seen};
 use loaf_core::{command::*, event::*, ids::*, keeper::MAX_LINE, plugin::{Abilities, ImageData, ToAgent}, status::ChatState};
 use loaf_store::{After, AskState, NewChat, Writer};
 use std::time::Duration;
@@ -40,6 +40,8 @@ impl Heart {
                 self.start(id, Want { chat: ChatId::new(), agent, folder, resume: None, model, effort, permissions, folders }, message)
             }
             Command::Send { chat, text, attachments, when } => self.send(id, chat, text, attachments, when),
+            Command::TakeBack { chat, message } => self.take_back(id, chat, message),
+            Command::Settle { chat, message, send_again } => self.settle_message(id, chat, message, send_again),
             command @ (Command::Stop { .. } | Command::Close { .. } | Command::Delete { .. } | Command::Set { .. } | Command::Answer { .. } | Command::Resume { .. }) => {
                 let done = match command {
                     Command::Stop { chat } => self.stop(id, chat),
@@ -130,22 +132,62 @@ impl Heart {
         Ok(reply)
     }
 
+    /// The agent that is to take a message: `None` is the one that runs, else it is a new one that isn't saved yet.
+    fn run_for_message(&mut self, c: &loaf_store::SavedChat) -> Result<Option<Run>, Problem> {
+        match self.run_of(c.line.id) {
+            Some(r) if r.ending() => Err(failed("the agent of this chat is just being ended; send it again in a moment")),
+            // The chat shows why.
+            Some(r) if r.given_up => Err(failed("the agent couldn't begin and is just being ended; send it again in a moment")),
+            Some(_) => Ok(None),
+            // Never a second agent beside one that may still work.
+            None if c.status.running => Err(failed(UNREACHABLE)),
+            None => next_run(&self.store, &self.folder, &self.keeper, c.clone()).map(Some),
+        }
+    }
+
+    fn message_in(&self, chat: ChatId, message: MessageId) -> Result<MessageState, Problem> {
+        self.chat(chat)?;
+        self.store.message(message)?.filter(|m| m.chat == chat).map(|m| m.state).ok_or_else(|| Problem::NotThere { what: "message".into() })
+    }
+
+    /// Only one the engine still holds.
+    fn take_back(&mut self, id: CommandId, chat: ChatId, message: MessageId) -> Result<Reply, Problem> {
+        match self.message_in(chat, message)? {
+            MessageState::Waiting => self.add(id, chat, vec![EventBody::MessageMoved { message, state: MessageState::TakenBack }]).map(|()| Reply::Ok),
+            MessageState::TakenBack => self.add(id, chat, vec![]).map(|()| Reply::Ok),
+            MessageState::Unclear => Err(failed("nobody can tell whether this message arrived; settle it instead")),
+            _ => Err(failed("the message has gone to the agent already")),
+        }
+    }
+
+    /// The user has looked whether the message arrived. Sent again it takes its old place in the line.
+    fn settle_message(&mut self, id: CommandId, chat: ChatId, message: MessageId, send_again: bool) -> Result<Reply, Problem> {
+        if self.message_in(chat, message)? != MessageState::Unclear { return Err(Problem::AlreadyAnswered); }
+        if !send_again { return self.add(id, chat, vec![EventBody::MessageMoved { message, state: MessageState::TakenBack }]).map(|()| Reply::Ok); }
+        let (c, at) = (self.chat(chat)?, now());
+        let run = self.run_for_message(&c)?;
+        let mut events = vec![EventBody::MessageMoved { message, state: MessageState::Waiting }];
+        // An unclear message shows a closed chat as "your turn", so it is asked how the chat would be without it.
+        let mut without = c.status.clone();
+        without.apply(&EventBody::MessageMoved { message, state: MessageState::TakenBack });
+        if without.state() == ChatState::Closed { events.push(EventBody::Reopened); }
+        if let Some(r) = &run { events.push(EventBody::RunStarted { run: r.spec.run, resumed: r.spec.resume.is_some() }); }
+        let events = self.store.write(|w| {
+            if let Some(r) = &run { w.add_run(chat, &r.spec, &r.start.spec.log, &r.start.spec.pipe, at)?; }
+            let events = w.add_events(chat, at, events)?;
+            w.command_done(id, at, &Ok(Reply::Ok))?;
+            Ok(events)
+        })?;
+        self.saved(chat, events);
+        match run { Some(r) => self.connect(r, Duration::ZERO), None => if let Some(r) = self.run_of(chat) { r.stir = true; } }
+        Ok(Reply::Ok)
+    }
+
     /// Also to a chat whose agent has ended: it is started again.
     fn send(&mut self, id: CommandId, chat: ChatId, text: String, attachments: Vec<Attachment>, when: When) -> Result<Reply, Problem> {
         let (c, at, message) = (self.chat(chat)?, now(), MessageId::new());
         self.can_send(&c.line.agent, &attachments, when)?;
-        let mut run = None;
-        match self.run_of(chat) {
-            Some(r) if r.ending() => return Err(failed("the agent of this chat is just being ended; send it again in a moment")),
-            // The chat shows why.
-            Some(r) if r.given_up => return Err(failed("the agent couldn't begin and is just being ended; send it again in a moment")),
-            Some(_) => {}
-            // Never a second agent beside one that may still work.
-            None if c.status.running => return Err(failed(UNREACHABLE)),
-            None => {
-                run = Some(next_run(&self.store, &self.folder, &self.keeper, c.clone())?);
-            }
-        }
+        let run = self.run_for_message(&c)?;
         let mut events: Vec<EventBody> = title(&text).filter(|_| c.line.title.is_empty()).into_iter().collect();
         events.push(EventBody::MessageAdded { message, text, attachments });
         if let Some(r) = &run { events.push(EventBody::RunStarted { run: r.spec.run, resumed: r.spec.resume.is_some() }); }
@@ -313,7 +355,8 @@ impl Heart {
 
     /// Refused before anything is saved.
     fn can_send(&self, agent: &AgentId, attachments: &[Attachment], when: When) -> Result<(), Problem> {
-        if when == When::Now { return Err(failed("the engine can't do this yet")); }
+        // One that never ran has told nothing yet: then it goes out as the agent can.
+        if when == When::Now && self.store.agent(agent)?.is_some_and(|a| a.abilities != Abilities::default() && !a.abilities.send_now) { return Err(Problem::CannotDo); }
         let names: Vec<_> = attachments.iter().filter_map(|a| match a { Attachment::Image { name, .. } => Some(name), Attachment::Path { .. } => None }).collect();
         if names.is_empty() { return Ok(()); }
         // One that never ran has told nothing yet: then its plug-in decides when the message goes out.

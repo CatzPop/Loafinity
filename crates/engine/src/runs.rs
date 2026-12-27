@@ -42,6 +42,10 @@ pub(crate) struct Run {
     pub shown: u64,
     ready: Readiness,
     was_ready: bool,
+    /// Of our messages, those that are in the agent's own history, as it told while it opened the chat again. `true`: and it has told them all.
+    history_has: (HashSet<MessageId>, bool),
+    /// What an earlier run left behind as sent is looked up.
+    looked_back: bool,
     /// It couldn't sign in or open its chat, and never gets ready. It is being ended, so that the next message starts a new one.
     pub given_up: bool,
     undelivered: Vec<SendLine>,
@@ -113,7 +117,7 @@ impl Run {
         let file = log.with_extension("spec");
         let start = Start { program, spec: KeeperSpec { run: spec.run, chat, launch: plugin.launch(), log, pipe }, file, fresh: saved == 0 };
         Self {
-            chat, agent, talk, spec, start, plugin, link: 0, to: None, goal: None, open: false, lost: 0, at: 0, saved, shown: saved, ready: Readiness::No, was_ready: false, given_up: false, undelivered: vec![], passed_on: HashSet::new(), not_back: HashSet::new(), on_way: HashSet::new(), taken: HashSet::new(),
+            chat, agent, talk, spec, start, plugin, link: 0, to: None, goal: None, open: false, lost: 0, at: 0, saved, shown: saved, ready: Readiness::No, was_ready: false, history_has: (HashSet::new(), false), looked_back: false, given_up: false, undelivered: vec![], passed_on: HashSet::new(), not_back: HashSet::new(), on_way: HashSet::new(), taken: HashSet::new(),
             again: None, orders: vec![], answering: vec![], answered: vec![], resuming: vec![], closing: vec![], deleting: vec![], restarting: vec![], unanswered: vec![], fewer_unanswered: false, unread: false, had: vec![], records: vec![], extra: vec![], order: vec![], unfinished: vec![], tools: HashSet::new(), undone: None, ended: false, abilities: None, stir: false, timer: false,
         }
     }
@@ -229,8 +233,8 @@ impl Run {
                 Out::Ready(r) => (self.ready, self.was_ready, self.stir) = (r, self.was_ready || r != Readiness::No, true),
                 // Old ones say how the agent was then, and it may have been updated since.
                 Out::Abilities(a) => if r.pos > self.saved { self.abilities = Some(*a); },
-                // For a resume after a crash (board step 15).
-                Out::HistoryHas(_) | Out::HistoryDone => {}
+                Out::HistoryHas(m) => { self.history_has.0.insert(m); }
+                Out::HistoryDone => (self.history_has.1, self.stir) = (true, true),
             }
         }
         if !events.is_empty() { self.records.push(FromRecord { pos: r.pos, at: r.at, events }); }
@@ -318,6 +322,48 @@ impl Run {
     /// It ended by itself while it had nothing to do, so a message that still waits may start the next one. Not if it never worked on anything:
     /// the next one might end the same way, and so on for good.
     pub fn may_go_on(&self) -> bool { self.undone == Some(false) && self.taken.is_empty() && self.closing.is_empty() && self.deleting.is_empty() && !self.given_up }
+    /// It has ended: what became of a message that was sent to it. `None`: only the next run can tell, from what the agent says while it opens
+    /// the chat again.
+    fn fate(&self, m: MessageId) -> Option<MessageState> {
+        // A keeper writes a line down before it passes it on. So what isn't in the whole log never got to the agent.
+        if !self.unread && !self.in_log(m) { return Some(MessageState::Waiting); }
+        match self.plugin.history() {
+            HistoryWay::WhenResuming => None,
+            HistoryWay::None => Some(MessageState::Unclear),
+            HistoryWay::File { under, name } => {
+                // The folder in between is named by the agent. More than one: a "yes" of any counts, and a "no" only of all.
+                let files: Vec<_> = std::fs::read_dir(&under).into_iter().flatten().flatten().map(|d| d.path().join(&name)).filter(|f| f.is_file()).collect();
+                let told: Vec<_> = files.iter().map(|f| match std::fs::read(f) {
+                    Ok(text) => self.plugin.arrived(&String::from_utf8_lossy(&text), m),
+                    Err(e) => { tracing::error!("{} can't be read: {e}", f.display()); Arrived::CannotTell }
+                }).collect();
+                Some(if told.contains(&Arrived::Yes) { MessageState::TakenUp } else if !told.is_empty() && told.iter().all(|t| *t == Arrived::No) { MessageState::Waiting } else { MessageState::Unclear })
+            }
+        }
+    }
+    /// The ids of its lines hold the message's, in every way of talking.
+    fn in_log(&self, m: MessageId) -> bool { let m = m.to_string(); self.passed_on.iter().any(|l| l.0.contains(&m)) }
+
+    /// It has ended: tells of each message it was sent and never took up what became of it, right before the end itself. `true`: one of them may
+    /// have reached the agent, so what comes next is for the user to decide.
+    pub fn tell_fates(&self, sent: impl IntoIterator<Item = MessageId>, new: &mut Unsaved) -> bool {
+        let list = if new.extra.is_empty() { new.records.last_mut().map(|r| &mut r.events) } else { Some(&mut new.extra) };
+        let Some(end) = list.filter(|l| matches!(l.last(), Some(EventBody::RunEnded { .. }))) else { return false };
+        let (mut told, mut unsure, mut cut) = (vec![], false, !self.taken.is_empty() && self.undone != Some(true));
+        for message in sent {
+            unsure |= self.unread || self.in_log(message);
+            let Some(state) = self.fate(message) else { continue };
+            cut |= state == MessageState::TakenUp;
+            told.push(EventBody::MessageMoved { message, state });
+        }
+        // The agent had one and never began with it, or never got to say so: that is a turn cut off, not a chat that is done.
+        if cut { told.push(EventBody::TurnEnded { end: TurnEnd::CutOff, need: None }); }
+        new.order.extend(told.iter().map(|_| None));
+        let at = end.len() - 1;
+        end.splice(at..at, told);
+        unsure
+    }
+
     /// Settings it never got or never answered, for the next one. In the order they were given: a restart begins only when nothing is on its way.
     pub fn left_over(&self) -> Vec<EventBody> {
         let orders = self.orders.iter().filter_map(|o| match &o.1 { ToAgent::Set { setting, .. } => Some(setting), _ => None });
@@ -365,8 +411,8 @@ pub(crate) fn keep_unanswered(w: &Writer, run: RunId, list: &[(LineId, Setting)]
     Ok(())
 }
 
-/// The lines for a message. `Err(None)`: not now; `Err(Some(why))`: never.
-fn lines_for(store: &loaf_store::Store, plugin: &dyn Plugin, m: &loaf_store::SavedMessage) -> loaf_store::Result<Result<Vec<SendLine>, Option<String>>> {
+/// The lines for a message. `Err(None)`: not now; `Err(Some(why))`: never. `now`: break into the turn, if the agent can.
+fn lines_for(store: &loaf_store::Store, plugin: &dyn Plugin, m: &loaf_store::SavedMessage, now: bool) -> loaf_store::Result<Result<Vec<SendLine>, Option<String>>> {
     let (mut images, mut paths) = (vec![], vec![]);
     for a in &m.attachments {
         match a {
@@ -380,7 +426,9 @@ fn lines_for(store: &loaf_store::Store, plugin: &dyn Plugin, m: &loaf_store::Sav
         }
     }
     let pictures = !images.is_empty();
-    Ok(plugin.compose(&ToAgent::Message { message: m.id, text: m.text.clone(), images, paths, now: false }).map_err(|e| match e {
+    let compose = |now| plugin.compose(&ToAgent::Message { message: m.id, text: m.text.clone(), images: images.clone(), paths: paths.clone(), now });
+    // Accepted before it was known that the agent can't: then it goes like any other.
+    Ok(match compose(now) { Err(Refused::CannotDo) if now => compose(false), r => r }.map_err(|e| match e {
         Refused::NotNow(_) => None,
         Refused::CannotDo if pictures => Some("this agent takes no pictures".into()),
         e => Some(e.to_string()),
@@ -500,9 +548,21 @@ impl Heart {
                 }
                 continue;
             }
+            // What an earlier agent was sent and nobody could tell of. Before anything new goes out: it comes first.
+            if !run.looked_back && (run.history_has.1 || run.ready != Readiness::No) {
+                let here = sent_in(&self.store, chat, id)?;
+                let moves: Vec<_> = self.store.messages(MessageState::Sent)?.into_iter().filter(|m| m.chat == chat && !here.contains(&m.id)).map(|m| {
+                    let (has, all) = &run.history_has;
+                    EventBody::MessageMoved { message: m.id, state: if has.contains(&m.id) { MessageState::TakenUp } else if *all { MessageState::Waiting } else { MessageState::Unclear } }
+                }).collect();
+                let events = self.store.write(|w| w.add_events(chat, now(), moves))?;
+                run.looked_back = true;
+                self.saved(chat, events);
+                continue;
+            }
             let mut at_work = false;
             if let Some(m) = run.again.as_ref().and_then(|a| a.front().copied()) {
-                let lines = match self.store.message(m)?.filter(|m| m.state == MessageState::Sent).map(|m| lines_for(&self.store, &*run.plugin, &m)).transpose()? {
+                let lines = match self.store.message(m)?.filter(|m| m.state == MessageState::Sent).map(|m| lines_for(&self.store, &*run.plugin, &m, m.when == When::Now)).transpose()? {
                     Some(Ok(lines)) => Some(lines),
                     // The agent works on it. Asked again when that changes.
                     Some(Err(None)) => { at_work = true; None }
@@ -583,11 +643,13 @@ impl Heart {
             if run.next_answer().is_some() { continue; }
 
             let ready = run.ready;
-            if ready == Readiness::No { return Ok(()); }
             let after = ready == Readiness::ForTurn && run.on_way.is_empty() && run.taken.is_empty();
-            let Some(m) = self.store.messages(MessageState::Waiting)?.into_iter().find(|m| m.chat == chat && (m.when != When::After || after)) else { return Ok(()) };
+            // In a turn that takes nothing in, one can still break in. One at a time: until the first has begun, the agent's own line isn't known.
+            let (takes, breaks_in) = (ready != Readiness::No, ready != Readiness::No || run.was_ready && run.on_way.is_empty());
+            let waiting: Vec<_> = self.store.messages(MessageState::Waiting)?.into_iter().filter(|m| m.chat == chat).collect();
+            let Some(m) = waiting.iter().find(|m| m.when == When::Now && breaks_in).or_else(|| waiting.iter().find(|m| takes && (m.when != When::After || after))) else { return Ok(()) };
             let moved = |state| EventBody::MessageMoved { message: m.id, state };
-            let (events, lines) = match lines_for(&self.store, &*run.plugin, &m)? {
+            let (events, lines) = match lines_for(&self.store, &*run.plugin, m, m.when == When::Now && !after)? {
                 Ok(lines) if !lines.iter().any(too_long) => (vec![moved(MessageState::Sent)], lines),
                 Err(None) => return Ok(()),
                 // It would hold up everything behind it for good.
@@ -630,7 +692,7 @@ pub(crate) fn next_run(store: &Store, logs: &Path, keeper: &Result<PathBuf, Stri
 
 /// The messages that were sent to this run and nothing more is known of. Those of an earlier run are not simply sent again: nobody knows whether
 /// its agent had them.
-fn sent_in(store: &loaf_store::Store, chat: ChatId, run: RunId) -> loaf_store::Result<VecDeque<MessageId>> {
+pub(crate) fn sent_in(store: &loaf_store::Store, chat: ChatId, run: RunId) -> loaf_store::Result<VecDeque<MessageId>> {
     let mut sent: VecDeque<_> = store.messages(MessageState::Sent)?.into_iter().filter(|m| m.chat == chat).map(|m| m.id).collect();
     let (mut here, mut before) = (HashSet::new(), None);
     while !sent.is_empty() {

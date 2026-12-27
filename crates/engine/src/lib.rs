@@ -4,14 +4,16 @@
 //! - `commands`: what a screen can ask. `runs`: an agent at work, and what goes to it. Both are parts of the heart.
 //! - `screens` and `link`: the lines to screens and to a keeper. They decide nothing.
 //!
-//! Not there yet, and refused: `take_back`, `settle`, "send now" (22), `add_agent`, `trust_folder` (11). A message that was sent
-//! to an agent that died stays `Sent`, also when the chat is resumed (22).
+//! Not there yet, and refused: `add_agent`, `trust_folder` (11).
 //!
 //! How nothing is to be lost when the engine dies:
 //! - A run is saved before its keeper is started. A run without a log at the next start: its keeper is started then.
 //! - After a restart each open run's log is played to a new plug-in from the start. What it gives for records up to `read_pos` is
 //!   dropped, except its own lines for the agent: the keeper ignores those it had.
 //! - A message is saved as `Sent` before it goes to the keeper. After a restart what is still `Sent` is handed over again, with the same line id.
+//! - A message that was sent when its agent ended, and not taken up: not in the keeper's log, it never got there and waits again. Else the
+//!   agent's own history tells: it is there (`TakenUp`), it isn't (waits again), or nobody can tell (`Unclear`: the user is asked, `settle`).
+//!   Grok tells it only when it opens the chat again, so until then it stays `Sent`.
 //! - `Stop` and `Set` are answered when the keeper has them, `Close` and `Delete` when the agent has ended. A screen that got no answer asks again.
 //! - An answer to a question is saved before it goes to the keeper, and the first one counts. Who gave it is told when it is in the log. After a
 //!   restart what is still `Given` is handed over again, with the same line id.

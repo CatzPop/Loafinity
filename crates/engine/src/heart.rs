@@ -3,7 +3,7 @@
 //! What agents do is taken from the queue as it comes and saved together, one write per run. Everything else waits for that write, so whatever a
 //! screen asks or is told, the history is as far as the plug-ins are. Commands are in `commands`, what goes to the agents in `runs`.
 
-use crate::{link::Says, runs::{Run, keep_unanswered, next_run}, screens::{self, Screen, Seen}};
+use crate::{link::Says, runs::{Run, keep_unanswered, next_run, sent_in}, screens::{self, Screen, Seen}};
 use loaf_core::{Millis, command::*, event::*, ids::*};
 use loaf_pipe::Listener;
 use loaf_store::{After, SavedAgent, Store};
@@ -143,8 +143,18 @@ impl Heart {
         let Some(run) = self.runs.get_mut(&id) else { return };
         let (chat, agent, ended, closed) = (run.chat, run.agent.clone(), run.ended, run.ended && !run.closing.is_empty());
         let (may_go_on, deleted, resuming) = (run.may_go_on(), !run.deleting.is_empty(), run.resuming.clone());
+        let mut new = run.unsaved();
+        let mut unsure = false;
+        if ended {
+            // Those of which this very batch tells more are not among them.
+            let told: Vec<_> = new.records.iter().flat_map(|r| &r.events).chain(&new.extra).filter_map(|e| match e { EventBody::MessageMoved { message, .. } => Some(*message), _ => None }).collect();
+            match sent_in(&self.store, chat, id) {
+                Ok(sent) => unsure = run.tell_fates(sent.into_iter().filter(|m| !told.contains(m)), &mut new),
+                Err(e) => return self.not_saved(id, &e),
+            }
+        }
         // Told again each time a log is played.
-        let (new, abilities) = (run.unsaved(), run.abilities.take().filter(|new| !matches!(self.store.agent(&agent), Ok(Some(a)) if a.abilities == *new)));
+        let (new, abilities) = (new, run.abilities.take().filter(|new| !matches!(self.store.agent(&agent), Ok(Some(a)) if a.abilities == *new)));
         // Its end is what those wait for.
         let (answers, left_over) = if ended { (run.answers(), run.left_over()) } else { (vec![], vec![]) };
         let limits = new.records.iter().flat_map(|r| &r.events).any(|e| matches!(e, EventBody::LimitsSeen { .. }));
@@ -170,7 +180,7 @@ impl Heart {
                 if ended && (waits || go_on) {
                     // A message that came just as the agent ended by itself: the next one is saved together with that end, or it would seem
                     // that nothing more comes. After a crash in the middle of something the user decides.
-                    let go_on = go_on || may_go_on && !w.messages(MessageState::Sent)?.iter().any(|m| m.chat == chat);
+                    let go_on = go_on || may_go_on && !unsure && !w.messages(MessageState::Sent)?.iter().any(|m| m.chat == chat);
                     if go_on && let Some(c) = w.chat(chat)? {
                         match next_run(w, folder, keeper, c) { Ok(r) => next = Some(r), Err(e) => { tracing::error!(%chat, "no new agent to go on: {e}"); if !resuming.is_empty() { resumed = Err(e); } } }
                     }
