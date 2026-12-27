@@ -1,0 +1,407 @@
+//! Real keepers with real agents. The agents, engines and terminals are this test program itself, started again with `PLAY` set.
+
+use loaf_core::{ids::*, keeper::*, plugin::{Env, Launch}};
+use loaf_keeper::{log::Reader as LogReader, place, start, why_not_started};
+use std::{collections::BTreeMap, env, fs, io::{BufRead, Write}, os::windows::{io::AsRawHandle, process::CommandExt}, path::{Path, PathBuf}, process::{Child, Command, Stdio}, time::{Duration, Instant}};
+use windows_sys::Win32::{Foundation::*, System::{Console::*, JobObjects::*, Threading::*}, UI::WindowsAndMessaging::*};
+
+const SOON: Duration = Duration::from_secs(20);
+
+// ---- what this program plays when it is started again ----
+
+fn play(part: &str) -> Command {
+    let mut c = Command::new(env::current_exe().unwrap());
+    c.args(["--exact", "played_part", "--nocapture", "--test-threads=1"]).env("PLAY", part).creation_flags(CREATE_NO_WINDOW);
+    c
+}
+fn var(name: &str) -> String { env::var(name).unwrap() }
+fn say(line: impl std::fmt::Display) { let mut o = std::io::stdout().lock(); writeln!(o, "{line}").unwrap(); o.flush().unwrap(); }
+
+/// Does nothing in a normal test run.
+#[test]
+fn played_part() {
+    let Ok(part) = env::var("PLAY") else { return };
+    // The test program has begun a line of its own by now.
+    say("");
+    let lines = || std::io::stdin().lines().map_while(Result::ok);
+    match part.as_str() {
+        // Counts, and does the last hundred only when it is told to.
+        "count" => {
+            for i in 1..=10_000 {
+                if i == 9_901 { lines().next(); }
+                say(i);
+                if i % 10 == 0 { std::thread::sleep(Duration::from_millis(5)); }
+            }
+        }
+        "echo" => {
+            eprintln!("a complaint");
+            for l in lines() { say(format!("got {l}")); }
+            std::process::exit(7);
+        }
+        // Starts something that starts something, and never ends by itself.
+        "tree" => { let c = play("leaf").stdin(Stdio::null()).spawn().unwrap(); say(format!("pid {}", c.id())); std::thread::sleep(Duration::from_secs(600)); }
+        "leaf" => std::thread::sleep(Duration::from_secs(600)),
+        // Ends itself, but leaves something behind that holds its output open.
+        "leaves" => { let c = play("leaf").spawn().unwrap(); say(format!("pid {}", c.id())); std::process::exit(0); }
+        // Whether a console of ours can be seen, also of something started without any care.
+        "window" => {
+            let seen = unsafe { let w = GetConsoleWindow(); !w.is_null() && IsWindowVisible(w) != 0 };
+            say(format!("seen {seen}"));
+            if env::var("DEEPER").is_err() { play("window").creation_flags(0).env("DEEPER", "1").status().unwrap(); }
+        }
+        "terminal" => {
+            let s = start(var("KEEPER").as_ref(), var("SPEC").as_ref()).unwrap();
+            fs::write(var("OUT"), format!("{} {}", s.pid, s.free)).unwrap();
+            match var("THEN").as_str() {
+                "ctrl-c" => unsafe { GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0); GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, 0); },
+                "exit" => std::process::exit(0),
+                _ => {}
+            }
+            std::thread::sleep(Duration::from_secs(600));
+        }
+        "engine" => tokio::runtime::Runtime::new().unwrap().block_on(engine()),
+        other => panic!("{other}"),
+    }
+    std::process::exit(0);
+}
+
+/// Writes down each record as the engine will do with its database: what came, and where it is, in one step.
+async fn engine() {
+    let book = PathBuf::from(var("OUT"));
+    let old = fs::read_to_string(&book).unwrap_or_default();
+    let whole = old.rfind('\n').map_or(0, |i| i + 1);
+    let mut f = fs::OpenOptions::new().write(true).create(true).truncate(false).open(&book).unwrap();
+    f.set_len(whole as u64).unwrap();
+    std::io::Seek::seek(&mut f, std::io::SeekFrom::End(0)).unwrap();
+    let have = old[..whole].lines().last().map_or(0, |l| l.split(' ').next().unwrap().parse::<u64>().unwrap());
+    let (mut r, mut w) = loaf_pipe::connect(&var("PIPE"), SOON).await.unwrap();
+    w.send(&ToKeeper::Hello { protocol: PROTOCOL }).await.unwrap();
+    w.send(&ToKeeper::ReadFrom { pos: have + 1 }).await.unwrap();
+    // Sent by every engine; only the first may arrive.
+    w.send(&ToKeeper::Deliver { id: "early".into(), line: "early".into() }).await.unwrap();
+    while let Ok(Some(m)) = r.next::<FromKeeper>().await {
+        if let FromKeeper::Record { record } = m {
+            let what = match record.what { Said::In { line, .. } => line, Said::Out { id, .. } => format!("out {id}"), Said::Ended { .. } => "ended".into(), _ => "-".into() };
+            f.write_all(format!("{} {what}\n", record.pos).as_bytes()).unwrap();
+        }
+    }
+}
+
+// ---- help ----
+
+struct Run { dir: tempfile::TempDir, spec: KeeperSpec, pid: u32 }
+
+fn prepare(part: &str) -> Run {
+    let dir = tempfile::tempdir().unwrap();
+    let c = play(part);
+    let launch = Launch { program: c.get_program().into(), args: c.get_args().map(|a| a.to_str().unwrap().into()).collect(), env: Env(BTreeMap::from([("PLAY".into(), part.into())])), cwd: dir.path().into() };
+    let spec = KeeperSpec { run: RunId::new(), chat: ChatId::new(), launch, log: dir.path().join("logs").join("run.log"), pipe: format!("loaf-test-{}", uuid::Uuid::new_v4()) };
+    Run { dir, spec, pid: 0 }
+}
+
+fn keeper() -> &'static Path { env!("CARGO_BIN_EXE_loaf-keeper").as_ref() }
+
+impl Run {
+    fn file(&self) -> PathBuf { let f = self.dir.path().join("spec.json"); fs::write(&f, serde_json::to_vec(&self.spec).unwrap()).unwrap(); f }
+    fn start(mut self) -> Self { self.pid = start(keeper(), &self.file()).unwrap().pid; self }
+    async fn connect(&self) -> Line {
+        let (r, mut w) = loaf_pipe::connect(&self.spec.pipe, SOON).await.unwrap();
+        w.send(&ToKeeper::Hello { protocol: PROTOCOL }).await.unwrap();
+        let mut l = Line { r, w };
+        match l.next().await { Some(FromKeeper::Hello { protocol: PROTOCOL, run, .. }) if run == self.spec.run => l, other => panic!("{other:?}") }
+    }
+    fn log(&self) -> Vec<Said> {
+        let mut r = LogReader::open(&self.spec.log, 1).unwrap();
+        std::iter::from_fn(|| r.next().unwrap()).map(|r| r.what).collect()
+    }
+}
+/// Whatever a test did, nothing of it stays.
+impl Drop for Run { fn drop(&mut self) { if self.pid != 0 { kill(self.pid); wait_gone(self.pid); } } }
+
+struct Line { r: loaf_pipe::Reader, w: loaf_pipe::Writer }
+impl Line {
+    async fn next(&mut self) -> Option<FromKeeper> { tokio::time::timeout(SOON, self.r.next()).await.expect("the keeper says nothing").unwrap() }
+    async fn send(&mut self, m: ToKeeper) { self.w.send(&m).await.unwrap(); }
+    async fn deliver(&mut self, id: &str, line: &str) { self.send(ToKeeper::Deliver { id: id.into(), line: line.into() }).await; }
+    /// The next message that isn't a record.
+    async fn answer(&mut self) -> FromKeeper { loop { match self.next().await.unwrap() { FromKeeper::Record { .. } => {} m => return m } } }
+    async fn line(&mut self, begin: &str) -> String {
+        loop { if let FromKeeper::Record { record: Record { what: Said::In { line, .. }, .. } } = self.next().await.expect("the keeper went away") && line.starts_with(begin) { return line; } }
+    }
+    async fn until_ended(&mut self) -> (Option<i32>, bool) {
+        loop { if let FromKeeper::Record { record: Record { what: Said::Ended { code, asked }, .. } } = self.next().await.expect("the keeper went away") { return (code, asked); } }
+    }
+}
+
+fn alive(pid: u32) -> bool {
+    unsafe {
+        let h = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        if h.is_null() { return false; }
+        let r = WaitForSingleObject(h, 0) == WAIT_TIMEOUT;
+        CloseHandle(h);
+        r
+    }
+}
+fn kill(pid: u32) { unsafe { let h = OpenProcess(PROCESS_TERMINATE, 0, pid); if !h.is_null() { TerminateProcess(h, 1); CloseHandle(h); } } }
+fn wait_gone(pid: u32) -> bool { wait(|| !alive(pid)) }
+fn wait(mut done: impl FnMut() -> bool) -> bool {
+    let t = Instant::now();
+    while !done() { if t.elapsed() > SOON { return false; } std::thread::sleep(Duration::from_millis(10)); }
+    true
+}
+
+// ---- the tests ----
+
+/// Risk 1 of the design.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hundred_engines_ended_by_force_and_nothing_lost_or_doubled() {
+    let run = prepare("count").start();
+    let book = run.dir.path().join("book");
+    let engine = || play("engine").env("PIPE", &run.spec.pipe).env("OUT", &book).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+    let size = || fs::metadata(&book).map_or(0, |m| m.len());
+    let mut wrote_something = 0;
+    for i in 0..100u64 {
+        let before = size();
+        let mut e = engine();
+        // At different moments: some before they are connected, most in the middle of writing.
+        let t = Instant::now();
+        if i % 5 != 0 { while size() == before && t.elapsed() < Duration::from_secs(2) { tokio::time::sleep(Duration::from_millis(1)).await; } }
+        tokio::time::sleep(Duration::from_millis(i % 7)).await;
+        e.kill().unwrap();
+        e.wait().unwrap();
+        wrote_something += u32::from(size() > before);
+    }
+    assert!(wrote_something >= 50, "only {wrote_something} engines got to work, so this proves little");
+    let mut e = engine();
+    assert!(wait(|| fs::read_to_string(&book).is_ok_and(|b| b.ends_with(" ended\n"))), "the last engine doesn't get to the end");
+    e.kill().unwrap();
+    e.wait().unwrap();
+    let book = fs::read_to_string(&book).unwrap();
+    let lines: Vec<_> = book.lines().map(|l| l.split_once(' ').unwrap()).collect();
+    assert_eq!(lines.iter().map(|l| l.0.parse().unwrap()).collect::<Vec<u64>>(), (1..=lines.len() as u64).collect::<Vec<_>>());
+    assert_eq!(lines.iter().filter_map(|l| l.1.parse().ok()).collect::<Vec<u32>>(), (1..=10_000).collect::<Vec<_>>());
+    assert_eq!(lines.iter().filter(|l| l.1 == "out early").count(), 1);
+}
+
+/// Risk 3 of the design: whoever started the engine goes, the keeper stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn lives_on_when_what_started_it_is_closed() {
+    if again_outside_of_cargo("lives_on_when_what_started_it_is_closed") { return; }
+    // A terminal gets Ctrl+C and Ctrl+Break and is closed; another program ends with all it holds in a job; and the one that logs in just ends.
+    for (then, in_job, flags) in [("ctrl-c", false, CREATE_NO_WINDOW), ("wait", true, CREATE_NO_WINDOW), ("exit", false, DETACHED_PROCESS)] {
+        let mut run = prepare("echo");
+        let out = run.dir.path().join("pid");
+        let job = Job::new();
+        // Its output is a pipe: it must close with the terminal, and not stay open in the keeper's hands.
+        let mut terminal = play("terminal").env("KEEPER", keeper()).env("SPEC", run.file()).env("OUT", &out).env("THEN", then).creation_flags(flags | CREATE_NEW_PROCESS_GROUP).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        if in_job { job.take(&terminal); }
+        terminal.stdin.take();
+        let mut text = String::new();
+        assert!(wait(|| { text = fs::read_to_string(&out).unwrap_or_default(); text.contains(' ') }), "{then}: no keeper was started");
+        let (pid, free) = text.split_once(' ').unwrap();
+        run.pid = pid.parse().unwrap();
+        assert_eq!(free, "true", "{then}: the place where this test runs lets no program go free");
+        let mut line = run.connect().await;
+        drop(job);
+        if !in_job { terminal.kill().ok(); }
+        terminal.wait().unwrap();
+        let output = terminal.stdout.take().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || { std::io::BufReader::new(output).lines().count(); tx.send(()).ok(); });
+        assert!(rx.recv_timeout(SOON).is_ok(), "{then}: the keeper holds on to the terminal's output");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        line.send(ToKeeper::ReadFrom { pos: 1 }).await;
+        line.deliver("a", "still there").await;
+        assert_eq!(line.line("got").await, "got still there", "{then}");
+    }
+}
+
+/// Cargo holds all it starts in a job that lets nothing go, so nothing in there can show what a keeper does elsewhere. This runs one
+/// test again as a child of the desktop, which is in no job. `false`: this is that run, or there is no cargo around it.
+fn again_outside_of_cargo(test: &str) -> bool {
+    let mut in_job = 0;
+    unsafe { IsProcessInJob(GetCurrentProcess(), std::ptr::null_mut(), &mut in_job) };
+    if in_job == 0 || env::args().any(|a| a == "outside") { return false; }
+    let line = format!("\"{}\" --exact {test} --skip outside", env::current_exe().unwrap().display());
+    let mut line: Vec<u16> = line.encode_utf16().chain([0]).collect();
+    unsafe {
+        let mut pid = 0;
+        GetWindowThreadProcessId(GetShellWindow(), &mut pid);
+        let desktop = OpenProcess(PROCESS_CREATE_PROCESS, 0, pid);
+        assert!(!desktop.is_null(), "this test needs a desktop");
+        let mut size = 0;
+        InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &mut size);
+        let mut list = vec![0usize; size.div_ceil(size_of::<usize>())];
+        let mut start: STARTUPINFOEXW = std::mem::zeroed();
+        start.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+        start.lpAttributeList = list.as_mut_ptr().cast();
+        assert!(InitializeProcThreadAttributeList(start.lpAttributeList, 1, 0, &mut size) != 0);
+        assert!(UpdateProcThreadAttribute(start.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_PARENT_PROCESS as usize, (&raw const desktop).cast(), size_of::<HANDLE>(), std::ptr::null_mut(), std::ptr::null()) != 0);
+        let mut p: PROCESS_INFORMATION = std::mem::zeroed();
+        let done = CreateProcessW(std::ptr::null(), line.as_mut_ptr(), std::ptr::null(), std::ptr::null(), 0, CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT, std::ptr::null(), std::ptr::null(), &start.StartupInfo, &mut p);
+        assert!(done != 0, "{}", std::io::Error::last_os_error());
+        let mut code = 1;
+        if WaitForSingleObject(p.hProcess, 180_000) == WAIT_OBJECT_0 { GetExitCodeProcess(p.hProcess, &mut code); } else { TerminateProcess(p.hProcess, 1); }
+        for h in [p.hThread, p.hProcess, desktop] { CloseHandle(h); }
+        assert_eq!(code, 0, "it failed outside of cargo; to see why, start {} {test} from a terminal", env::current_exe().unwrap().display());
+    }
+    true
+}
+
+struct Job(HANDLE);
+impl Job {
+    fn new() -> Self {
+        unsafe {
+            let j = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            let mut i: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            i.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+            assert!(SetInformationJobObject(j, JobObjectExtendedLimitInformation, (&raw const i).cast(), size_of_val(&i) as u32) != 0);
+            Self(j)
+        }
+    }
+    fn take(&self, c: &Child) { assert!(unsafe { AssignProcessToJobObject(self.0, c.as_raw_handle()) } != 0); }
+}
+impl Drop for Job { fn drop(&mut self) { unsafe { CloseHandle(self.0); } } }
+unsafe impl Send for Job {}
+unsafe impl Sync for Job {}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn passes_a_line_on_once() {
+    let run = prepare("echo").start();
+    let mut l = run.connect().await;
+    l.send(ToKeeper::ReadFrom { pos: 0 }).await;
+    l.deliver("a", "one").await;
+    l.deliver("a", "one").await;
+    l.deliver("b", "two\nlines").await;
+    l.deliver("c", "three").await;
+    assert_eq!(l.answer().await, FromKeeper::Delivered { id: "a".into(), again: false });
+    assert_eq!(l.answer().await, FromKeeper::Delivered { id: "a".into(), again: true });
+    assert!(matches!(l.answer().await, FromKeeper::NotDelivered { .. }));
+    assert_eq!(l.answer().await, FromKeeper::Delivered { id: "c".into(), again: false });
+    drop(l);
+    // Another engine that doesn't know what the first one did.
+    let mut l = run.connect().await;
+    l.deliver("a", "one").await;
+    assert_eq!(l.answer().await, FromKeeper::Delivered { id: "a".into(), again: true });
+    l.send(ToKeeper::End { wait_ms: 20_000 }).await;
+    l.send(ToKeeper::ReadFrom { pos: 1 }).await;
+    assert_eq!(l.until_ended().await, (Some(7), true), "it could end by itself, with its own code");
+    l.deliver("d", "late").await;
+    assert!(matches!(l.answer().await, FromKeeper::NotDelivered { .. }));
+    l.deliver("a", "one").await;
+    assert_eq!(l.answer().await, FromKeeper::Delivered { id: "a".into(), again: true });
+    drop(l);
+    assert!(wait_gone(run.pid), "the keeper stays after the end");
+    let log = run.log();
+    assert!(matches!(log.first(), Some(Said::Started { .. })) && matches!(log.last(), Some(Said::Ended { .. })));
+    assert!(log.contains(&Said::Err { line: "a complaint".into() }));
+    assert_eq!(log.iter().filter_map(|s| match s { Said::In { line, .. } if line.starts_with("got") => Some(line.as_str()), _ => None }).collect::<Vec<_>>(), ["got one", "got three"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn serves_one_engine_at_a_time() {
+    let run = prepare("echo").start();
+    let mut old = run.connect().await;
+    // Someone who says nothing sensible doesn't push it out.
+    let (_r, mut stranger) = loaf_pipe::connect(&run.spec.pipe, SOON).await.unwrap();
+    stranger.send(&serde_json::json!({ "kind": "something new" })).await.unwrap();
+    old.send(serde_json::from_str(r#"{"kind":"something new"}"#).unwrap()).await;
+    old.deliver("a", "one").await;
+    assert_eq!(old.next().await, Some(FromKeeper::Delivered { id: "a".into(), again: false }));
+    let mut new = run.connect().await;
+    assert_eq!((old.next().await, old.next().await), (Some(FromKeeper::Replaced), None));
+    new.deliver("b", "two").await;
+    assert_eq!(new.next().await, Some(FromKeeper::Delivered { id: "b".into(), again: false }));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ends_the_whole_tree() {
+    let pid = |l: String| l[4..].parse::<u32>().unwrap();
+    // Asked to, by an agent that doesn't listen.
+    let run = prepare("tree").start();
+    let mut l = run.connect().await;
+    l.send(ToKeeper::ReadFrom { pos: 1 }).await;
+    let leaf = pid(l.line("pid").await);
+    assert!(alive(leaf));
+    l.send(ToKeeper::End { wait_ms: 200 }).await;
+    assert!(l.until_ended().await.1);
+    assert!(wait_gone(leaf));
+    // The keeper itself is ended by force.
+    let run = prepare("tree").start();
+    let mut l = run.connect().await;
+    l.send(ToKeeper::ReadFrom { pos: 1 }).await;
+    let leaf = pid(l.line("pid").await);
+    kill(run.pid);
+    assert!(wait_gone(leaf));
+    assert!(!matches!(run.log().last(), Some(Said::Ended { .. })));
+    // The agent ends and leaves something behind.
+    let run = prepare("leaves").start();
+    let mut l = run.connect().await;
+    l.send(ToKeeper::ReadFrom { pos: 1 }).await;
+    let leaf = pid(l.line("pid").await);
+    assert_eq!(l.until_ended().await, (Some(0), false));
+    assert!(wait_gone(leaf));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_window_shows() {
+    let run = prepare("window").start();
+    let mut l = run.connect().await;
+    l.send(ToKeeper::ReadFrom { pos: 1 }).await;
+    assert_eq!((l.line("seen").await, l.line("seen").await), ("seen false".into(), "seen false".into()));
+    unsafe extern "system" fn each(w: HWND, about: LPARAM) -> i32 {
+        unsafe {
+            let about = &mut *(about as *mut (u32, bool));
+            let mut pid = 0;
+            GetWindowThreadProcessId(w, &mut pid);
+            about.1 |= pid == about.0 && IsWindowVisible(w) != 0;
+        }
+        1
+    }
+    let mut about = (run.pid, false);
+    unsafe { EnumWindows(Some(each), &raw mut about as LPARAM) };
+    assert!(!about.1, "the keeper has a window");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn says_why_an_agent_does_not_start() {
+    let broken: [fn(&mut Launch); 2] = [|l| l.program = "loaf-no-such-program".into(), |l| l.cwd = r"C:\loaf\no\such\folder".into()];
+    for change in broken {
+        let mut run = prepare("echo");
+        change(&mut run.spec.launch);
+        let run = run.start();
+        let mut l = run.connect().await;
+        l.send(ToKeeper::ReadFrom { pos: 1 }).await;
+        assert!(matches!(l.next().await, Some(FromKeeper::Record { record: Record { pos: 1, what: Said::CouldNotStart { reason }, .. } }) if reason.starts_with("there is no")));
+        drop(l);
+        assert!(wait_gone(run.pid));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn never_writes_over_a_log() {
+    let mut run = prepare("echo");
+    fs::create_dir_all(run.spec.log.parent().unwrap()).unwrap();
+    fs::write(&run.spec.log, "an older run").unwrap();
+    let file = run.file();
+    run.pid = start(keeper(), &file).unwrap().pid;
+    assert!(wait_gone(run.pid));
+    assert_eq!(fs::read_to_string(&run.spec.log).unwrap(), "an older run");
+    assert!(why_not_started(&file).is_some() && !file.exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn runs_from_its_own_copy() {
+    let mut run = prepare("echo");
+    let (app, bin) = (run.dir.path().join("app.exe"), run.dir.path().join("bin"));
+    fs::copy(keeper(), &app).unwrap();
+    run.pid = start(&place(&bin, &app).unwrap(), &run.file()).unwrap().pid;
+    let mut l = run.connect().await;
+    // An update: the app's own file is free, and the copy in use stays.
+    fs::write(&app, "a newer version").unwrap();
+    place(&bin, &app).unwrap();
+    assert_eq!(fs::read_dir(&bin).unwrap().count(), 2);
+    l.send(ToKeeper::ReadFrom { pos: 1 }).await;
+    l.deliver("a", "hello").await;
+    assert_eq!(l.line("got").await, "got hello");
+}

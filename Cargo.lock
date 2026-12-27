@@ -712,14 +712,13 @@ dependencies = [
 name = "loaf-keeper"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "loaf-core",
  "loaf-pipe",
  "serde",
  "serde_json",
  "tempfile",
+ "thiserror",
  "tokio",
- "tracing",
  "uuid",
  "windows-sys 0.101.0",
 ]
