@@ -81,7 +81,7 @@ fn one_that_may_have_something_to_do_is_left_alone() {
     assert!(w.line(&cron).running);
     // Nothing starts the next one by itself, so who ends it for a setting is told.
     assert_eq!(w.loaf(&["set", &cron, "--add-folder", w.dir.path().join("agent").to_str().unwrap()])["kind"], "ok");
-    assert_eq!(count(&w.history(&cron), |e| matches!(e, EventBody::Notice { level: NoticeLevel::Warning, text } if text.contains("what it planned for later waits"))), 1);
+    assert_eq!(count(&w.history(&cron), |e| matches!(e, EventBody::Notice { level: NoticeLevel::Warning, text } if text.contains("what it planned for later"))), 1);
 }
 
 /// "Always" is for this agent only when Claude doesn't write it in a file: the next one would ask again.

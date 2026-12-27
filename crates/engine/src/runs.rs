@@ -20,7 +20,8 @@ const TRY_AGAIN: Duration = Duration::from_secs(1);
 /// Longer, because the whole log is read again.
 const AFTER_NOT_SAVED: Duration = Duration::from_secs(5);
 const DAY: Millis = 24 * 60 * 60 * 1000;
-/// Claude's tool that plans turns for later. By its docs the next agent of a chat takes up what an earlier one planned.
+/// Claude's tool that plans turns for later. By its docs the next agent of a chat takes up what an earlier one planned; the tool's own words say it is gone.
+/// Until that is tried, nothing depends on the one or the other but how long an agent stays.
 const PLANS: &str = "CronCreate";
 /// Until when such a turn may still come.
 fn planned_until(input: &Value, at: Millis) -> Millis {
@@ -449,7 +450,7 @@ impl Run {
             },
             (self.allowed_here != (false, false)).then(|| "it asks again for what you allowed only for this session".into()),
             (self.wakes >= now()).then(|| "if it was to wake up by itself soon, it doesn't".into()),
-            (self.planned >= now()).then(|| "what it planned for later waits until the chat goes on".into()),
+            (self.planned >= now()).then(|| "what it planned for later doesn't come while no agent runs".into()),
         ].into_iter().flatten().collect();
         (!lost.is_empty()).then(|| format!("The agent is ended for a new setting, and started again when the chat goes on: {}.", lost.join("; ")))
     }
