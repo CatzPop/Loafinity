@@ -612,3 +612,35 @@ async fn a_message_that_may_go_out_again_is_not_at_rest_and_not_stopped() {
     let no = w.loaf(&["stop", &name]);
     assert_eq!((w.line(&name).state, no["problem"]["kind"].as_str()), (loaf_core::status::ChatState::Working, Some("failed")), "{no}");
 }
+
+/// The agent is idle and was told to end, and hasn't yet.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_comes_while_an_idle_agent_ends_goes_to_the_next_one() {
+    for resume in [false, true] {
+        let mut w = World::asleep(Talk::Claude, json!({}));
+        w.env.push(("LOAF_IDLE".into(), "1".into()));
+        let (chat, run, first) = w.half_started(&w.setup(), "one", false);
+        let mut l = loaf_pipe::Listener::bind(&format!("loaf-keeper-{run}")).unwrap();
+        w.start_engine();
+        let (mut r, mut to, _) = engine(&mut l).await;
+        begins(&mut to, run, chat).await;
+        let (id, line) = deliver(&mut r).await;
+        let moved = |state: &str| json!({ "type": "command_lifecycle", "command_uuid": first, "state": state });
+        let init = json!({ "type": "system", "subtype": "init", "session_id": "s1", "claude_code_version": "1.0" });
+        play(&mut to, [record(4, Said::Out { id, line }), says(5, moved("started")), says(6, init), says(7, json!({ "type": "result", "subtype": "success" })), says(8, moved("completed"))]).await;
+        assert!(matches!(next(&mut r).await, ToKeeper::End { .. }));
+        let (mut screen, mut say) = connect(&w, vec![]).await;
+        let asked = tell(&mut say, if resume { Command::Resume { chat } } else { Command::Send { chat, text: "two".into(), attachments: vec![], when: When::Soon } }).await;
+        if !resume { assert!(matches!(answered(&mut screen).await, (id, Ok(Reply::Accepted { .. })) if id == asked)); }
+        assert!(tokio::time::timeout(Duration::from_millis(500), r.next::<ToKeeper>()).await.is_err(), "an agent that is ending is given more");
+        to.send(&record(9, Said::Ended { code: Some(0), asked: true })).await.unwrap();
+        if resume { assert_eq!(answered(&mut screen).await, (asked, Ok(Reply::Ok))); }
+        let name = chat.to_string();
+        wait_for("the next one is started", || starts(&w.history(&name)) == 2);
+        let all = w.history(&name);
+        let end = all.iter().position(|e| matches!(e.body, EventBody::RunEnded { end: RunEnd::Asked, .. })).unwrap();
+        assert!(matches!(all[end + 1].body, EventBody::RunStarted { resumed: true, .. }), "{all:#?}");
+        assert_eq!(still_waits(&all), 0);
+        w.loaf(&["close", &name]);
+    }
+}

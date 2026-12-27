@@ -21,6 +21,8 @@
 //! - A setting is saved before it goes to the keeper, until the agent has answered it or has ended: then the next one starts with it.
 //! - A message that waits when its agent ends starts the next one if the agent was idle; else the chat says that it waits. So it does too when
 //!   the agent ended before its first turn: the next one might end the same way, and so on for good.
+//! - An agent that did nothing for `Options::idle` is ended, and the next message starts it again. Not when work of its may go on, or when nobody
+//!   can tell (`rest_idle` in `runs`). A message that comes while it ends waits for the next one.
 //! - A setting an agent can't take while it runs ends it between two turns, and the next message starts it again with that.
 
 mod agents;
@@ -36,17 +38,19 @@ use loaf_pipe::Listener;
 use loaf_store::Store;
 use std::{env, path::PathBuf, time::{Duration, Instant}};
 
-pub struct Options { /** History, logs and the keeper's copy. */ pub data: PathBuf, pub pipe: String, /** The keeper's program. */ pub keeper: PathBuf }
+pub struct Options { /** History, logs and the keeper's copy. */ pub data: PathBuf, pub pipe: String, /** The keeper's program. */ pub keeper: PathBuf, /** An agent that did nothing for so long is ended. */ pub idle: Duration }
+
+const IDLE: Duration = Duration::from_secs(30 * 60);
 
 impl Options {
-    /// `LOAF_DATA`, `LOAF_PIPE` and `LOAF_KEEPER`, for tests; else the usual places.
+    /// `LOAF_DATA`, `LOAF_PIPE`, `LOAF_KEEPER` and `LOAF_IDLE` (seconds), for tests; else the usual ones.
     pub fn from_env() -> Result<Self> {
         let var = |n: &str| env::var_os(n).filter(|v| !v.is_empty());
         let data = match var("LOAF_DATA") { Some(d) => d.into(), None => dirs::data_local_dir().context("Windows names no folder for the data of apps")?.join("Loafinity") };
         let keeper = match var("LOAF_KEEPER") { Some(k) => k.into(), None => env::current_exe()?.with_file_name("loaf-keeper.exe") };
         // The keeper works in another folder, and gets paths in this one.
         let data = std::path::absolute(data)?;
-        Ok(Self { data, pipe: var("LOAF_PIPE").and_then(|p| p.into_string().ok()).unwrap_or_else(default_pipe), keeper })
+        Ok(Self { data, pipe: var("LOAF_PIPE").and_then(|p| p.into_string().ok()).unwrap_or_else(default_pipe), keeper, idle: var("LOAF_IDLE").and_then(|s| s.to_str()?.parse().ok()).map_or(IDLE, Duration::from_secs) })
     }
 }
 
@@ -75,7 +79,7 @@ pub fn run(o: Options) -> Result<()> {
     let keeper = loaf_keeper::place(&o.data.join("keeper"), &o.keeper).map_err(|e| format!("the program that holds agents can't be used ({}): {e}", o.keeper.display()));
     if let Err(e) = &keeper { tracing::error!("{e}"); }
     // On this thread, not on one of the runtime's: the database makes it wait.
-    runtime.block_on(heart::run(store, o.data.join("runs"), keeper, listener))?;
+    runtime.block_on(heart::run(store, o.data.join("runs"), keeper, o.idle, listener))?;
     runtime.shutdown_timeout(Duration::from_secs(1));
     Ok(())
 }

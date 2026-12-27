@@ -141,7 +141,7 @@ impl Heart {
     /// The agent that is to take a message: `None` is the one that runs, else it is a new one that isn't saved yet.
     fn run_for_message(&mut self, c: &loaf_store::SavedChat) -> Result<Option<Run>, Problem> {
         match self.run_of(c.line.id) {
-            Some(r) if r.ending() => Err(failed("the agent of this chat is just being ended; send it again in a moment")),
+            Some(r) if r.ending_for_somebody() => Err(failed("the agent of this chat is just being ended; send it again in a moment")),
             // The chat shows why.
             Some(r) if r.given_up => Err(failed("the agent couldn't begin and is just being ended; send it again in a moment")),
             Some(_) => Ok(None),
@@ -219,8 +219,8 @@ impl Heart {
     fn resume(&mut self, id: CommandId, chat: ChatId) -> Result<bool, Problem> {
         let (c, at) = (self.chat(chat)?, now());
         match self.run_of(chat) {
-            Some(r) if r.ending() || r.given_up => return Err(failed("the agent of this chat is just being ended; try again in a moment")),
-            Some(r) if !r.is_open() => { r.resuming.push(id); return Ok(false); }
+            Some(r) if r.ending_for_somebody() || r.given_up => return Err(failed("the agent of this chat is just being ended; try again in a moment")),
+            Some(r) if !r.is_open() || r.resting() => { r.resuming.push(id); return Ok(false); }
             Some(_) => return self.add(id, chat, vec![]).map(|()| true),
             None if c.status.running => return Err(failed(UNREACHABLE)),
             None => {}

@@ -8,7 +8,7 @@
 use crate::{heart::{Heart, Msg, now}, link::{self, Says, Start}};
 use loaf_agent_acp::Acp;
 use loaf_agent_claude::Claude;
-use loaf_core::{command::*, event::*, ids::*, keeper::*, plugin::*, status::Status};
+use loaf_core::{Millis, command::*, event::*, ids::*, keeper::*, plugin::*, status::Status};
 use loaf_store::{AskState, FromRecord, SavedAsk, SavedChat, Store, Writer};
 use std::{collections::{BTreeMap, HashSet, VecDeque}, env, path::{Path, PathBuf}, time::Duration};
 use tokio::sync::mpsc::UnboundedSender;
@@ -17,6 +17,9 @@ use tokio::sync::mpsc::UnboundedSender;
 const TRY_AGAIN: Duration = Duration::from_secs(1);
 /// Longer, because the whole log is read again.
 const AFTER_NOT_SAVED: Duration = Duration::from_secs(5);
+/// Tools of Claude that make it begin a turn by itself later, or go on without telling it as work in the background. Whether that is still to come
+/// can't be told, so an agent that used one is never taken for idle.
+const GOES_ON: [&str; 3] = ["ScheduleWakeup", "CronCreate", "Monitor"];
 /// How long an agent gets to end by itself.
 const END_WITHIN_MS: u64 = 5000;
 
@@ -93,6 +96,12 @@ pub(crate) struct Run {
     tools: HashSet<ToolId>,
     /// Whether the last turn of this run left something undone: it is still going, was cut off, or waits for work in the background. `None`: there was none.
     undone: Option<bool>,
+    /// It used one of `GOES_ON`, or an earlier run of its chat did. `None`: not in this run, and the earlier ones weren't looked at.
+    goes_on: Option<bool>,
+    /// When it last did something or was given a line, by its log: so it stays the same when the engine is started again.
+    last: Millis,
+    /// It is being ended because it was idle. The next message, or a resume, starts the next one.
+    resting: bool,
     pub ended: bool,
     pub abilities: Option<Abilities>,
     /// Something changed that may let a line go out.
@@ -118,14 +127,14 @@ impl Run {
         let start = Start { program, spec: KeeperSpec { run: spec.run, chat, launch: plugin.launch(), log, pipe }, file, fresh: saved == 0 };
         Self {
             chat, agent, talk, spec, start, plugin, link: 0, to: None, goal: None, open: false, lost: 0, at: 0, saved, shown: saved, ready: Readiness::No, was_ready: false, history_has: (HashSet::new(), false), looked_back: false, given_up: false, undelivered: vec![], passed_on: HashSet::new(), not_back: HashSet::new(), on_way: HashSet::new(), taken: HashSet::new(),
-            again: None, orders: vec![], answering: vec![], answered: vec![], resuming: vec![], closing: vec![], deleting: vec![], restarting: vec![], unanswered: vec![], fewer_unanswered: false, unread: false, had: vec![], records: vec![], extra: vec![], order: vec![], unfinished: vec![], tools: HashSet::new(), undone: None, ended: false, abilities: None, stir: false, timer: false,
+            again: None, orders: vec![], answering: vec![], answered: vec![], resuming: vec![], closing: vec![], deleting: vec![], restarting: vec![], unanswered: vec![], fewer_unanswered: false, unread: false, had: vec![], records: vec![], extra: vec![], order: vec![], unfinished: vec![], tools: HashSet::new(), undone: None, goes_on: None, last: 0, resting: false, ended: false, abilities: None, stir: false, timer: false,
         }
     }
 
     /// The same run from the start of its log, because something of it couldn't be saved. `saved`: up to there it is.
     fn anew(self, saved: u64) -> Self {
         let new = Self::new(self.chat, (self.agent, self.talk), self.spec, self.start.spec.log, self.start.spec.pipe, self.start.program, saved);
-        Self { shown: self.shown.max(saved), undelivered: self.undelivered, orders: self.orders.into_iter().map(|(c, o, _)| (c, o, None)).collect(), closing: self.closing, deleting: self.deleting, restarting: self.restarting, had: self.had, answering: self.answering, answered: self.answered, resuming: self.resuming, unanswered: self.unanswered, fewer_unanswered: self.fewer_unanswered, given_up: self.given_up, ..new }
+        Self { shown: self.shown.max(saved), undelivered: self.undelivered, orders: self.orders.into_iter().map(|(c, o, _)| (c, o, None)).collect(), closing: self.closing, deleting: self.deleting, restarting: self.restarting, had: self.had, answering: self.answering, answered: self.answered, resuming: self.resuming, unanswered: self.unanswered, fewer_unanswered: self.fewer_unanswered, given_up: self.given_up, resting: self.resting, ..new }
     }
 
     /// The plug-in isn't yet where the screens are, so what is being written now isn't known.
@@ -216,6 +225,7 @@ impl Run {
             _ => {}
         }
         let mut out = self.plugin.on_record(r.at, &r.what);
+        if matches!(r.what, Said::Out { .. }) || out.iter().any(|o| matches!(o, Out::Event(_) | Out::Live(_))) { self.last = r.at; }
         let end = match r.what {
             Said::Ended { asked: true, .. } => Some(RunEnd::Asked),
             Said::Ended { code, .. } => Some(RunEnd::Died { code }),
@@ -269,7 +279,10 @@ impl Run {
     }
     fn happened(&mut self, e: &EventBody) {
         match e {
-            EventBody::ToolStarted { tool, .. } => { self.tools.insert(tool.clone()); }
+            EventBody::ToolStarted { tool, name, .. } => {
+                self.tools.insert(tool.clone());
+                if GOES_ON.contains(&name.as_str()) { self.goes_on = Some(true); }
+            }
             EventBody::ToolEnded { tool, .. } => { self.tools.remove(tool); }
             EventBody::MessageMoved { message, state } => {
                 self.stir |= self.on_way.remove(message);
@@ -373,8 +386,16 @@ impl Run {
 
     /// It is there, and all it did is read.
     pub fn is_open(&self) -> bool { self.open }
-    /// Somebody asked for its end, so it takes no more messages.
-    pub fn ending(&self) -> bool { !(self.closing.is_empty() && self.deleting.is_empty() && self.restarting.is_empty()) }
+    /// Its end was asked for, so it takes no more lines.
+    pub fn ending(&self) -> bool { self.resting || self.ending_for_somebody() }
+    /// And by a command. Else it was only idle, and what comes for it now goes to the next one.
+    pub fn ending_for_somebody(&self) -> bool { !(self.closing.is_empty() && self.deleting.is_empty() && self.restarting.is_empty()) }
+    pub fn resting(&self) -> bool { self.resting }
+    /// Whether it has done nothing since `since`, and has nothing left to do as far as this run knows. Any doubt is a no.
+    fn quiet(&self, since: Millis) -> bool {
+        self.open && !self.ended && !self.given_up && !self.ending() && self.last < since && self.idle() && self.undone == Some(false) && self.goes_on != Some(true) && self.tools.is_empty()
+            && self.undelivered.is_empty() && self.not_back.is_empty() && self.unanswered.is_empty() && self.answering.is_empty() && self.resuming.is_empty() && self.again.as_ref().is_some_and(VecDeque::is_empty)
+    }
     /// Nothing is on its way to it, as far as this run knows.
     pub fn idle(&self) -> bool { self.ready == Readiness::ForTurn && self.on_way.is_empty() && self.taken.is_empty() && self.orders.is_empty() }
     /// The first answer that isn't behind a stop: that may take the question away.
@@ -456,6 +477,43 @@ impl Heart {
             }
         }
         Ok(())
+    }
+
+    /// Ends the agents that have been idle for long, to free their memory. Their chats stay as they are.
+    pub(crate) fn rest_idle(&mut self) {
+        let since = now().saturating_sub(self.idle.as_millis() as Millis);
+        for id in self.runs.iter().filter(|(_, r)| r.quiet(since)).map(|(id, _)| *id).collect::<Vec<_>>() {
+            match self.may_rest(id) {
+                Ok(true) => if let Some(r) = self.runs.get_mut(&id) {
+                    tracing::info!(run = %id, "ended, it was idle");
+                    r.end_once();
+                    r.resting = true;
+                },
+                Ok(false) => {}
+                Err(e) => tracing::warn!(run = %id, "whether it is idle can't be read: {e}"),
+            }
+        }
+    }
+
+    /// What the history says of a run that is quiet: nothing is lost with its end, and the next one can go on.
+    fn may_rest(&mut self, id: RunId) -> loaf_store::Result<bool> {
+        let Some(run) = self.runs.get(&id) else { return Ok(false) };
+        let (chat, resumed) = (run.chat, run.spec.resume.is_some());
+        // One that doesn't tell of work in the background may have some.
+        if !self.store.agent(&run.agent)?.is_some_and(|a| a.abilities.resume && a.abilities.tells_background) { return Ok(false); }
+        let Some(c) = self.store.chat(chat)? else { return Ok(false) };
+        if c.session.is_none() || busy(&c.status) { return Ok(false); }
+        for state in [MessageState::Waiting, MessageState::Sent] { if self.store.messages(state)?.iter().any(|m| m.chat == chat) { return Ok(false); } }
+        if let Some(goes_on) = run.goes_on { return Ok(!goes_on); }
+        // Claude may take up again what an earlier run of the chat planned. Looked at once per run.
+        let (mut found, mut before, mut more) = (false, None, resumed);
+        while more && !found {
+            let (events, older) = self.store.history(chat, before, 1000)?;
+            found = events.iter().any(|e| matches!(&e.body, EventBody::ToolStarted { name, .. } if GOES_ON.contains(&name.as_str())));
+            (before, more) = (events.first().map(|e| e.seq), older && !events.is_empty());
+        }
+        if let Some(run) = self.runs.get_mut(&id) { run.goes_on = Some(found); }
+        Ok(!found)
     }
 
     pub(crate) fn new_run(&self, w: Want) -> Result<Run, Problem> { new_run(&self.store, &self.folder, &self.keeper, w) }

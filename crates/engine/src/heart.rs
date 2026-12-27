@@ -35,6 +35,8 @@ pub(crate) enum Msg {
     Public { screen: u64, id: CommandId, list: Result<Vec<PublicAgent>, String> },
     /// Which agents' programs are there.
     Found(HashMap<AgentId, bool>),
+    /// Time to look for agents that are idle.
+    LookForIdle,
     /// This screen has waited long enough for the agents.
     LooksOn(u64, CommandId),
 }
@@ -59,20 +61,25 @@ pub(crate) struct Heart {
     looking: bool,
     /// Who asked for the agents before that. A list that is wrong for a moment would be all that `loaf agents` ever sees.
     want_agents: Vec<(u64, CommandId)>,
+    /// An agent that did nothing for so long is ended.
+    pub idle: Duration,
     /// Counts the connections to keepers.
     pub links: u64,
 }
 
 pub(crate) fn now() -> Millis { SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as Millis) }
 
-pub(crate) async fn run(store: Store, folder: PathBuf, keeper: Result<PathBuf, String>, listener: Listener) -> loaf_store::Result<()> {
+pub(crate) async fn run(store: Store, folder: PathBuf, keeper: Result<PathBuf, String>, idle: Duration, listener: Listener) -> loaf_store::Result<()> {
     let (tx, mut rx) = channel(256);
-    let mut h = Heart { store, tx: tx.clone(), folder, keeper, screens: HashMap::new(), runs: HashMap::new(), asking: HashMap::new(), lines: HashMap::new(), found: HashMap::new(), looked: false, looking: false, want_agents: vec![], links: 0 };
+    let mut h = Heart { store, tx: tx.clone(), folder, keeper, screens: HashMap::new(), runs: HashMap::new(), asking: HashMap::new(), lines: HashMap::new(), found: HashMap::new(), looked: false, looking: false, want_agents: vec![], idle, links: 0 };
     h.take_over()?;
     if let Err(e) = h.give_known_agents() { tracing::error!("Claude and Grok can't be put in the list of agents: {e}"); }
     agents::end_left_over(&h.asked_in());
     h.look_for_agents();
     if let Err(e) = h.store.write(|w| w.tidy(now().saturating_sub(KEEP_ANSWERS))) { tracing::warn!("old answers to commands are still kept: {e}"); }
+    let every = (idle / 30).clamp(Duration::from_millis(100), Duration::from_secs(60));
+    let look = tx.clone();
+    tokio::spawn(async move { loop { tokio::time::sleep(every).await; if look.send(Msg::LookForIdle).await.is_err() { return; } } });
     tokio::spawn(screens::listen(listener, tx));
     while let Some(m) = rx.recv().await {
         let mut next = Some(m);
@@ -129,6 +136,7 @@ impl Heart {
                     self.tell(screen, FromEngine::Answer { id, result });
                 }
             }
+            Msg::LookForIdle => self.rest_idle(),
             Msg::LooksOn(screen, id) => if let Some(i) = self.want_agents.iter().position(|w| *w == (screen, id)) {
                 self.want_agents.remove(i);
                 let text = "the agents are still being looked for; maybe a drive in the search path (PATH) doesn't answer".into();
