@@ -111,7 +111,7 @@ fn a_page_ends_early_before_it_gets_too_big_to_send() {
     let (mut seq, mut seen) = (0, 0);
     loop {
         let (events, more) = s.events_after(c, After::Seq(seq), 100).unwrap();
-        assert!(!events.is_empty() && events.len() <= 2);
+        assert_eq!(events.len(), 1, "two are 18 MB");
         (seq, seen) = (events.last().unwrap().seq, seen + events.len());
         if !more { break; }
     }
@@ -250,6 +250,11 @@ fn agents_tokens_and_limits() {
     let by = vec![AgentUsage { agent: "fake".into(), tokens: sum(15, 2), limits: limits.clone() }, AgentUsage { agent: "other".into(), tokens: sum(100, 1), limits: vec![] }];
     assert_eq!(s.usage(None).unwrap(), (sum(115, 3), by.clone()));
     assert_eq!(s.usage(Some(a)).unwrap(), (sum(15, 2), vec![by[0].clone()]));
+    // A number JSON can't hold must not spoil the history.
+    let c = s.write(|w| chat_in(w, r"C:\work\demo", "fake")).unwrap();
+    s.write(|w| w.add_events(c, 30, vec![limit(f64::INFINITY, "week")])).unwrap();
+    assert_eq!(all(&s, c)[0].body, EventBody::LimitsSeen { limits: vec![] });
+    assert_eq!(s.limits(&setup.id).unwrap(), limits);
     // What was used was used.
     s.write(|w| w.delete_chat(a)).unwrap();
     assert_eq!(s.usage(None).unwrap(), (sum(115, 3), by));
@@ -310,6 +315,9 @@ fn searching() {
     assert_eq!(find(&a.0.simple().to_string(), None), []);
     assert_eq!(s.search("twice", None, 10).unwrap()[0].text, "Fixed: the position was read twice.");
     assert_eq!(s.search("fix", None, 1).unwrap().len(), 1);
+    // A single letter means only itself, also with a sign behind it.
+    s.write(|w| w.add_events(a, 3, vec![text("written in C# then"), text("a change of colour")])).unwrap();
+    for one in ["C#", "c"] { assert_eq!(s.search(one, None, 10).unwrap().iter().map(|h| (h.chat, h.seq)).collect::<Vec<_>>(), [(a, 4)], "{one}"); }
 }
 
 #[test]

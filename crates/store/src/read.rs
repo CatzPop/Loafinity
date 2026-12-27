@@ -94,18 +94,9 @@ impl Store {
     /// All runs of a chat, oldest first.
     pub fn runs(&self, chat: ChatId) -> Result<Vec<Run>> { self.all(&format!("{RUN} WHERE chat = ? ORDER BY started, id"), [chat.0.as_bytes()], saved_run) }
 
-    pub fn message(&self, message: MessageId) -> Result<Option<SavedMessage>> { Ok(self.find_messages("m.id = ?", *message.0.as_bytes())?.pop()) }
+    pub fn message(&self, message: MessageId) -> Result<Option<SavedMessage>> { self.one(&message_sql("m.id = ?"), [message.0.as_bytes()], saved_message) }
     /// The messages in this state, of all chats, oldest first.
-    pub fn messages(&self, state: MessageState) -> Result<Vec<SavedMessage>> { self.find_messages("m.state = ?", word(&state)?) }
-    fn find_messages(&self, which: &str, with: impl rusqlite::ToSql) -> Result<Vec<SavedMessage>> {
-        // Behind the columns of the event: 9 to 11.
-        let sql = format!("SELECT {} JOIN messages m ON m.pos = e.pos WHERE {which} ORDER BY e.pos", events::EVENT.replacen(" FROM ", ", m.id, m.state, m.send_when FROM ", 1));
-        self.all(&sql, [with], |r| {
-            let (e, _) = events::event(r)?;
-            let EventBody::MessageAdded { text, attachments, .. } = e.body else { return Err(Error::Unreadable(format!("event {} should be a message", e.pos))) };
-            Ok(SavedMessage { id: MessageId(uuid(r, 9)?), chat: e.chat, seq: e.seq, at: e.at, text, attachments, state: from_word(r.get(10)?)?, when: from_word(r.get(11)?)? })
-        })
-    }
+    pub fn messages(&self, state: MessageState) -> Result<Vec<SavedMessage>> { self.all(&message_sql("m.state = ?"), [word(&state)?], saved_message) }
 
     pub fn ask(&self, chat: ChatId, ask: &AskId) -> Result<Option<SavedAsk>> {
         self.one("SELECT ask, state, answer FROM asks WHERE chat = ? AND id = ?", params![chat.0.as_bytes(), ask.0], |r| {
@@ -152,12 +143,15 @@ impl Store {
 
     pub fn setting<T: DeserializeOwned>(&self, key: &str) -> Result<Option<T>> { self.one("SELECT value FROM settings WHERE key = ?", [key], |r| Ok(serde_json::from_str(&r.get::<_, String>(0)?)?)) }
 
+    /// What can't be read is left out and logged: one bad row must not hide all others.
     fn all<T>(&self, sql: &str, with: impl rusqlite::Params, make: impl Fn(&Row) -> Result<T>) -> Result<Vec<T>> {
         self.look(|c| {
             let mut find = c.prepare_cached(sql)?;
             let mut rows = find.query(with)?;
             let mut all = Vec::new();
-            while let Some(r) = rows.next()? { all.push(make(r)?); }
+            while let Some(r) = rows.next()? {
+                match make(r) { Err(Error::Unreadable(why)) => tracing::error!("left out of a list, it can't be read: {why}"), made => all.push(made?) }
+            }
             Ok(all)
         })
     }
@@ -167,6 +161,14 @@ impl Store {
 }
 
 fn project(r: &Row) -> Result<Project> { Ok(Project { id: ProjectId(uuid(r, 0)?), name: r.get(1)?, folder: r.get::<_, String>(2)?.into(), trusted: r.get(3)? }) }
+
+/// Behind the columns of the event: 9 to 11.
+fn message_sql(which: &str) -> String { format!("SELECT {} JOIN messages m ON m.pos = e.pos WHERE {which} ORDER BY e.pos", events::EVENT.replacen(" FROM ", ", m.id, m.state, m.send_when FROM ", 1)) }
+fn saved_message(r: &Row) -> Result<SavedMessage> {
+    let (e, _) = events::event(r)?;
+    let EventBody::MessageAdded { text, attachments, .. } = e.body else { return Err(Error::Unreadable(format!("the message in event {}", e.pos))) };
+    Ok(SavedMessage { id: MessageId(uuid(r, 9)?), chat: e.chat, seq: e.seq, at: e.at, text, attachments, state: from_word(r.get(10)?)?, when: from_word(r.get(11)?)? })
+}
 
 fn saved_run(r: &Row) -> Result<Run> {
     Ok(Run { chat: ChatId(uuid(r, 0)?), spec: serde_json::from_str(&r.get::<_, String>(1)?)?, log: r.get::<_, String>(2)?.into(), pipe: r.get(3)?, started: u(r.get(4)?), read_pos: u(r.get(5)?), ended: r.get(6)? })

@@ -82,8 +82,10 @@ impl Writer<'_> {
         let id = chat.0.as_bytes();
         let mut saved = Vec::with_capacity(new.len());
         let mut changed = 0;
-        for (at, origin, body) in new {
+        for (at, origin, mut body) in new {
             seq += 1;
+            // JSON has no word for infinity: it could be written, but never read again.
+            if let EventBody::LimitsSeen { limits } = &mut body { limits.retain(|l| l.used_percent.is_finite()); }
             let json = serde_json::to_string(&body)?;
             let big = json.len() > BIG;
             self.run("INSERT INTO events (chat, seq, at, run, record, part, body) VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -134,7 +136,6 @@ impl Writer<'_> {
             }
             E::LimitsSeen { limits } => for l in limits {
                 // Two chats of one account: what was seen last counts, also when it is saved first.
-                if !l.used_percent.is_finite() { continue; }
                 self.run("INSERT INTO limits VALUES (?, ?, ?, ?, ?) ON CONFLICT DO UPDATE SET used_percent = excluded.used_percent, resets_at = excluded.resets_at, seen_at = excluded.seen_at WHERE excluded.seen_at >= seen_at",
                     params![agent, l.window, l.used_percent, l.resets_at.map(n), n(at)])?;
             },
@@ -158,9 +159,10 @@ fn page(c: &Connection, which: &str, chat: ChatId, from: i64, limit: u32) -> Res
     let mut rows = find.query(params![chat.0.as_bytes(), from])?;
     let (mut events, mut size) = (Vec::new(), 0);
     while let Some(r) = rows.next()? {
-        if events.len() >= limit as usize || (size > PAGE && !events.is_empty()) { return Ok((events, true)); }
+        if events.len() >= limit as usize { return Ok((events, true)); }
         let (event, bytes) = event(r)?;
         size += bytes;
+        if size > PAGE && !events.is_empty() { return Ok((events, true)); }
         events.push(event);
     }
     Ok((events, false))
@@ -169,20 +171,32 @@ fn page(c: &Connection, which: &str, chat: ChatId, from: i64, limit: u32) -> Res
 /// The columns and tables [`event`] reads.
 pub(crate) const EVENT: &str = "e.pos, e.chat, e.seq, e.at, e.run, e.record, e.part, e.body, b.data FROM events e LEFT JOIN big b ON b.pos = e.pos";
 
-/// The event, and how long it is as JSON.
+/// The event, and how long it is as JSON. When what happened can't be read, the event says so in its place: one bad spot must not close a
+/// whole chat, or the search in all others. What is in the file stays as it is.
 pub(crate) fn event(r: &Row) -> Result<(Event, usize)> {
     let pos: i64 = r.get(0)?;
+    let run: Option<[u8; 16]> = r.get(4)?;
+    let origin = match run { Some(run) => Some(Origin { run: RunId(Uuid::from_bytes(run)), pos: u(r.get(5)?), part: r.get(6)? }), None => None };
+    let (body, len) = match body(r) {
+        Err(Error::Unreadable(why)) => {
+            tracing::error!(pos, "an event can't be read: {why}");
+            (EventBody::Notice { level: NoticeLevel::Error, text: UNREADABLE.into() }, UNREADABLE.len())
+        }
+        body => body?,
+    };
+    Ok((Event { pos: u(pos), chat: ChatId(uuid(r, 1)?), seq: u(r.get(2)?), at: u(r.get(3)?), origin, body }, len))
+}
+
+const UNREADABLE: &str = "This part of the history can't be read.";
+
+fn body(r: &Row) -> Result<(EventBody, usize)> {
     let json: String = match r.get(7)? {
         Some(json) => json,
         None => {
-            let bad = |e: String| Error::Unreadable(format!("event {pos}: {e}"));
             let data: Option<Vec<u8>> = r.get(8)?;
-            let data = zstd::decode_all(&data.ok_or_else(|| bad("it is missing".into()))?[..]).map_err(|e| bad(e.to_string()))?;
-            String::from_utf8(data).map_err(|e| bad(e.to_string()))?
+            let data = zstd::decode_all(&data.ok_or_else(|| Error::Unreadable("it is missing".into()))?[..]).map_err(|e| Error::Unreadable(e.to_string()))?;
+            String::from_utf8(data).map_err(|e| Error::Unreadable(e.to_string()))?
         }
     };
-    let run: Option<[u8; 16]> = r.get(4)?;
-    let origin = match run { Some(run) => Some(Origin { run: RunId(Uuid::from_bytes(run)), pos: u(r.get(5)?), part: r.get(6)? }), None => None };
-    let body = serde_json::from_str(&json).map_err(|e| Error::Unreadable(format!("event {pos}: {e}")))?;
-    Ok((Event { pos: u(pos), chat: ChatId(uuid(r, 1)?), seq: u(r.get(2)?), at: u(r.get(3)?), origin, body }, json.len()))
+    Ok((serde_json::from_str(&json)?, json.len()))
 }

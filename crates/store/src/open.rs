@@ -246,6 +246,27 @@ mod tests {
     }
 
     #[test]
+    fn one_bad_spot_closes_neither_the_file_nor_the_chat() {
+        let (_dir, file, bad) = old();
+        let mut s = open(&file, STEPS).unwrap();
+        let good = s.write(|w| fill(w, "hello")).unwrap();
+        let said = |c, t: &str| (c, vec![EventBody::MessageAdded { message: MessageId::new(), text: t.into(), attachments: vec![] }]);
+        s.write(|w| { for (c, e) in [said(bad, "needle one"), said(good, "needle two")] { w.add_events(c, 2, e)?; } Ok(()) }).unwrap();
+        s.write(|w| {
+            w.run("UPDATE big SET data = x'00' WHERE pos IN (SELECT pos FROM events WHERE chat = ?)", [bad.0.as_bytes()])?;
+            w.run("UPDATE events SET body = '{\"kind\":\"from the future\"}' WHERE chat = ? AND seq = 3", [bad.0.as_bytes()])?;
+            w.run("UPDATE about SET value = 0", [])
+        }).unwrap();
+        drop(s);
+        let s = open(&file, STEPS).unwrap();
+        let bodies = s.history(bad, None, 10).unwrap().0;
+        assert!(matches!((&bodies[0].body, &bodies[1].body, &bodies[2].body), (EventBody::Notice { .. }, EventBody::Closed, EventBody::Notice { .. })), "{bodies:?}");
+        assert_eq!(s.search("needle", None, 10).unwrap().len(), 2);
+        assert_eq!(s.messages(loaf_core::event::MessageState::Waiting).unwrap().iter().map(|m| m.chat).collect::<Vec<_>>(), [good]);
+        assert_eq!(s.chats().unwrap().len(), 2);
+    }
+
+    #[test]
     fn lines_are_made_again_when_their_rules_change() {
         let (_dir, file, c) = old();
         let mut s = open(&file, STEPS).unwrap();

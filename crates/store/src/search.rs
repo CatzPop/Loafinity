@@ -25,7 +25,7 @@ impl Store {
         let words: Vec<String> = text.split_whitespace().filter(|w| w.chars().any(char::is_alphanumeric)).map(|w| w.replace('\0', "")).collect();
         if words.is_empty() { return Ok(vec![]); }
         // In quotes nothing in a word has a meaning of its own. The star: it may go on. Not after a single letter, half of all words would do.
-        let mut find = format!("said : ({})", words.iter().map(|w| format!("\"{}\"{}", w.replace('"', "\"\""), if w.chars().count() > 1 { " *" } else { "" })).collect::<Vec<_>>().join(" AND "));
+        let mut find = format!("said : ({})", words.iter().map(|w| format!("\"{}\"{}", w.replace('"', "\"\""), if may_go_on(w) { " *" } else { "" })).collect::<Vec<_>>().join(" AND "));
         if let Some(chat) = chat { find += &format!(" AND chat : \"{}\"", chat_word(chat)); }
         self.look(|c| {
             let mut ask = c.prepare_cached(&format!("SELECT {} JOIN (SELECT rowid AS at_pos FROM words WHERE words MATCH ? ORDER BY rowid DESC LIMIT ?) ON at_pos = e.pos ORDER BY e.pos DESC", events::EVENT))?;
@@ -38,6 +38,12 @@ impl Store {
             Ok(hits)
         })
     }
+}
+
+/// Not when the index sees a single letter at the end, as in `C#` or `a.`.
+fn may_go_on(word: &str) -> bool {
+    let last = word.split(|c: char| !c.is_alphanumeric()).rfind(|part| !part.is_empty()).unwrap_or("");
+    last.len() > 1
 }
 
 /// The text around the first find, on one line. The beginning when it isn't found here, which happens with accents.
