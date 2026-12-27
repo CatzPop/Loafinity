@@ -199,6 +199,62 @@ async fn list_history_and_search() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn models_and_what_they_cost() {
+    let e = Engine::start();
+    let chat = e.chat(FOLDER);
+    let mut dear = e.state().picture.agents[0].clone();
+    dear.id = "dear".into();
+    (dear.abilities.models[0].id, dear.abilities.models[0].costs_extra) = ("big".into(), true);
+    let silent = AgentLine { id: "silent".into(), abilities: Default::default(), ..dear.clone() };
+    e.state().picture.agents.extend([dear, silent]);
+    let r = e.loaf(&["models"]).await;
+    for part in ["fake  Fake\n  small  Small  effort: low\n", "big  Small  effort: low  COSTS EXTRA\n", "loaf models silent --ask"] { assert!(r.out.contains(part), "{part}: {}", r.out); }
+    assert_eq!(e.loaf(&["models", "fake", "--ask"]).await.out, "fake  Fake\n  small  Small  effort: low\n");
+    assert!(e.state().done.contains(&Command::AskAgent { agent: "fake".into() }));
+    let r = e.json(&["models", "dear"]).await;
+    assert_eq!((r[0]["agents"].as_array().unwrap().len(), &r[0]["agents"][0]["id"]), (1, &json!("dear")));
+    assert_eq!(e.loaf(&["models", "nobody"]).await.code, 1);
+    assert_eq!(e.loaf(&["models", "--ask"]).await.code, 2);
+    // Said before it is used.
+    for (agent, model, warns) in [("dear", "big", true), ("fake", "small", false), ("fake", "big", false)] {
+        let r = e.loaf(&["start", agent, "--folder", FOLDER, "--model", model]).await;
+        assert_eq!((r.code, r.err.contains("costs extra money")), (0, warns), "{agent} {model}: {}", r.err);
+    }
+    e.state().line(chat).agent = "dear".into();
+    assert!(e.loaf(&["set", &chat.to_string(), "--model", "big"]).await.err.contains("costs extra money"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_public_list_only_shows_how_to_add_one() {
+    let e = Engine::start();
+    let agent = |id: &str, name: &str, args: &[&str], env: &[(&str, &str)]| {
+        let setup = AgentSetup { id: id.into(), name: name.into(), talk: Talk::Acp, program: "npx".into(), args: args.iter().map(|a| a.to_string()).collect(), env: Env(env.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()) };
+        PublicAgent { id: id.into(), name: name.into(), about: "Writes code".into(), version: "1.2".into(), page: Some("https://example.com/x".into()), setup: Some(setup), gets: Gets::AtStart { with: "npx".into() } }
+    };
+    let tool = agent("made-up", "Made Up", &["-y", "@made-up/tool@1.2", "--acp"], &[("MADE_UP", "1")]);
+    let mut by_hand = agent("made-up-too", "Made Up Too", &[], &[]);
+    by_hand.gets = Gets::ByHand;
+    let nowhere = PublicAgent { setup: None, ..agent("nowhere", "Nowhere", &[], &[]) };
+    let bad = [("bad-1", "Bad", "$(calc)"), ("bad-2", "Bad", "a\"; calc; \""), ("bad-3", "Bad", "`calc`"), ("bad-4", "Bad", "%PATH%"), ("bad-5", "--change", "x"), ("bad-6", "Bad", "a\nb"), ("bad-7", "Bad", "a\\")].map(|(id, name, arg)| agent(id, name, &[arg], &[]));
+    e.state().public = [vec![tool.clone(), by_hand, nowhere], bad.to_vec()].concat();
+    let r = e.loaf(&["agent", "public"]).await;
+    assert!(r.out.contains("made-up  Made Up: Writes code\nmade-up-too  Made Up Too: Writes code\n"), "{}", r.out);
+    // A whole name goes before those that only have it in them.
+    let r = e.loaf(&["agent", "public", "Made-Up"]).await;
+    let line = r#"loaf agent add --env MADE_UP=1 "Made Up" npx -y "@made-up/tool@1.2" --acp"#;
+    for part in ["version 1.2", "https://example.com/x", "npx downloads it", line] { assert!(r.out.contains(part), "{part}: {}", r.out); }
+    // And that line does add it.
+    let Command::AddAgent { agent: added } = e.does(&["agent", "add", "--env", "MADE_UP=1", "Made Up", "npx", "-y", "@made-up/tool@1.2", "--acp"]).await else { panic!() };
+    assert_eq!(Some(added), tool.setup);
+    assert!(e.loaf(&["agent", "public", "too"]).await.out.contains("install it first"));
+    assert!(e.loaf(&["agent", "public", "nowhere"]).await.out.contains("none for this system"));
+    assert_eq!(e.loaf(&["agent", "public", "zzz"]).await.out, "nothing found\n");
+    assert_eq!(e.json(&["agent", "public", "made"]).await[0]["agents"].as_array().unwrap().len(), 2);
+    // Written by strangers: what a shell could run is never in a line to copy.
+    for b in bad { let out = e.loaf(&["agent", "public", &b.id]).await.out; assert!(!out.contains("loaf agent add") && out.contains("look at it well"), "{out}"); }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn usage_agents_trust_quit() {
     let e = Engine::start();
     let chat = e.chat(FOLDER);

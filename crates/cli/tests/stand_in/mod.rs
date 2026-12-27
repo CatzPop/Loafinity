@@ -29,6 +29,7 @@ pub struct State {
     pub skip_seq: Option<u64>,
     /// Take this long to say the next hello.
     pub slow_hello: Option<Duration>,
+    pub public: Vec<PublicAgent>,
     screens: Vec<Screen>,
 }
 
@@ -96,7 +97,7 @@ impl State {
 
     fn carry_out(&mut self, screen: usize, command: Command) -> Result<Reply, Problem> {
         use Command as C;
-        let looks = matches!(command, C::List | C::Agents | C::Usage { .. } | C::Search { .. } | C::History { .. } | C::Watch { .. });
+        let looks = matches!(command, C::List | C::Agents | C::PublicAgents | C::Usage { .. } | C::Search { .. } | C::History { .. } | C::Watch { .. });
         if !looks && let Some(p) = self.refuse.take() { return Err(p); }
         let of = match &command { C::Send { chat, .. } | C::TakeBack { chat, .. } | C::Settle { chat, .. } | C::Answer { chat, .. } | C::Stop { chat } | C::Resume { chat } | C::Close { chat } | C::Delete { chat } | C::Set { chat, .. } | C::Rename { chat, .. } | C::File { chat, .. } | C::Watch { chat, .. } | C::History { chat, .. } => Some(*chat), _ => None };
         if of.is_some_and(|of| !self.picture.chats.iter().any(|c| c.id == of)) { return Err(Problem::NotThere { what: "chat".into() }); }
@@ -148,7 +149,8 @@ impl State {
                 Reply::Usage { total: tokens.clone(), by_agent: vec![AgentUsage { agent: "fake".into(), tokens, limits: vec![Limit { window: "five_hour".into(), used_percent: 41.6, resets_at: None }] }] }
             }
             C::Agents => Reply::Agents { agents: self.picture.agents.clone() },
-            C::TrustFolder { .. } | C::Unwatch { .. } | C::AddAgent { .. } | C::RemoveAgent { .. } | C::Quit { .. } => Reply::Ok,
+            C::PublicAgents => Reply::PublicAgents { agents: self.public.clone() },
+            C::TrustFolder { .. } | C::Unwatch { .. } | C::AskAgent { .. } | C::AddAgent { .. } | C::RemoveAgent { .. } | C::Quit { .. } => Reply::Ok,
         })
     }
 }

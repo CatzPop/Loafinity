@@ -197,10 +197,18 @@ enum What {
     },
     /// The agents, their models and limits
     Agents,
-    /// Add or remove an agent
+    /// The models an agent has, with their effort levels, and which cost extra money
+    Models {
+        /// Of one agent only
+        agent: Option<String>,
+        /// Start the agent once and ask it now. Costs no tokens
+        #[arg(long, requires = "agent")]
+        ask: bool,
+    },
+    /// Add or remove an agent, or look for one in the public list
     #[command(subcommand)]
     Agent(AgentWhat),
-    /// Let agents work in a folder
+    /// Let agents work in a folder. Asked once per project, because agents run things that a project sets up
     Trust { folder: PathBuf },
     /// The projects and their areas
     Areas,
@@ -243,6 +251,11 @@ enum AgentWhat {
         /// The start command, last: a program and its arguments
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true, value_name = "COMMAND")]
         command: Vec<String>,
+    },
+    /// The public list of agents, and how to add one of them. Shows it only: nothing is installed or added
+    Public {
+        /// Only those with this in their name; all there is to know when it fits one
+        which: Option<String>,
     },
     /// Its chats stay
     Remove { agent: String },
@@ -310,6 +323,7 @@ async fn run(cli: Cli) -> Result<()> {
                 for f in &add_folder { let f = find::absolute(f)?; if !folders.iter().any(|x| find::same_path(x, &f)) { folders.push(f); } }
                 settings.push(Setting::Folders(folders));
             }
+            if let Some(l) = c.picture.chats.iter().find(|x| x.id == chat) { for s in &settings { if let Setting::Model(m) = s { warn_of_cost(&c.picture, &l.agent, m); } } }
             let several = settings.len() > 1;
             for setting in settings {
                 let what = match &setting { Setting::Model(_) => "model", Setting::Effort(_) => "effort", Setting::Permissions(_) => "permissions", Setting::Folders(_) => "folders" };
@@ -329,10 +343,12 @@ async fn run(cli: Cli) -> Result<()> {
         What::Start { agent, text, folder, model, effort, permissions, add_folder, attach } => {
             let folders = add_folder.iter().map(|f| find::absolute(f)).collect::<Result<_>>()?;
             let (folder, text) = (find::absolute(&folder)?, message_text(text)?);
+            let agent: AgentId = agent.into();
+            if let Some(m) = &model { warn_of_cost(&c.picture, &agent, m); }
             let attachments = attachments(&mut c, attach).await?;
             // Without a first message nothing would carry them.
             let text = text.or_else(|| (!attachments.is_empty()).then(String::new));
-            Command::Start { agent: agent.into(), folder, text, attachments, model, effort, permissions: permissions.into(), folders }
+            Command::Start { agent, folder, text, attachments, model, effort, permissions: permissions.into(), folders }
         }
         What::Send { chat, text, after_turn, now, attach } => {
             let (chat, text) = (find::chat(&c.picture, &chat)?, message_text(text)?);
@@ -372,6 +388,19 @@ async fn run(cli: Cli) -> Result<()> {
             ensure!(change || !c.picture.agents.iter().any(|a| a.id == agent.id), "there is an agent {} already; --change gives it this start command", agent.id);
             Command::AddAgent { agent }
         }
+        What::Models { agent, ask } => {
+            let agent = agent.map(AgentId::from);
+            if let Some(agent) = agent.clone().filter(|_| ask) { c.ask(Command::AskAgent { agent }).await?; }
+            let Reply::Agents { mut agents } = c.ask(Command::Agents).await? else { bail!("the engine gave a strange answer") };
+            agents.retain(|a| agent.as_ref().is_none_or(|id| a.id == *id));
+            if agents.is_empty() && agent.is_some() { return Err(Problem::NotThere { what: "agent".into() }.into()); }
+            return if as_json { reply(&c.picture, Reply::Agents { agents }, true, false) } else { print(&show::models(&agents)) };
+        }
+        What::Agent(AgentWhat::Public { which }) => {
+            let Reply::PublicAgents { agents } = c.ask(Command::PublicAgents).await? else { bail!("the engine gave a strange answer") };
+            let agents = match &which { Some(w) => find::public(agents, w), None => agents };
+            return if as_json { reply(&c.picture, Reply::PublicAgents { agents }, true, false) } else { print(&show::public(&agents)) };
+        }
         What::Agent(AgentWhat::Remove { agent }) => Command::RemoveAgent { agent: agent.into() },
         What::Trust { folder } => Command::TrustFolder { folder: find::absolute(&folder)? },
         What::File { chat, area, .. } => {
@@ -388,6 +417,12 @@ async fn run(cli: Cli) -> Result<()> {
     };
     let r = c.ask(command).await?;
     reply(&c.picture, r, as_json, false)
+}
+
+/// Before it is used: the mark in the lists comes only after that.
+fn warn_of_cost(p: &Picture, agent: &AgentId, model: &str) {
+    let costs = p.agents.iter().filter(|a| a.id == *agent).flat_map(|a| &a.abilities.models).any(|m| m.id == model && m.costs_extra);
+    if costs { eprintln!("loaf: {} costs extra money, on top of the plan", show::clean(model)); }
 }
 
 fn message_text(typed: Option<String>) -> Result<Option<String>> {
@@ -436,6 +471,7 @@ fn reply(p: &Picture, r: Reply, as_json: bool, all: bool) -> Result<()> {
         Reply::Found { hits } => show::found(p, &hits),
         Reply::Usage { total, by_agent } => show::usage(&total, &by_agent),
         Reply::Agents { agents } => show::agents(&agents),
+        Reply::PublicAgents { agents } => show::public(&agents),
     })
 }
 

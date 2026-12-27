@@ -2,10 +2,10 @@
 //!
 //! - `heart`: the one place that decides. One message at a time, and the only one that uses the database.
 //! - `commands`: what a screen can ask. `runs`: an agent at work, and what goes to it. Both are parts of the heart.
-//! - `agents`: which agents there are. A new one is started once, to ask what it can do.
+//! - `agents`: which agents there are. A new one is started once, to ask what it can do. `public`: those of the public list.
 //! - `screens` and `link`: the lines to screens and to a keeper. They decide nothing.
 //!
-//! Not there yet, and refused: `trust_folder` (23).
+//! No agent is started in a folder the user doesn't trust: `new_run` in `runs` sees to that.
 //!
 //! How nothing is to be lost when the engine dies:
 //! - A run is saved before its keeper is started. A run without a log at the next start: its keeper is started then.
@@ -27,6 +27,7 @@ mod agents;
 mod commands;
 mod heart;
 mod link;
+mod public;
 mod runs;
 mod screens;
 

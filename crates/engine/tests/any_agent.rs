@@ -1,0 +1,143 @@
+//! What goes for any agent: the folder must be trusted, the public list, its models, and the mark on chats that cost extra.
+
+mod world;
+
+use loaf_core::{command::*, event::*, plugin::Model};
+use loaf_fake_agent::tally::What;
+use serde_json::json;
+use std::{io::{BufRead, BufReader, Write}, net::TcpListener};
+use world::*;
+
+fn started(w: &World) -> usize { w.agent_got().iter().filter(|g| matches!(g.what, What::Started { .. })).count() }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_agent_starts_in_a_folder_before_it_is_trusted() {
+    let mut w = World::new(Talk::Acp, json!({}));
+    let folder = w.dir.path().join("new");
+    let at = folder.to_str().unwrap().to_string();
+    let mut s = Screen::new(&w, vec![]).await;
+    assert_eq!(w.loaf(&["trust", &at])["problem"]["kind"], "not_there");
+    std::fs::create_dir(&folder).unwrap();
+    for text in [&["hello"][..], &[]] {
+        let r = w.loaf(&[&["start", "fake", "--folder", &at], text].concat());
+        assert_eq!(r, json!({ "kind": "problem", "problem": { "kind": "not_trusted", "folder": at } }));
+    }
+    assert!(w.loaf(&["list"])["chats"].as_array().unwrap().is_empty());
+    assert_eq!(w.loaf(&["trust", &at])["kind"], "ok");
+    s.ask(Command::List).await.unwrap();
+    assert!(s.told.iter().any(|m| matches!(m, FromEngine::Project { project } if project.trusted && project.folder == folder)), "{:?}", s.told);
+    // Asked once: another spelling is the same folder, and the next engine knows it too.
+    let chat = w.loaf(&["start", "fake", "hello", "--folder", &at.to_uppercase()])["chat"].as_str().unwrap().to_string();
+    w.at_rest(&chat);
+    w.loaf(&["close", &chat]);
+    w.kill_engine();
+    let known = |w: &World, trusted: u8| rusqlite::Connection::open(w.db()).unwrap().execute("UPDATE projects SET trusted = ? WHERE trusted != ?", [trusted, trusted]).unwrap();
+    assert_eq!(known(&w, 1), 0);
+    // Chats from before there was such a question.
+    assert_eq!(known(&w, 0), 2);
+    w.start_engine();
+    let before = started(&w);
+    for command in [&["send", &chat, "more"][..], &["resume", &chat]] { assert_eq!(w.loaf(command)["problem"]["kind"], "not_trusted", "{command:?}"); }
+    assert_eq!((started(&w), count(&w.history(&chat), |e| matches!(e, EventBody::MessageAdded { .. }))), (before, 1));
+    w.loaf(&["trust", &at]);
+    assert_eq!(w.loaf(&["send", &chat, "more"])["kind"], "accepted");
+    assert!(text(&w.at_rest(&chat)).ends_with("You said: more"));
+    w.loaf(&["close", &chat]);
+}
+
+/// Answers every request with this, and gives its address.
+fn serve(status: &'static str, body: String) -> String {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}/list.json", l.local_addr().unwrap());
+    std::thread::spawn(move || for c in l.incoming() {
+        let Ok(mut c) = c else { return };
+        let mut line = String::new();
+        let mut r = BufReader::new(c.try_clone().unwrap());
+        while r.read_line(&mut line).is_ok_and(|n| n > 2) { line.clear(); }
+        write!(c, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).ok();
+    });
+    address
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_of_the_public_list_is_picked_added_and_runs() {
+    let mut w = World::asleep(Talk::Acp, json!({}));
+    let mut list: serde_json::Value = serde_json::from_str(include_str!("public-agents.json")).unwrap();
+    let at = |p: &str| w.dir.path().join(p).display().to_string();
+    let args = json!(["--dialect", "acp", "--dir", at("agent"), "--script", at("script.json")]);
+    list["agents"].as_array_mut().unwrap().push(json!({ "id": "made-up", "name": "Made Up", "version": "1", "description": "Fake", "distribution": { "binary": { "windows-x86_64": { "archive": "https://example.com/x.zip", "cmd": "./bin\\loaf-fake-agent.exe", "args": args } } } }));
+    // As if the user had installed it.
+    let programs = program("loaf-fake-agent").parent().unwrap().to_path_buf();
+    let path = std::env::join_paths(std::iter::once(programs).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap()))).unwrap();
+    w.env = vec![("LOAF_PUBLIC_LIST".into(), serve("200 OK", list.to_string())), ("PATH".into(), path.into_string().unwrap())];
+    w.start_engine();
+
+    let r = w.loaf(&["agent", "public"]);
+    assert_eq!(r["agents"].as_array().map(Vec::len), Some(7), "{r}");
+    let mut s = Screen::new(&w, vec![]).await;
+    let Ok(Reply::PublicAgents { agents }) = s.ask(Command::PublicAgents).await else { panic!("no list") };
+    let one = agents.into_iter().find(|a| a.id == "made-up").unwrap();
+    assert_eq!((started(&w), w.loaf(&["agents"])["agents"].as_array().unwrap().len()), (0, 3), "looking at the list starts and adds nothing");
+    let setup = one.setup.unwrap();
+    assert_eq!(setup.program.to_str(), Some("loaf-fake-agent.exe"));
+    assert_eq!(s.ask(Command::AddAgent { agent: setup }).await, Ok(Reply::AgentAdded { agent: "made-up".into(), note: None }), "{}", w.log());
+    let shop = w.dir.path().join("shop");
+    let chat = w.loaf(&["start", "made-up", "hello", "--folder", shop.to_str().unwrap()])["chat"].as_str().unwrap().to_string();
+    assert_eq!(text(&w.at_rest(&chat)), "You said: hello");
+    w.loaf(&["close", &chat]);
+}
+
+#[test]
+fn a_public_list_that_can_not_be_had_says_why() {
+    let nobody = format!("http://{}/", TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap());
+    for (address, why) in [(nobody, "can't be fetched"), (serve("404 Not Found", String::new()), "404"), (serve("200 OK", "<html>sign in to this wifi</html>".into()), "a form this app can't read")] {
+        let mut w = World::asleep(Talk::Acp, json!({}));
+        w.env = vec![("LOAF_PUBLIC_LIST".into(), address)];
+        w.start_engine();
+        let r = w.loaf(&["agent", "public"]);
+        assert!(r["problem"]["text"].as_str().is_some_and(|t| t.contains("the public list of agents") && t.contains(why)), "{why}: {r}");
+        assert_eq!(w.loaf(&["list"])["kind"], "chats", "the engine goes on");
+    }
+}
+
+#[test]
+fn the_models_of_an_agent_are_known_before_its_first_chat() {
+    for talk in [Talk::Acp, Talk::Claude] {
+        let w = World::new(talk, json!({ "models": ["one", "two"] }));
+        let models = |r: &serde_json::Value| serde_json::from_value::<Vec<Model>>(r["agents"][0]["abilities"]["models"].clone()).unwrap_or_else(|e| panic!("{e}: {r}")).into_iter().map(|m| m.id).collect::<Vec<_>>();
+        assert_eq!(models(&w.loaf(&["models", "fake"])), [""; 0]);
+        let both = ["one", "two"];
+        assert_eq!(models(&w.loaf(&["models", "fake", "--ask"])), both, "{}", w.log());
+        assert!(!w.agent_got().iter().any(|g| matches!(g.what, What::Message { .. })), "asking it costs tokens");
+        // One that doesn't answer now keeps what is known of it.
+        w.script(json!({ "wont_start": "the licence has run out" }));
+        let r = w.loaf(&["models", "fake", "--ask"]);
+        assert!(r["problem"]["text"].as_str().is_some_and(|t| t.contains("the licence has run out")), "{r}");
+        if talk == Talk::Acp {
+            w.script(json!({ "signed_out": true }));
+            assert!(w.loaf(&["models", "fake", "--ask"])["problem"]["text"].as_str().is_some_and(|t| t.contains("Sign in first")));
+        }
+        assert_eq!(models(&w.loaf(&["models", "fake"])), both);
+        assert_eq!(w.loaf(&["models", "nobody", "--ask"])["problem"]["kind"], "not_there");
+    }
+}
+
+#[test]
+fn a_chat_is_marked_while_its_model_costs_extra() {
+    let w = World::new(Talk::Acp, json!({ "grok": true, "models": ["grok-fake", "claude-fake"] }));
+    let chat = w.start("hello");
+    w.at_rest(&chat);
+    assert!(!w.line(&chat).costs_extra);
+    // While its agent runs, and without one.
+    for ends in [false, true] {
+        if ends { w.loaf(&["close", &chat]); }
+        for (model, extra) in [("claude-fake", true), ("grok-fake", false)] {
+            assert_eq!(w.loaf(&["set", &chat, "--model", model])["kind"], "ok");
+            wait_for("the mark fits the model", || { let l = w.line(&chat); l.model.as_deref() == Some(model) && l.costs_extra == extra });
+        }
+    }
+    // Before anything is spent, once its models are known.
+    let shop = w.dir.path().join("shop");
+    let chat = w.loaf(&["start", "fake", "--model", "claude-fake", "--folder", shop.to_str().unwrap()])["chat"].as_str().unwrap().to_string();
+    assert!(w.line(&chat).costs_extra);
+}

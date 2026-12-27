@@ -15,10 +15,10 @@ pub fn program(name: &str) -> PathBuf {
     p
 }
 
-pub struct World { pub dir: tempfile::TempDir, pipe: String, engine: Option<Child> }
+pub struct World { pub dir: tempfile::TempDir, /** Added to the environment of an engine that is started. */ pub env: Vec<(String, String)>, pipe: String, engine: Option<Child> }
 
 impl World {
-    /// With one agent, `fake`, that plays this script.
+    /// With one agent, `fake`, that plays this script, and one folder that is trusted, `shop`.
     pub fn new(talk: Talk, script: Value) -> Self { let mut w = Self::asleep(talk, script); w.start_engine(); w }
     /// The engine isn't started yet, so the history can be prepared.
     pub fn asleep(talk: Talk, script: Value) -> Self {
@@ -29,9 +29,10 @@ impl World {
         let dialect = match talk { Talk::Claude => "claude", Talk::Acp => "acp" };
         let args = ["--dialect", dialect, "--dir", dir.path().join("agent").to_str().unwrap(), "--script", script_file.to_str().unwrap()].map(String::from).to_vec();
         let setup = AgentSetup { id: "fake".into(), name: "Fake".into(), talk, program: program("loaf-fake-agent"), args, env: Env::default() };
-        let w = Self { dir, pipe: format!("loaf-test-{}", CommandId::new()), engine: None };
+        let w = Self { dir, pipe: format!("loaf-test-{}", CommandId::new()), env: vec![], engine: None };
         w.script(script);
-        w.store().write(|w| w.save_agent(&setup)).unwrap();
+        let shop = w.dir.path().join("shop");
+        w.store().write(|w| { w.save_agent(&setup)?; let p = w.project_for(&shop)?; w.trust(p.id, true) }).unwrap();
         w
     }
     /// For the agents that start from now on.
@@ -61,7 +62,7 @@ impl World {
 
     pub fn start_engine(&mut self) { self.start_engine_with(&program("loaf-keeper")); }
     pub fn start_engine_with(&mut self, keeper: &Path) {
-        let e = Program::new(env!("CARGO_BIN_EXE_loaf-engine")).env("LOAF_DATA", self.dir.path().join("data")).env("LOAF_PIPE", &self.pipe).env("LOAF_KEEPER", keeper)
+        let e = Program::new(env!("CARGO_BIN_EXE_loaf-engine")).env("LOAF_DATA", self.dir.path().join("data")).env("LOAF_PIPE", &self.pipe).env("LOAF_KEEPER", keeper).envs(self.env.iter().map(|(k, v)| (k, v)))
             .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).creation_flags(NO_WINDOW).spawn().unwrap();
         self.engine = Some(e);
     }

@@ -91,8 +91,13 @@ pub enum Command {
     /// Or change how it is started. It is started once and asked what it can do; one that doesn't answer isn't saved.
     /// Runs a program on this PC, so a phone may not.
     AddAgent { agent: AgentSetup },
+    /// Start it once and ask again what it can do, for example which models it has. Without a message, so it costs no tokens.
+    AskAgent { agent: AgentId },
+    /// The agents of the public list, with how to start each. Fetched from the internet; nothing is installed or added.
+    PublicAgents,
     /// Its chats stay. Refused while one of them runs.
     RemoveAgent { agent: AgentId },
+    /// The user lets agents work in this folder. Asked once per project: without it no agent is started there.
     TrustFolder { folder: PathBuf },
     /// End the engine. Running chats go on, unless `stop_chats`.
     Quit { #[serde(default)] stop_chats: bool },
@@ -127,6 +132,7 @@ pub enum Reply {
     Found { hits: Vec<Hit> },
     Usage { total: Tokens, by_agent: Vec<AgentUsage> },
     Agents { agents: Vec<AgentLine> },
+    PublicAgents { agents: Vec<PublicAgent> },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error, Serialize, Deserialize)]
@@ -201,6 +207,31 @@ pub struct AgentSetup { pub id: AgentId, pub name: String, pub talk: Talk, pub p
 
 impl AgentSetup {
     pub fn launch(&self, cwd: PathBuf) -> Launch { Launch { program: self.program.clone(), args: self.args.clone(), env: self.env.clone(), cwd } }
+}
+
+/// An agent of the public list. Everything in it was written by strangers.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PublicAgent {
+    pub id: String,
+    pub name: String,
+    #[serde(default)] pub about: String,
+    #[serde(default)] pub version: String,
+    /// Where to read about it.
+    #[serde(default)] pub page: Option<String>,
+    /// Filled in for [`Command::AddAgent`], for the user to look at first. `None`: there is none for this system.
+    #[serde(default)] pub setup: Option<AgentSetup>,
+    #[serde(default)] pub gets: Gets,
+}
+
+/// How the program of a public agent gets on this PC.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Gets {
+    /// The user installs it. What it is called then is a guess, from the name in the download.
+    #[default]
+    ByHand,
+    /// The start command downloads it, the first time it is run. It needs this program.
+    AtStart { with: String },
 }
 
 /// Which plug-in speaks with it.

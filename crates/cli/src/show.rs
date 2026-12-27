@@ -1,7 +1,7 @@
 //! Plain text for people.
 
 use crate::find::{short, typed_ask};
-use loaf_core::{Millis, command::*, event::*, ids::*, status::ChatState};
+use loaf_core::{Millis, command::*, event::*, ids::*, plugin::Model, status::ChatState};
 use std::{collections::HashMap, fmt::Write as _, io::{self, Write}, time::{SystemTime, UNIX_EPOCH}};
 
 /// Text of an agent can hold codes that move the cursor or hide a part. They are shown as text: the user decides on what is really there.
@@ -118,12 +118,63 @@ pub fn areas(p: &Picture) -> String {
     if out.is_empty() { "no projects\n".into() } else { out }
 }
 
+fn model(m: &Model) -> String {
+    indent(&format!("{}  {}{}{}", m.id, m.name, if m.efforts.is_empty() { String::new() } else { format!("  effort: {}", m.efforts.join(", ")) }, if m.costs_extra { "  COSTS EXTRA" } else { "" }), 2)
+}
+
+pub fn models(all: &[AgentLine]) -> String {
+    let mut out = String::new();
+    for a in all {
+        out += &format!("{}  {}\n", a.id, one_line(&a.name));
+        for m in &a.abilities.models { out += &model(m); }
+        // Not told is not "none".
+        if a.abilities.models.is_empty() { out += &format!("  it hasn't told its models yet: loaf models {} --ask\n", a.id); }
+    }
+    if out.is_empty() { "no agents\n".into() } else { out }
+}
+
+/// One agent whole, several as a list.
+pub fn public(all: &[PublicAgent]) -> String {
+    let [a] = all else {
+        let out: String = all.iter().map(|a| format!("{}  {}{}{}\n", one_line(&a.id), one_line(&a.name), if a.about.is_empty() { "" } else { ": " }, one_line(&a.about))).collect();
+        return if out.is_empty() { "nothing found\n".into() } else { out + "how to add one: loaf agent public NAME\n" };
+    };
+    let mut out = format!("{}  {}  (version {})\n", one_line(&a.id), one_line(&a.name), one_line(&a.version));
+    out += &indent(&one_line(&a.about), 2);
+    if let Some(p) = &a.page { out += &indent(&one_line(p), 2); }
+    let Some(s) = &a.setup else { return out + "  there is none for this system\n" };
+    out += &match &a.gets {
+        Gets::AtStart { with } => format!("  {} downloads it when it is added, and must be there itself\n", one_line(with)),
+        Gets::ByHand => format!("  install it first, as its page says; if its program isn't called {} then, change that\n", one_line(&s.program.display().to_string())),
+    };
+    out + &match typed_add(s) {
+        Some(line) => format!("  to add it:\n    {line}\n"),
+        None => format!("  its start command holds characters that a shell may run, so look at it well: {}\n", one_line(&format!("{:?} {:?}, environment {:?}", s.program.display().to_string(), s.args, s.env.0))),
+    }
+}
+
+/// The line that adds it, to be copied into a shell. Strangers wrote what is in it, so nothing goes in that any shell could take for more
+/// than text.
+fn typed_add(s: &AgentSetup) -> Option<String> {
+    let word = |w: &str| {
+        let plain = |c: char| c.is_ascii_alphanumeric() || "._/=:+-".contains(c);
+        if w.is_empty() || !w.chars().all(|c| plain(c) || c.is_alphanumeric() || " @,()".contains(c)) { None } else if w.chars().all(plain) { Some(w.to_string()) } else { Some(format!("\"{w}\"")) }
+    };
+    // The name comes before the command, so there it could be taken for an option.
+    if s.name.starts_with('-') || s.program.to_string_lossy().starts_with('-') { return None; }
+    let mut line = String::from("loaf agent add");
+    for (k, v) in &s.env.0 { line += &format!(" --env {}", word(&format!("{k}={v}"))?); }
+    line += &format!(" {} {}", word(&s.name)?, word(&s.program.to_string_lossy())?);
+    for a in &s.args { line += &format!(" {}", word(a)?); }
+    Some(line)
+}
+
 pub fn agents(all: &[AgentLine]) -> String {
     let mut out = String::new();
     for a in all {
         let marks = [a.abilities.version.as_ref().map(|v| format!("version {}", one_line(v))), match a.found { Some(true) => None, Some(false) => Some("program not found".into()), None => Some("not known yet whether its program is there".into()) }, (!a.tested).then(|| "not tried yet".into())].into_iter().flatten().collect::<Vec<_>>().join(", ");
         out += &format!("{}  {}{}\n", a.id, one_line(&a.name), if marks.is_empty() { String::new() } else { format!("  ({marks})") });
-        for m in &a.abilities.models { out += &indent(&format!("{}  {}{}{}", m.id, m.name, if m.efforts.is_empty() { String::new() } else { format!("  effort: {}", m.efforts.join(", ")) }, if m.costs_extra { "  COSTS EXTRA" } else { "" }), 2); }
+        for m in &a.abilities.models { out += &model(m); }
         for l in &a.limits { out += &format!("  limit: {}\n", limit(l)); }
     }
     if out.is_empty() { "no agents\n".into() } else { out }

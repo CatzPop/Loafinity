@@ -60,6 +60,14 @@ pub fn new_agent(name: String, talk: Talk, env: &[String], command: Vec<String>)
     Ok(AgentSetup { id: id.into(), name, talk, program, args: args.collect(), env: Env(env) })
 }
 
+/// Those of the public list with this in their name or id. A whole one goes before all that only have it in them.
+pub fn public(all: Vec<PublicAgent>, typed: &str) -> Vec<PublicAgent> {
+    let typed = typed.to_lowercase();
+    let names = |a: &PublicAgent| [a.id.to_lowercase(), a.name.to_lowercase()];
+    let (whole, rest): (Vec<_>, Vec<_>) = all.into_iter().partition(|a| names(a).contains(&typed));
+    if whole.is_empty() { rest.into_iter().filter(|a| names(a).iter().any(|n| n.contains(&typed))).collect() } else { whole }
+}
+
 pub fn same_path(a: &Path, b: &Path) -> bool {
     let plain = |p: &Path| p.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_lowercase();
     plain(a) == plain(b)

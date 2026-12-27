@@ -41,7 +41,7 @@ impl World {
         // Else the engine looks for Claude's history in the real folder of the user.
         let env = Env([("CLAUDE_CONFIG_DIR".into(), at("agent/home/.claude"))].into());
         let setup = AgentSetup { id: "fake".into(), name: "Fake".into(), talk, program: programs.join("trial-agent.exe"), args, env };
-        Store::open(dir.path().join("data/history.db"))?.write(|w| w.save_agent(&setup))?;
+        Store::open(dir.path().join("data/history.db"))?.write(|w| { w.save_agent(&setup)?; let p = w.project_for(&dir.path().join("shop"))?; w.trust(p.id, true) })?;
         let mut w = Self { dir, keep: false, agent, programs: programs.into(), pipe: format!("loaf-trial-{}", CommandId::new()), engine: None, chat: String::new(), watch: None, seen: Arc::default() };
         w.start_engine()?;
         let r = w.loaf(&["start", "fake", "--folder", &w.dir.path().join("shop").display().to_string()])?;

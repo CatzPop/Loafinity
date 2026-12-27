@@ -1,9 +1,9 @@
 //! What a screen can ask. The answer to a command that changes something is saved together with the change, so the same id twice does it once.
 
-use crate::{heart::{Heart, now}, runs::{Run, Want, busy, next_run, no_answer, sent_in}, screens::Seen};
+use crate::{heart::{Heart, mark_costs, now}, runs::{Run, Want, busy, next_run, no_answer, sent_in, trusted}, screens::Seen};
 use loaf_core::{command::*, event::*, ids::*, keeper::MAX_LINE, plugin::{Abilities, ImageData, ToAgent}, status::ChatState};
 use loaf_store::{After, AskState, NewChat, Writer};
-use std::time::Duration;
+use std::{path::Path, time::Duration};
 
 /// A longer first line is cut to be a title.
 const TITLE: usize = 200;
@@ -24,7 +24,7 @@ const UNREACHABLE: &str = "the agent of this chat can't be reached; the engine's
 
 impl Heart {
     pub(crate) fn command(&mut self, screen: u64, id: CommandId, command: Command, folder_there: bool) {
-        if !matches!(command, Command::List | Command::History { .. } | Command::Search { .. } | Command::Usage { .. } | Command::Agents | Command::Watch { .. } | Command::Unwatch { .. }) {
+        if !matches!(command, Command::List | Command::History { .. } | Command::Search { .. } | Command::Usage { .. } | Command::Agents | Command::PublicAgents | Command::Watch { .. } | Command::Unwatch { .. }) {
             // Asked again after a lost connection, and still being done.
             if let Some(who) = self.asking.get_mut(&id) { who.push(screen); return; }
             match self.store.command_answer(id) {
@@ -34,7 +34,7 @@ impl Heart {
             }
         }
         let result = match command {
-            Command::Start { .. } if !folder_there => Err(Problem::NotThere { what: "folder".into() }),
+            Command::Start { .. } | Command::TrustFolder { .. } if !folder_there => Err(Problem::NotThere { what: "folder".into() }),
             Command::Start { agent, folder, text, attachments, model, effort, permissions, folders } => {
                 let message = text.or_else(|| (!attachments.is_empty()).then(String::new)).map(|t| (t, attachments));
                 self.start(id, Want { chat: ChatId::new(), agent, folder, resume: None, model, effort, permissions, folders }, message)
@@ -61,6 +61,9 @@ impl Heart {
             Command::RemoveArea { area } => self.remove_area(id, area),
             Command::AddImage { image } => self.add_image(id, &image),
             Command::AddAgent { agent } => match self.add_agent(id, agent) { Ok(()) => { self.asking.insert(id, vec![screen]); return } Err(e) => Err(e) },
+            Command::AskAgent { agent } => match self.ask_agent(id, &agent) { Ok(()) => { self.asking.insert(id, vec![screen]); return } Err(e) => Err(e) },
+            Command::PublicAgents => return self.public_agents(screen, id),
+            Command::TrustFolder { folder } => self.trust(id, &folder),
             Command::RemoveAgent { agent } => self.remove_agent(id, &agent),
             Command::Agents if self.looks_for_the_first_time() => return self.agents_later(screen, id),
             Command::Watch { chat, after_seq } => match self.chat(chat) {
@@ -108,9 +111,10 @@ impl Heart {
     /// The agent is started with the first message: an empty chat costs nothing.
     fn start(&mut self, id: CommandId, w: Want, message: Option<(String, Vec<Attachment>)>) -> Result<Reply, Problem> {
         if self.store.agent(&w.agent)?.is_none() { return Err(Problem::NotThere { what: "agent".into() }); }
+        // Also for an empty chat: the user is asked when it is made, not at its first message.
+        trusted(&self.store, &w.folder)?;
         if let Some((_, a)) = &message { self.can_send(&w.agent, a, When::Soon)?; }
         let (chat, agent, folder, at) = (w.chat, w.agent.clone(), w.folder.clone(), now());
-        let new_folder = self.store.project_of(&folder)?.is_none();
         let mut events: Vec<EventBody> = [w.model.clone().map(Setting::Model), w.effort.clone().map(Setting::Effort), (w.permissions != Permissions::default()).then_some(Setting::Permissions(w.permissions)), (!w.folders.is_empty()).then(|| Setting::Folders(w.folders.clone()))]
             .into_iter().flatten().map(|setting| EventBody::SettingChanged { setting }).collect();
         let (mut reply, mut run) = (Reply::Started { chat, message: None }, None);
@@ -120,15 +124,15 @@ impl Heart {
             events.extend([EventBody::MessageAdded { message, text, attachments }, EventBody::RunStarted { run: r.spec.run, resumed: false }]);
             (reply, run) = (Reply::Started { chat, message: Some(message) }, Some(r));
         }
-        let (project, events) = self.store.write(|w| {
+        let events = self.store.write(|w| {
             let project = w.project_for(&folder)?;
             w.add_chat(&NewChat { id: chat, project: project.id, agent, at })?;
             if let Some(r) = &run { w.add_run(chat, &r.spec, &r.start.spec.log, &r.start.spec.pipe, at)?; }
             let events = w.add_events(chat, at, events)?;
+            mark_costs(w, chat)?;
             w.command_done(id, at, &Ok(reply.clone()))?;
-            Ok((project, events))
+            Ok(events)
         })?;
-        if new_folder { self.tell_all(&FromEngine::Project { project }); }
         if events.is_empty() { self.line_changed(chat); } else { self.saved(chat, events); }
         if let Some(r) = run { self.connect(r, Duration::ZERO); }
         Ok(reply)
@@ -318,7 +322,7 @@ impl Heart {
 
     /// Saves events of a command that is done with that.
     fn add(&mut self, id: CommandId, chat: ChatId, events: Vec<EventBody>) -> Result<(), Problem> {
-        let events = self.done(id, |w| w.add_events(chat, now(), events))?;
+        let events = self.done(id, |w| { let e = w.add_events(chat, now(), events)?; mark_costs(w, chat)?; Ok(e) })?;
         self.saved(chat, events);
         Ok(())
     }
@@ -327,6 +331,15 @@ impl Heart {
         Ok(self.store.write(|w| { let t = f(w)?; w.command_done(id, now(), &Ok(Reply::Ok))?; Ok(t) })?)
     }
     fn waits(&self, chat: ChatId) -> Result<bool, Problem> { Ok(self.store.messages(MessageState::Waiting)?.iter().any(|m| m.chat == chat)) }
+
+    // Projects
+
+    /// It becomes a project with that, if it isn't one.
+    fn trust(&mut self, id: CommandId, folder: &Path) -> Result<Reply, Problem> {
+        let project = self.done(id, |w| { let p = w.project_for(folder)?; w.trust(p.id, true)?; Ok(Project { trusted: true, ..p }) })?;
+        self.tell_all(&FromEngine::Project { project });
+        Ok(Reply::Ok)
+    }
 
     // Areas
 

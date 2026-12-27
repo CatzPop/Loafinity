@@ -6,7 +6,7 @@
 use crate::{agents::{self, Told}, link::Says, runs::{Run, keep_unanswered, next_run, sent_in}, screens::{self, Screen, Seen}};
 use loaf_core::{Millis, command::*, event::*, ids::*};
 use loaf_pipe::Listener;
-use loaf_store::{After, SavedAgent, Store};
+use loaf_store::{After, SavedAgent, Store, Writer};
 use std::{collections::HashMap, env, path::{Path, PathBuf}, time::{Duration, SystemTime, UNIX_EPOCH}};
 use tokio::sync::mpsc::{Sender, channel};
 
@@ -21,7 +21,7 @@ const KEEP_ANSWERS: Millis = 30 * 24 * 60 * 60 * 1000;
 
 pub(crate) enum Msg {
     Screen { id: u64, screen: Screen },
-    /// `folder_there`: the folder of a `Start` is one.
+    /// `folder_there`: the folder of a `Start` or a `TrustFolder` is one.
     Do { screen: u64, id: CommandId, command: Command, folder_there: bool },
     /// Everything it was told is on its way: there is room for older events.
     Drained(u64),
@@ -29,8 +29,10 @@ pub(crate) enum Msg {
     Keeper { run: RunId, link: u64, says: Says },
     /// Try the lines of this run again.
     Again(RunId),
-    /// What an agent that is to be added said it can do, or why it isn't added.
-    Asked { id: CommandId, setup: Box<AgentSetup>, told: Result<Told, String> },
+    /// What an agent said it can do, or why it didn't. `new`: it is to be added.
+    Asked { id: CommandId, setup: Box<AgentSetup>, told: Result<Told, String>, new: bool },
+    /// The public list, for the screen that asked.
+    Public { screen: u64, id: CommandId, list: Result<Vec<PublicAgent>, String> },
     /// Which agents' programs are there.
     Found(HashMap<AgentId, bool>),
     /// This screen has waited long enough for the agents.
@@ -114,7 +116,9 @@ impl Heart {
             Msg::Left(id) => { self.screens.remove(&id); }
             Msg::Keeper { run, link, says } => self.keeper(run, link, says),
             Msg::Again(run) => self.again(run),
-            Msg::Asked { id, setup, told } => self.agent_asked(id, *setup, told),
+            Msg::Asked { id, setup, told, new: true } => self.agent_asked(id, *setup, told),
+            Msg::Asked { id, setup, told, new: false } => self.agent_asked_again(id, &setup, told),
+            Msg::Public { screen, id, list } => self.tell(screen, FromEngine::Answer { id, result: list.map(|agents| Reply::PublicAgents { agents }).map_err(|text| Problem::Failed { text }) }),
             Msg::Found(found) => {
                 (self.looking, self.looked) = (false, true);
                 let changed: Vec<_> = found.iter().filter(|(a, f)| self.found.get(*a) != Some(f)).map(|(a, _)| a.clone()).collect();
@@ -199,6 +203,7 @@ impl Heart {
                     events.extend(w.add_events(chat, at, what.into_iter().collect())?);
                 }
                 if closed { events.extend(w.add_events(chat, at, vec![EventBody::Closed])?); }
+                mark_costs(w, chat)?;
                 for (c, result) in &answers { w.command_done(*c, at, result)?; }
                 if ended { for c in &resuming { w.command_done(*c, at, &resumed)?; } }
                 Ok(events)
@@ -216,7 +221,7 @@ impl Heart {
         let mut told: Vec<FromEngine> = new.order.into_iter().filter_map(|o| match o { Some(live) => Some(FromEngine::Live { chat, live }), None => events.next() }).collect();
         told.extend(events);
         self.show(chat, &told);
-        if changed { self.line_changed(chat); }
+        if changed || abilities.is_some() { self.line_changed(chat); }
         // They have every event, but came before it was known what is being written.
         if !behind { for screen in self.screens.iter().filter(|(_, s)| matches!(s.watching.get(&chat), Some(Seen::Events))).map(|(id, _)| *id).collect::<Vec<_>>() { self.unfinished(screen, chat); } }
         if limits || abilities.is_some() { self.agent_changed(&agent); }
@@ -327,6 +332,20 @@ impl Heart {
     }
 }
 
+/// Marks a chat that costs extra money, by the model it uses and what its agent told of that one.
+pub(crate) fn mark_costs(w: &Writer, chat: ChatId) -> loaf_store::Result<()> {
+    let Some(c) = w.chat(chat)? else { return Ok(()) };
+    // Removed, or it can't be read: the mark stays as it is.
+    let Ok(Some(a)) = w.agent(&c.line.agent) else { return Ok(()) };
+    let models = &a.abilities.models;
+    let any = models.iter().any(|m| m.costs_extra);
+    // Claude names a model otherwise than its list does. With an API key all of the list cost extra, and so does any other name.
+    let extra = models.iter().find(|m| Some(&m.id) == c.line.model.as_ref()).map_or_else(|| any && models.iter().all(|m| m.costs_extra), |m| m.costs_extra);
+    // Claude tells of an API key only when a turn begins. Until then a list without a mark says nothing, and the old one stays.
+    if extra == c.line.costs_extra || !extra && !any && !c.status.in_turn() { return Ok(()); }
+    w.set_costs_extra(chat, extra)
+}
+
 fn look_for(agents: &[SavedAgent]) -> HashMap<AgentId, bool> {
     agents.iter().map(|a| {
         let own = a.setup.env.0.iter().find(|(k, _)| k.eq_ignore_ascii_case("path")).map(|(_, v)| v.into());
@@ -344,4 +363,40 @@ fn is_there(program: &Path, path: Option<std::ffi::OsString>) -> bool {
     };
     let whole = program.extension().is_some_and(|e| ENDINGS.iter().any(|k| e.eq_ignore_ascii_case(k)));
     folders.iter().map(|f| f.join(program)).any(|p| if whole { p.is_file() } else { ENDINGS.iter().any(|e| { let mut p = p.clone().into_os_string(); p.push("."); p.push(e); Path::new(&p).is_file() }) })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use loaf_core::plugin::{Abilities, Env, Model};
+    use loaf_store::NewChat;
+
+    /// Claude tells of an API key when a turn begins, forgets it at each start, and calls the model otherwise than its list.
+    #[test]
+    fn a_chat_paid_with_a_key_stays_marked_until_a_turn_shows_that_it_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path().join("history.db")).unwrap();
+        let (chat, agent) = (ChatId::new(), AgentId::from("claude"));
+        store.write(|w| {
+            w.save_agent(&AgentSetup { id: agent.clone(), name: "Claude".into(), talk: Talk::Claude, program: "claude".into(), args: vec![], env: Env::default() })?;
+            let project = w.project_for(dir.path())?.id;
+            w.add_chat(&NewChat { id: chat, project, agent: agent.clone(), at: 1 })?;
+            w.add_events(chat, 1, vec![EventBody::SettingChanged { setting: Setting::Model("claude-long-name".into()) }])
+        }).unwrap();
+        let mut after = |key: bool, events: Vec<EventBody>| {
+            let models = ["default", "small"].map(|id| Model { id: id.into(), costs_extra: key, ..Model::default() }).to_vec();
+            store.write(|w| { w.set_abilities(&agent, &Abilities { models, ..Abilities::default() })?; w.add_events(chat, 1, events)?; mark_costs(w, chat) }).unwrap();
+            store.chat(chat).unwrap().unwrap().line.costs_extra
+        };
+        let ends = || EventBody::TurnEnded { end: TurnEnd::Finished, need: None };
+        assert!(!after(false, vec![]));
+        assert!(after(true, vec![EventBody::TurnStarted]));
+        assert!(after(true, vec![ends()]));
+        assert!(after(false, vec![]), "its agent was started again and hasn't told yet");
+        assert!(!after(false, vec![EventBody::TurnStarted]), "a turn on a plan");
+        // An agent that is gone says nothing.
+        assert!(after(true, vec![ends()]));
+        store.write(|w| { w.remove_agent(&agent)?; mark_costs(w, chat) }).unwrap();
+        assert!(store.chat(chat).unwrap().unwrap().line.costs_extra);
+    }
 }

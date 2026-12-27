@@ -3,7 +3,7 @@
 //! It is held by a keeper like any other, so nothing it starts is left behind. It works in an empty folder of ours: it is no project of the
 //! user, and nothing in it can set anything up. The log of that keeper is all there is of it, so an engine that finds one at its start ends it.
 
-use crate::{commands::{failed, name}, heart::{Heart, Msg, now}, link::{self, Says, Start}, runs::plugin_for};
+use crate::{commands::{failed, name}, heart::{Heart, Msg, now}, link::{self, Says, Start}, public, runs::plugin_for};
 use loaf_core::{command::*, event::*, ids::*, keeper::*, plugin::*};
 use std::{io, path::{Path, PathBuf}, time::Duration};
 use tokio::{sync::mpsc::channel, time::timeout};
@@ -56,6 +56,18 @@ impl Heart {
         let short = &setup.id.0;
         if short.is_empty() || short.chars().count() > 64 || !short.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.')) { return Err(failed("the short name of an agent can have letters, numbers, \"-\", \"_\" and \".\"")); }
         self.may_save(&setup)?;
+        self.ask(id, setup, true);
+        Ok(())
+    }
+
+    /// The same for one that is there, for example to know its models before its first chat.
+    pub(crate) fn ask_agent(&mut self, id: CommandId, agent: &AgentId) -> Result<(), Problem> {
+        let setup = self.store.agent(agent)?.ok_or_else(|| Problem::NotThere { what: "agent".into() })?.setup;
+        self.ask(id, setup, false);
+        Ok(())
+    }
+
+    fn ask(&self, id: CommandId, setup: AgentSetup, new: bool) {
         let (folder, keeper, tx) = (self.asked_in(), self.keeper.clone(), self.tx.clone());
         tokio::spawn(async move {
             let run = RunId::new();
@@ -63,10 +75,9 @@ impl Heart {
                 Ok(told) => told,
                 Err(_) => Err(format!("it didn't say what it can do within {} seconds; is this the command that starts it for other programs?", ANSWER_WITHIN.as_secs())),
             };
-            tx.send(Msg::Asked { id, setup: Box::new(setup), told }).await.ok();
+            tx.send(Msg::Asked { id, setup: Box::new(setup), told, new }).await.ok();
             end(&folder, run).await;
         });
-        Ok(())
     }
 
     pub(crate) fn agent_asked(&mut self, id: CommandId, setup: AgentSetup, told: Result<Told, String>) {
@@ -79,6 +90,30 @@ impl Heart {
         self.found.insert(setup.id.clone(), true);
         self.agent_changed(&setup.id);
         self.answer(id, Ok(reply));
+    }
+
+    /// Only what it can do is saved, and only when it told: one that wants a sign-in first keeps what is known of it.
+    pub(crate) fn agent_asked_again(&mut self, id: CommandId, setup: &AgentSetup, told: Result<Told, String>) {
+        let abilities = match told { Ok(Told { note: None, abilities }) => abilities, Ok(Told { note: Some(why), .. }) | Err(why) => return self.finish(id, Err(Problem::Failed { text: why })) };
+        match self.store.agent(&setup.id) {
+            Ok(Some(a)) if a.setup == *setup => {}
+            Ok(_) => return self.finish(id, Err(failed("the agent was changed or removed meanwhile"))),
+            Err(e) => return self.finish(id, Err(e.into())),
+        }
+        let result = self.done(id, |w| w.set_abilities(&setup.id, &abilities)).map(|()| Reply::Ok);
+        if result.is_err() { return self.finish(id, result); }
+        self.found.insert(setup.id.clone(), true);
+        self.agent_changed(&setup.id);
+        self.answer(id, result);
+    }
+
+    /// Beside the heart: the internet can be slow.
+    pub(crate) fn public_agents(&self, screen: u64, id: CommandId) {
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let list = tokio::task::spawn_blocking(public::fetch).await.unwrap_or_else(|e| Err(e.to_string()));
+            tx.send(Msg::Public { screen, id, list }).await.ok();
+        });
     }
 
     /// Also one that can't be read. Without it, nobody would know how to read the log of a running chat after a restart.
