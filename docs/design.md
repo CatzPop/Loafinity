@@ -16,14 +16,16 @@ program ┘     └── plug-ins
 - **Window, phone, test program:** show and send commands. They never touch files, agents or the database.
 
 ## Events
-Every plug-in turns its agent's messages into the same few events. Each has a chat and a number that counts up in that chat.
+Every plug-in turns its agent's messages into the same few events. Each has a chat and a number that counts up in that chat
+(`seq`), and one that counts over all chats (`pos`), only used to catch up after a lost connection.
 
 - turn: started, ended (finished, stopped, failed, cut off)
 - text and thinking: live pieces for whoever is watching, saved once when a block is complete
 - tool: started, output, ended, files changed
-- approval or question: asked, answered, gone
+- approval or question: asked, answered, gone. The end of a turn doesn't close one, because work in the background may still wait for it;
+  a stopped turn gives a "gone" for each. Its id holds the agent run, so a late "allow" can't land on a newer question
 - message of the user: waiting, sent, taken up, answered, unclear
-- tokens of a turn; limits of an account; title, model, effort and mode changed; notice; agent ended
+- tokens of a turn; limits of an account; title, model, effort, mode and folders changed; notice; agent ended
 
 A message the plug-in doesn't know is saved as "unknown" and logged, never dropped. An unknown request from the agent is refused
 politely, so the agent doesn't wait forever.
@@ -32,7 +34,7 @@ politely, so the agent doesn't wait forever.
 
 ## Commands
 The same for every agent and from every screen: `start`, `send`, `answer`, `stop`, `resume`, `close`, `delete`, `set` (model, effort,
-permissions, title), `list`, `watch`, `search`, `usage`, `agents`. Every command carries an id; the same id twice does it once.
+permissions, extra folders), rename, areas (make, rename, remove, file a chat), add a picture, `list`, `watch`, `search`, `usage`, `agents`. Every command carries an id; the same id twice does it once.
 
 ## Database
 One SQLite file in the user's app data folder. Only the engine opens it.
@@ -58,7 +60,7 @@ One SQLite file in the user's app data folder. Only the engine opens it.
 |---|---|
 | Window or test program | Nothing; the engine works on |
 | Engine | The keeper goes on and keeps writing. The new engine asks the keeper what it passed on, and reads on |
-| Agent | The turn is marked cut off, open approvals are gone. `resume` brings the chat back |
+| Agent | The turn, or a message on its way, is marked cut off, so the chat shows as stopped; open approvals are gone. `resume` brings the chat back |
 | Keeper, or the whole PC | The agent ends with it. On resume the engine looks for the message id in the agent's own history. Found: not sent again. Not there: sent. Can't tell: the chat asks the user |
 
 After a PC restart nothing starts by itself: chats show as stopped until the user continues them.
@@ -87,7 +89,9 @@ OpenCode). With "send now" the user can choose to break into the turn where the 
 
 ## How a window and a phone talk to the engine
 - One language for all: commands in, answers and events out, as JSON. First a picture of everything, then only changes, with a number.
-  After a lost connection: "I have up to 5120", and only the rest comes.
+  After a lost connection: "I have up to 5120, and watch these chats"; the picture comes again, and of those chats only the missing events.
+- A picture for the agent is handed over first and gets a name; the message then carries the name.
+- A line has a largest length. The keeper cuts a longer one of an agent and marks it, so the engine can always read on.
 - **On the PC:** a named pipe that only this Windows user can open; whoever connects also checks that this user made it. No port, nothing on the network.
 - **Phone, later:** the same language over a web connection, off until switched on, only home network or Tailscale, with pairing. It gets
   fewer commands: it can't add agents or change start commands, because those run programs on the PC.

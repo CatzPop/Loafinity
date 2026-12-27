@@ -49,8 +49,9 @@ impl Status {
         match e {
             E::RunStarted { .. } => (self.running, self.could_not_start) = (true, false),
             E::RunEnded { end, .. } => {
-                // Cut off: a turn, a message on its way, or a wait that nobody is left to end.
-                let waited = matches!(self.last_end, Some((_, Some(Need::Waiting(_)))));
+                // Cut off: a turn, a message on its way, or a wait that nobody may be left to end. We only end an idle agent when
+                // nothing of its own runs, so then the wait is for something outside, and goes on.
+                let waited = *end != RunEnd::Asked && matches!(self.last_end, Some((_, Some(Need::Waiting(_)))));
                 if self.in_turn || !self.under_way.is_empty() || waited { self.last_end = Some((TurnEnd::CutOff, None)); }
                 (self.running, self.in_turn) = (false, false);
                 self.could_not_start = matches!(end, RunEnd::CouldNotStart { .. });
@@ -158,6 +159,16 @@ mod tests {
     #[test]
     fn nobody_waits_when_the_agent_is_gone() {
         assert_eq!(after(&[EventBody::TurnStarted, end(TurnEnd::Finished, Some(Need::Waiting("a build".into()))), EventBody::RunEnded { run: RunId::new(), end: RunEnd::Lost }]), ChatState::Stopped);
+    }
+
+    #[test]
+    fn an_agent_we_end_while_idle_leaves_the_state_alone() {
+        let asked = || EventBody::RunEnded { run: RunId::new(), end: RunEnd::Asked };
+        for (need, state) in [(None, ChatState::Done), (Some(Need::Waiting("a review".into())), ChatState::Waiting), (Some(Need::Reply("a word".into())), ChatState::YourTurn)] {
+            assert_eq!(after(&[EventBody::TurnStarted, end(TurnEnd::Finished, need), asked()]), state);
+        }
+        let in_line = EventBody::MessageMoved { message: MessageId::new(), state: MessageState::Waiting };
+        assert_eq!(after(&[EventBody::TurnStarted, end(TurnEnd::Finished, None), in_line, asked()]), ChatState::Done);
     }
 
     #[test]
