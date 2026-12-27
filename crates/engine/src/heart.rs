@@ -148,6 +148,8 @@ impl Heart {
         // Its end is what those wait for.
         let (answers, left_over) = if ended { (run.answers(), run.left_over()) } else { (vec![], vec![]) };
         let limits = new.records.iter().flat_map(|r| &r.events).any(|e| matches!(e, EventBody::LimitsSeen { .. }));
+        // Else one that was refused could come back for the next agent.
+        let unanswered = if ended { Some(vec![]) } else { run.fewer_unanswered.then(|| run.unanswered.clone()) };
         let (mut events, mut next) = (vec![], None);
         // The user asked for the next one, and only a later close or delete takes that back.
         let go_on = !resuming.is_empty() && !closed && !deleted;
@@ -162,9 +164,10 @@ impl Heart {
                 let at = now();
                 events.extend(w.add_events(chat, at, new.extra)?);
                 events.extend(w.add_events(chat, at, left_over)?);
-                if ended { keep_unanswered(w, id, &[])?; }
+                if let Some(list) = &unanswered { keep_unanswered(w, id, list)?; }
                 let waits = ended && w.messages(MessageState::Waiting)?.iter().any(|m| m.chat == chat);
-                if ended && !deleted && (waits || go_on) {
+                // Also when the chat is to be deleted, because that may fail: who watches waits for the one or the other.
+                if ended && (waits || go_on) {
                     // A message that came just as the agent ended by itself: the next one is saved together with that end, or it would seem
                     // that nothing more comes. After a crash in the middle of something the user decides.
                     let go_on = go_on || may_go_on && !w.messages(MessageState::Sent)?.iter().any(|m| m.chat == chat);
@@ -188,6 +191,7 @@ impl Heart {
         let behind = {
             let Some(run) = self.runs.get_mut(&id) else { return };
             run.all_shown(to_save);
+            if to_save { run.fewer_unanswered = false; }
             run.behind()
         };
         let changed = !events.is_empty();

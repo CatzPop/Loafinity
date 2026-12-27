@@ -323,58 +323,38 @@ async fn an_answer_that_is_too_long_leaves_the_question_open_and_a_good_one_ends
     assert!(w.line(&name).asks.is_empty());
 }
 
-/// What is in the log ends before what is in the history: it may have been in the middle of something.
+/// The log ends before the history does, is damaged, or ends when Claude has read a message and its turn hasn't begun yet.
 #[test]
-fn a_log_that_lost_its_end_leaves_it_to_the_user_to_go_on() {
-    for damaged in [false, true] {
+fn after_an_end_in_the_middle_of_something_the_user_decides() {
+    for how in ["cut", "damaged", "read"] {
         let mut w = World::asleep(Talk::Claude, json!({}));
         let (chat, run, first) = w.half_started(&w.setup(), "one", false);
-        let saved = if damaged { 7 } else { 9 };
+        let (saved, second) = (if how == "cut" { 9 } else { 7 }, MessageId::new());
         w.store().write(|w| {
             w.add_records(run, vec![loaf_store::FromRecord { pos: saved, at: 1, events: vec![EventBody::MessageMoved { message: first, state: MessageState::Answered }] }])?;
-            w.add_events(chat, 1, vec![EventBody::MessageAdded { message: MessageId::new(), text: "two".into(), attachments: vec![] }])
+            let added = |message, text: &str| EventBody::MessageAdded { message, text: text.into(), attachments: vec![] };
+            if how == "read" { w.add_events(chat, 1, vec![added(second, "two"), EventBody::MessageMoved { message: second, state: MessageState::Sent }])?; }
+            w.add_events(chat, 1, vec![added(MessageId::new(), "three")])
         }).unwrap();
         let ready = json!({ "type": "control_response", "response": { "subtype": "success", "request_id": "init", "response": { "models": [] } } });
         let begin = [record(1, Said::Started { pid: 1 }), record(2, Said::Out { id: "init".into(), line: json!({ "type": "control_request", "request_id": "init", "request": { "subtype": "initialize" } }).to_string() }), says(3, ready)];
         let line = |m| { let FromKeeper::Record { record } = m else { panic!("{m:?}") }; serde_json::to_string(&record).unwrap() + "\n" };
         let mut log: String = begin.into_iter().chain(one_turn(first)).map(line).collect();
-        if damaged { log += "rubbish\n"; log += &line(record(9, Said::Err { line: "a word".into() })); }
+        if how == "read" {
+            let two = json!({ "type": "user", "uuid": second, "message": { "role": "user", "content": "two" } });
+            let mut again = two.clone();
+            again["isReplay"] = json!(true);
+            log.extend([record(8, Said::Out { id: format!("message:{second}").as_str().into(), line: two.to_string() }), says(9, again), record(10, Said::Ended { code: Some(1), asked: false })].map(line));
+        }
+        if how == "damaged" { log += "rubbish\n"; log += &line(record(9, Said::Err { line: "a word".into() })); }
         std::fs::create_dir_all(w.runs()).unwrap();
         std::fs::write(w.runs().join(format!("{run}.log")), log).unwrap();
         w.start_engine();
         let chat = chat.to_string();
         wait_for("the end is seen", || w.history(&chat).iter().any(|e| matches!(e.body, EventBody::RunEnded { .. })));
         let all = w.history(&chat);
-        assert_eq!((starts(&all), still_waits(&all)), (1, 1), "{all:#?}");
+        assert_eq!((starts(&all), still_waits(&all)), (1, 1), "{how}: {all:#?}");
     }
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn an_agent_that_dies_with_a_message_it_has_read_was_not_idle() {
-    let mut w = World::asleep(Talk::Claude, json!({}));
-    let (chat, run, first) = w.half_started(&w.setup(), "one", false);
-    let mut l = loaf_pipe::Listener::bind(&format!("loaf-keeper-{run}")).unwrap();
-    w.start_engine();
-    let (mut r, mut to, _) = engine(&mut l).await;
-    begins(&mut to, run, chat).await;
-    deliver(&mut r).await;
-    play(&mut to, one_turn(first)).await;
-    let (mut screen, mut say) = connect(&w, vec![chat]).await;
-    let send = |text: &str, when| Command::Send { chat, text: text.into(), attachments: vec![], when };
-    tell(&mut say, send("two", When::Soon)).await;
-    let (id, line) = deliver(&mut r).await;
-    let second = id.0.strip_prefix("message:").unwrap().to_string();
-    tell(&mut say, send("three", When::After)).await;
-    for _ in 0..2 { assert!(answered(&mut screen).await.1.is_ok()); }
-    // Claude says that it has read it, and its turn hasn't begun yet.
-    play(&mut to, [record(8, Said::Out { id, line }), says(9, json!({ "type": "user", "uuid": second, "isReplay": true, "message": { "role": "user", "content": "two" } }))]).await;
-    while !matches!(next(&mut screen).await, FromEngine::Event { event: Event { body: EventBody::MessageMoved { message, state: MessageState::TakenUp }, .. } } if message.to_string() == second) {}
-    assert!(tokio::time::timeout(Duration::from_millis(500), r.next::<ToKeeper>()).await.is_err(), "the third one goes into the turn of the second");
-    play(&mut to, [record(10, Said::Ended { code: Some(1), asked: false })]).await;
-    let chat = chat.to_string();
-    wait_for("the end is seen", || w.history(&chat).iter().any(|e| matches!(e.body, EventBody::RunEnded { .. })));
-    let all = w.history(&chat);
-    assert_eq!((starts(&all), still_waits(&all)), (1, 1), "{all:#?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -431,6 +411,9 @@ async fn a_setting_without_an_answer_outlives_the_engine() {
     }
     wait_for("the first two are answered", || w.line(&name).model.as_deref() == Some("a"));
     w.kill_engine();
+    // Else a refused one could come back for the next agent.
+    let kept = w.store().setting::<serde_json::Value>("unanswered").unwrap().unwrap();
+    assert_eq!(kept[run.to_string()].as_array().unwrap().len(), 2, "{kept}");
     drop((r, to));
     w.start_engine();
     let (_r, mut to, _) = engine(&mut l).await;
@@ -445,4 +428,51 @@ async fn a_setting_without_an_answer_outlives_the_engine() {
     // Nothing of a run that is over is kept.
     w.kill_engine();
     assert_eq!(w.store().setting::<serde_json::Value>("unanswered").unwrap(), Some(json!({})));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resume_of_an_agent_that_could_not_sign_in_starts_the_next_one() {
+    let mut w = World::asleep(Talk::Acp, json!({}));
+    let (chat, run, _) = w.half_started(&w.setup(), "hello", false);
+    let mut l = loaf_pipe::Listener::bind(&format!("loaf-keeper-{run}")).unwrap();
+    w.start_engine();
+    let (mut r, mut to, _) = engine(&mut l).await;
+    let (mut screen, mut say) = connect(&w, vec![]).await;
+    let resume = tell(&mut say, Command::Resume { chat }).await;
+    let list = tell(&mut say, Command::List).await;
+    assert_eq!(answered(&mut screen).await.0, list);
+    let init = json!({ "jsonrpc": "2.0", "id": "open-start", "method": "initialize", "params": {} }).to_string();
+    let no = json!({ "jsonrpc": "2.0", "id": "open-start", "error": { "code": -32000, "message": "sign in" } });
+    play(&mut to, [FromKeeper::Hello { protocol: keeper::PROTOCOL, run, chat, last: 3, running: true }, record(1, Said::Started { pid: 1 }), record(2, Said::Out { id: "open-start".into(), line: init }), says(3, no)]).await;
+    assert!(matches!(next(&mut r).await, ToKeeper::End { .. }));
+    let list = tell(&mut say, Command::List).await;
+    assert_eq!(answered(&mut screen).await.0, list, "it is answered though the agent is being ended");
+    play(&mut to, [record(4, Said::Ended { code: Some(0), asked: true })]).await;
+    assert_eq!(answered(&mut screen).await, (resume, Ok(Reply::Ok)));
+    let chat = chat.to_string();
+    wait_for("the next one answers", || text(&w.history(&chat)) == "You said: hello");
+    assert_eq!(starts(&w.history(&chat)), 2);
+    w.loaf(&["close", &chat]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn who_watches_a_chat_that_could_not_be_deleted_does_not_wait_for_good() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let mut w = World::asleep(Talk::Claude, json!({}));
+    let (chat, run, _) = w.half_started(&w.setup(), "one", false);
+    let mut l = loaf_pipe::Listener::bind(&format!("loaf-keeper-{run}")).unwrap();
+    // Another program has the log open, and lets nobody delete it.
+    std::fs::create_dir_all(w.runs()).unwrap();
+    let _held = std::fs::File::options().write(true).create(true).truncate(true).share_mode(1).open(w.runs().join(format!("{run}.log"))).unwrap();
+    w.start_engine();
+    let (mut r, mut to, _) = engine(&mut l).await;
+    let (mut screen, mut say) = connect(&w, vec![]).await;
+    let delete = tell(&mut say, Command::Delete { chat }).await;
+    assert!(matches!(next(&mut r).await, ToKeeper::End { .. }));
+    play(&mut to, [FromKeeper::Hello { protocol: keeper::PROTOCOL, run, chat, last: 2, running: false }, record(1, Said::Started { pid: 1 }), record(2, Said::Ended { code: Some(0), asked: true })]).await;
+    let (id, result) = answered(&mut screen).await;
+    assert!(id == delete && result.is_err(), "{result:?}");
+    let name = chat.to_string();
+    let watch = tokio::task::spawn_blocking(move || { let all = w.at_rest(&name); (w, all) });
+    assert_eq!(still_waits(&tokio::time::timeout(SOON, watch).await.expect("it waits for good").unwrap().1), 1);
 }
