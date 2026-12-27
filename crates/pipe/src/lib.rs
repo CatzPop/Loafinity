@@ -1,74 +1,34 @@
-//! Named pipes that only this Windows user can open, carrying JSON lines.
+//! Connections on this computer that only this user can open, carrying JSON lines: a named pipe on Windows, a Unix socket on Mac and Linux.
 //!
 //! Engine and keeper listen on one, screens and the engine connect. No port, so nothing is open to the network.
 //!
 //! Both halves of a connection can be used at the same time from different tasks. [`Reader::next`] may be dropped halfway,
 //! as in `tokio::select!`: what was read so far is kept for the next call.
 
-#[cfg(not(windows))]
-compile_error!("Loafinity runs on Windows only for now; another system needs its own version of this crate");
-
+#[cfg(unix)]
+#[path = "unix.rs"]
+mod system;
+#[cfg(windows)]
+#[path = "windows.rs"]
+mod system;
+#[cfg(windows)]
 mod user_only;
 
+pub use system::{Listener, connect};
+
 use serde::{Serialize, de::DeserializeOwned};
-use std::{io, time::Duration};
-use tokio::{
-    io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, ReadHalf, WriteHalf},
-    net::windows::named_pipe::{ClientOptions, NamedPipeServer, PipeMode, ServerOptions},
-    time::{Instant, sleep},
-};
+use std::io;
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, ReadHalf, WriteHalf};
 
 /// A longer line is refused. Pictures travel inside a line, so it is roomy.
 pub const MAX_LINE: usize = 64 << 20;
 
-const ERROR_FILE_NOT_FOUND: i32 = 2;
-const ERROR_PIPE_BUSY: i32 = 231;
-
-/// The full name Windows wants. `name` may hold letters, digits, `-`, `_` and `.`.
-fn full(name: &str) -> io::Result<String> {
+/// A name may hold letters, digits, `-`, `_` and `.`.
+fn check(name: &str) -> io::Result<()> {
     if name.is_empty() || name.len() > 200 || !name.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("not a pipe name: {name:?}")));
     }
-    Ok(format!(r"\\.\pipe\{name}"))
-}
-
-pub struct Listener { name: String, next: NamedPipeServer }
-
-impl Listener {
-    /// Fails when someone already listens under this name, so there can't be two engines, or a stranger in between.
-    pub fn bind(name: &str) -> io::Result<Self> {
-        let name = full(name)?;
-        let next = make(&name, true)?;
-        Ok(Self { name, next })
-    }
-
-    /// The next one who connects. May be dropped halfway without losing anyone.
-    pub async fn accept(&mut self) -> io::Result<(Reader, Writer)> {
-        self.next.connect().await?;
-        // Make the next one first: between two there would be a moment in which nobody listens.
-        let taken = std::mem::replace(&mut self.next, make(&self.name, false)?);
-        Ok(halves(taken))
-    }
-}
-
-fn make(name: &str, first: bool) -> io::Result<NamedPipeServer> {
-    let mut o = ServerOptions::new();
-    o.pipe_mode(PipeMode::Byte).reject_remote_clients(true).first_pipe_instance(first);
-    user_only::create(&o, name)
-}
-
-/// Connects, and waits up to `patience` for someone to listen.
-pub async fn connect(name: &str, patience: Duration) -> io::Result<(Reader, Writer)> {
-    let name = full(name)?;
-    let end = Instant::now() + patience;
-    loop {
-        match ClientOptions::new().open(&name) {
-            Ok(c) if user_only::is_ours(&c)? => return Ok(halves(c)),
-            Ok(_) => return Err(io::Error::new(io::ErrorKind::PermissionDenied, "another user of this PC listens under this name")),
-            Err(e) if matches!(e.raw_os_error(), Some(ERROR_FILE_NOT_FOUND | ERROR_PIPE_BUSY)) && Instant::now() < end => sleep(Duration::from_millis(15)).await,
-            Err(e) => return Err(e),
-        }
-    }
+    Ok(())
 }
 
 trait Stream: AsyncRead + AsyncWrite + Send + Unpin {}
@@ -98,7 +58,7 @@ impl Reader {
         loop {
             let got = match self.from.fill_buf().await {
                 Ok(b) => b,
-                // How Windows says that the other side is gone.
+                // How Windows says that the other side is gone, and Linux when it left something unread.
                 Err(e) if matches!(e.kind(), io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset | io::ErrorKind::UnexpectedEof) => return Ok(None),
                 Err(e) => return Err(e.into()),
             };
@@ -135,6 +95,7 @@ impl Writer {
 mod tests {
     use super::*;
     use serde_json::{Value, json};
+    use std::time::{Duration, Instant};
 
     const SOON: Duration = Duration::from_secs(5);
     fn name() -> String { format!("loaf-test-{}", uuid::Uuid::new_v4()) }
@@ -170,6 +131,49 @@ mod tests {
         assert!(Listener::bind(&n).is_ok());
     }
 
+    /// Not a test by itself: the program that the next one ends.
+    #[tokio::test]
+    async fn listens_until_it_is_killed() {
+        let Ok(n) = std::env::var("LOAF_TEST_LISTEN") else { return };
+        let mut l = Listener::bind(&n).unwrap();
+        let _c = l.accept().await.unwrap();
+        tokio::time::sleep(Duration::from_secs(60)).await;
+    }
+
+    #[tokio::test]
+    async fn a_killed_listener_leaves_its_name_free() {
+        let n = name();
+        let mut program = std::process::Command::new(std::env::current_exe().unwrap());
+        program.args(["--exact", "tests::listens_until_it_is_killed"]).env("LOAF_TEST_LISTEN", &n).stdout(std::process::Stdio::null());
+        // CREATE_NO_WINDOW
+        #[cfg(windows)]
+        std::os::windows::process::CommandExt::creation_flags(&mut program, 0x0800_0000);
+        let mut listener = program.spawn().unwrap();
+        let (mut r, w) = connect(&n, 4 * SOON).await.unwrap();
+        let taken = Listener::bind(&n).is_err();
+        listener.kill().unwrap();
+        listener.wait().unwrap();
+        assert!(taken);
+        assert_eq!(r.next::<Value>().await.unwrap(), None);
+        drop((r, w));
+        assert_eq!(connect(&n, Duration::ZERO).await.err().unwrap().kind(), io::ErrorKind::NotFound);
+        let mut l = Listener::bind(&n).unwrap();
+        let (a, b) = tokio::join!(l.accept(), connect(&n, SOON));
+        a.unwrap().1.send(&1).await.unwrap();
+        assert_eq!(b.unwrap().0.next::<i32>().await.unwrap(), Some(1));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn of_two_at_once_one_can_listen() {
+        for _ in 0..50 {
+            let n = name();
+            let (start, here) = (std::sync::Barrier::new(4), tokio::runtime::Handle::current());
+            let bind = || { let _in = here.enter(); start.wait(); Listener::bind(&n) };
+            let all: Vec<_> = std::thread::scope(|s| { let all: Vec<_> = (0..4).map(|_| s.spawn(bind)).collect(); all.into_iter().map(|t| t.join().unwrap()).collect() });
+            assert_eq!(all.iter().filter(|l| l.is_ok()).count(), 1);
+        }
+    }
+
     #[tokio::test]
     async fn several_can_connect_one_after_the_other() {
         let n = name();
@@ -188,7 +192,7 @@ mod tests {
     async fn one_that_goes_before_it_is_let_in_blocks_nobody() {
         let n = name();
         let mut l = Listener::bind(&n).unwrap();
-        for _ in 0..3 { drop(ClientOptions::new().open(full(&n).unwrap()).unwrap()); tokio::time::timeout(SOON, l.accept()).await.expect("it hangs").ok(); }
+        for _ in 0..3 { drop(connect(&n, SOON).await.unwrap()); tokio::time::timeout(SOON, l.accept()).await.expect("it hangs").ok(); }
         let ((mut r, _w), (_r, mut w)) = { let (a, b) = tokio::join!(l.accept(), connect(&n, SOON)); (a.unwrap(), b.unwrap()) };
         w.send(&5).await.unwrap();
         assert_eq!(r.next::<i32>().await.unwrap(), Some(5));
@@ -239,7 +243,7 @@ mod tests {
     #[tokio::test]
     async fn nobody_there_gives_up_in_time() {
         let t = Instant::now();
-        assert!(connect(&name(), Duration::from_millis(100)).await.is_err());
+        assert_eq!(connect(&name(), Duration::from_millis(100)).await.err().unwrap().kind(), io::ErrorKind::NotFound);
         assert!(t.elapsed() < Duration::from_secs(2));
         assert!(connect(r"..\other", SOON).await.is_err());
     }

@@ -1,6 +1,6 @@
 [package]
 name = "loaf-pipe"
-description = "Named pipes that only this Windows user can open, carrying JSON lines"
+description = "Connections on this computer that only this user can open, carrying JSON lines"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -14,6 +14,9 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true
