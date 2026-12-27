@@ -45,7 +45,7 @@ Asked when the engine is done. Until then the lines below show the suggestion.
 | A10 | Choose MCP servers per project: Auto, On, Off | Change | 2 | Agents set these up differently |
 | A11 | Warns when one of its own threads hangs | Keep | 2 | |
 | A12 | New: the screens hide what an agent can't do | New | 1 | For example no limit meter for an agent that has no plan limits |
-| A13 | New: bring over projects, chats, areas and token history from this app | New | 2 | Needed before switching over |
+| A13 | New: bring over projects, chats, areas and token history from Catz Code | New | 2 | Needed before switching over |
 | A14 | New: the user adds an agent with its name and start command | New | 1 | Any agent that speaks ACP |
 | A15 | New: each agent is asked what it can do | New | 1 | Resume, message during a turn, limits, token use. The app never guesses |
 | A16 | New: an agent without any such connection, shown in a terminal | New | 2 | No approval buttons or token counts |
