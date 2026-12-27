@@ -82,7 +82,7 @@ fn tokens_and_limits_add_up() {
     say(&mut a, "m", "go");
     let r = result(&mut a);
     let sum = |name: &str| a.said.iter().filter(|v| v["event"]["type"] == "message_delta").map(|v| v["event"]["usage"][name].as_u64().unwrap()).sum::<u64>();
-    for (name, n) in [("input_tokens", 10), ("cache_read_input_tokens", 60), ("cache_creation_input_tokens", 30), ("output_tokens", 20)] { assert_eq!((r["usage"][name].as_u64(), sum(name)), (Some(n), n), "{name}"); }
+    for (name, n) in [("input_tokens", 20), ("cache_read_input_tokens", 120), ("cache_creation_input_tokens", 60), ("output_tokens", 20)] { assert_eq!((r["usage"][name].as_u64(), sum(name)), (Some(n), n), "{name}"); }
     let limit = a.said.iter().find(|v| v["type"] == "rate_limit_event").unwrap();
     assert_eq!(limit["rate_limit_info"]["unifiedWindows"]["seven_day"]["utilization"], 0.49);
 }
@@ -172,6 +172,47 @@ fn a_stop_takes_an_open_question_back() {
     let q = ask(&mut a);
     answer(&mut a, &q, json!({ "behavior": "allow", "updatedInput": { "answers": { "Which?": "B" } } }));
     assert_eq!(result(&mut a)["result"], "fine");
+}
+
+#[test]
+fn every_way_a_turn_ends_leaves_nothing_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = json!({ "turns": [
+        { "when": "one", "do": [{ "tool": { "name": "Bash", "ask": true, "if_denied": [{ "text": "then not" }] } }, { "text": "never" }] },
+        { "when": "two", "do": [{ "tool": { "name": "Bash", "ask": true, "while_asked": [{ "fail": { "reason": "no more", "why": "limit" } }] } }], "after": [{ "limits": { "week": 100.0 } }] },
+        { "when": "three", "do": [{ "tool": { "name": "Bash", "ask": true } }, { "hang": "quiet" }], "after": [{ "hang": "quiet" }] },
+        { "when": "joins", "do": [{ "text": "me too" }] },
+    ] });
+    let mut a = start(dir.path(), &script, false);
+    // Joined, and then the approval was a no: the one that joined is still answered.
+    say(&mut a, "m1", "one");
+    let q = ask(&mut a);
+    say(&mut a, "m2", "joins");
+    answer(&mut a, &q, json!({ "behavior": "deny", "message": "no" }));
+    assert_eq!(result(&mut a)["result"], "me too");
+    assert!(a.said.iter().any(|v| v["message"]["content"][0]["text"] == "then not") && !a.said.iter().any(|v| v["message"]["content"][0]["text"] == "never"));
+
+    let from = a.said.len();
+    say(&mut a, "m3", "two");
+    result(&mut a);
+    assert!(a.said[from..].iter().any(|v| v["type"] == "control_cancel_request") && a.said[from..].iter().any(|v| v["message"]["content"][0]["type"] == "tool_result"));
+    a.until("the limits after a failed turn", |v| v["type"] == "rate_limit_event");
+
+    // Stopped with a second message in it: only the last line says that the agent is idle.
+    say(&mut a, "m4", "three");
+    let q = ask(&mut a);
+    say(&mut a, "m5", "joins");
+    answer(&mut a, &q, allow(&q));
+    a.until("the second one", |v| v["command_uuid"] == "m5" && v["state"] == "started");
+    stop(&mut a);
+    let r = result(&mut a);
+    assert_eq!(r["user_message_uuids"], json!(["m4", "m5"]));
+    let last = a.until("the end", |v| v["state"] == "cancelled");
+    assert_eq!((&last["command_uuid"], a.said.iter().filter(|v| v["idle"] == true).count()), (&json!("m4"), 1));
+    // It hangs after the turn too, until it is stopped.
+    say(&mut a, "m6", "hello");
+    stop(&mut a);
+    assert_eq!(result(&mut a)["result"], "You said: hello");
 }
 
 /// Each spot a message can be at when the agent dies, and what is then in the tally and in the history.

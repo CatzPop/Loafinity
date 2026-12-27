@@ -18,6 +18,9 @@ All fields: `src/script.rs`. The first turn whose `when` is in the message plays
   { "when": "lost", "crash_at": "half_history" }
 ] }
 ```
+`tokens`: `input` is what each answer of the model reads, and a turn has one more answer after each tool; `output` is of the whole turn.
+Inside a tool (`while_asked`, `while_running`) no other tool or question can come.
+
 A crash comes once per chat, so the chat goes on after a resume (`every_time` changes that).
 
 ## Counting
@@ -34,4 +37,5 @@ between the two has the message in its history only.
 ## Left as it is
 - Never seen from the real ones, so made up: a stop with an approval open, Claude's question, its limit and sign-in errors, ACP's failed turn. Marked "not seen" in the code.
 - A tool always asks if the script says so, whatever the permission mode. "Always" lasts until the process ends.
+- A stop ends what runs, also the steps after a turn. A message that waits then still gets its turn; what the real ones do with it was not seen.
 - One chat per process. A turn that ends with a tool, without a word after it, has fewer tokens in its pieces than in its result.

@@ -38,7 +38,9 @@ struct Turn {
     began: u64,
     block: Option<(Kind, String)>,
     tool: Option<Value>,
+    /// Answers of the model, counted as in the Claude dialect, and whether one is going on.
     calls: u64,
+    in_call: bool,
 }
 
 impl Acp {
@@ -101,6 +103,8 @@ impl Acp {
             "agentCapabilities": { "loadSession": true, "promptCapabilities": { "image": true, "audio": false, "embeddedContext": true }, "mcpCapabilities": { "http": false, "sse": false }, "sessionCapabilities": { "resume": {}, "close": {} } },
             "authMethods": self.auth(), "agentInfo": { "name": "loaf-fake-agent", "version": self.version },
         });
+        // Seen; by names like this one a client can tell that it is Grok.
+        if self.grok { v["agentCapabilities"]["_meta"] = json!({ "x.ai/session/turns/list": true }); }
         if self.grok { v["_meta"] = json!({ "agentVersion": self.version, "defaultAuthMethodId": "cached_token" }); }
         v
     }
@@ -160,12 +164,18 @@ impl Acp {
         self.update(json!({ "sessionUpdate": "config_option_update", "configOptions": self.options() }))
     }
 
+    fn call(&mut self) { if !self.turn.in_call { self.turn.calls += 1; self.turn.in_call = true; } }
+    /// Of the whole turn.
+    fn used(&self) -> Tokens {
+        let (k, n) = (self.turn.tokens, self.turn.calls);
+        Tokens { input: k.input * n, cache_read: k.cache_read * n, cache_write: k.cache_write * n, output: if n == 0 { 0 } else { k.output }, thinking: if n == 0 { 0 } else { k.thinking } }
+    }
     fn usage(&self) -> Value {
-        let k = self.turn.tokens;
+        let k = self.used();
         json!({ "inputTokens": k.input, "outputTokens": k.output, "totalTokens": k.input + k.output, "cachedReadTokens": k.cache_read })
     }
     fn grok_usage(&self) -> Value {
-        let k = self.turn.tokens;
+        let k = self.used();
         let mut v = self.usage();
         for (name, n) in [("cacheCreationTokens", k.cache_write), ("reasoningTokens", k.thinking), ("modelCalls", self.turn.calls), ("apiDurationMs", 0)] { v[name] = json!(n); }
         let of_model = v.clone();
@@ -245,13 +255,14 @@ impl Talk for Acp {
     }
 
     fn begin(&mut self, m: &Msg, waiting: &VecDeque<Msg>, tokens: Tokens) {
-        self.turn = Turn { request: m.request.clone(), prompt: m.id.clone(), tokens, began: now_ms(), calls: 1, ..Turn::default() };
+        self.turn = Turn { request: m.request.clone(), prompt: m.id.clone(), tokens, began: now_ms(), ..Turn::default() };
         self.line(waiting, m.id.as_deref());
     }
     fn joined(&mut self, _: &Msg) { unreachable!("a script for ACP can't say so") }
 
     fn piece(&mut self, kind: Kind, piece: &str) {
         if self.turn.block.as_ref().is_some_and(|b| b.0 != kind) { self.end_block(); }
+        self.call();
         self.turn.block.get_or_insert_with(|| (kind, String::new())).1.push_str(piece);
         let name = match kind { Kind::Text => "agent_message_chunk", Kind::Thinking => "agent_thought_chunk" };
         self.update(json!({ "sessionUpdate": name, "content": { "type": "text", "text": piece } }))
@@ -261,15 +272,17 @@ impl Talk for Acp {
         if let Some((kind, text)) = self.turn.block.take() { self.keep(json!({ "kind": match kind { Kind::Text => "text", Kind::Thinking => "thinking" }, "text": text })) }
     }
 
-    fn tool(&mut self, t: &Tool) {
+    fn tool(&mut self, t: &Tool, asks: bool) {
         self.end_block();
+        self.call();
+        self.turn.in_call = false;
         let title = t.input["command"].as_str().map_or_else(|| t.name.clone(), |c| format!("Execute `{c}`"));
         let mut v = json!({ "sessionUpdate": "tool_call", "toolCallId": format!("call-{}", new_id()), "title": title, "kind": kind_of(&t.name), "status": "pending", "rawInput": t.input });
         if let Some(c) = &t.change { v["locations"] = json!([{ "path": c.path }]); }
         if self.grok { v["_meta"] = json!({ "x.ai/tool": { "version": 1, "name": t.name, "kind": kind_of(&t.name) } }); }
         self.update(v.clone());
         self.turn.tool = Some(v);
-        if !t.ask { self.runs(); }
+        if !asks { self.runs(); }
     }
     fn ask(&mut self, _: &Tool) -> String {
         let mut call = self.turn.tool.clone().unwrap_or_default();
@@ -295,7 +308,7 @@ impl Talk for Acp {
     fn tool_ended(&mut self, t: &Tool, denied: Option<&Reply>) {
         let output = if denied.is_some() { "User rejected the execution" } else { &t.output };
         self.close_tool(output, denied.is_some() || t.failed, t.change.as_ref().filter(|_| denied.is_none()));
-        self.turn.calls += 1;
+        self.turn.in_call = false;
     }
 
     fn limits(&mut self, now: &BTreeMap<String, f64>) { self.limits = now.clone(); }
@@ -309,8 +322,9 @@ impl Talk for Acp {
 
         // A no counts its tokens, a stop doesn't. [seen]
         let counted = matches!(end, End::Finished | End::Denied);
-        let k = self.turn.tokens;
-        if counted && !self.grok { self.update(json!({ "sessionUpdate": "usage_update", "used": k.input + k.output, "size": 256_000 })); }
+        // How full the chat is: what the last answer read and wrote. Each one before it wrote one, as in the Claude dialect.
+        let (k, full) = (self.used(), self.turn.tokens.input + self.turn.tokens.output.saturating_sub(self.turn.calls.saturating_sub(1)).max(1));
+        if counted && !self.grok { self.update(json!({ "sessionUpdate": "usage_update", "used": full, "size": 256_000 })); }
         let mut done = json!({ "sessionUpdate": "turn_completed", "prompt_id": prompt, "stop_reason": stop, "elapsed_ms": now_ms().saturating_sub(self.turn.began) });
         if counted { done["usage"] = self.grok_usage(); }
         let why = match end { End::Denied => Some("PermissionRejected"), End::Stopped | End::BrokenInto => Some("MidTurnAbort"), _ => None };
@@ -322,7 +336,7 @@ impl Talk for Acp {
             // Not seen.
             End::Failed(f) => Err((if f.why == Why::SignIn { SIGN_IN } else { INTERNAL }, f.reason.clone())),
             _ if self.grok => {
-                let mut m = json!({ "sessionId": self.id(), "promptId": prompt, "requestId": prompt, "modelId": self.model, "totalTokens": if counted { k.input + k.output } else { 0 }, "cancellationCategory": why });
+                let mut m = json!({ "sessionId": self.id(), "promptId": prompt, "requestId": prompt, "modelId": self.model, "totalTokens": if counted { full } else { 0 }, "cancellationCategory": why });
                 if counted {
                     for (name, n) in [("inputTokens", k.input), ("outputTokens", k.output), ("cachedReadTokens", k.cache_read), ("reasoningTokens", k.thinking)] { m[name] = json!(n); }
                     m["usage"] = self.grok_usage();

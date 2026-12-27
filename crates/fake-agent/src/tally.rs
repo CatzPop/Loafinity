@@ -58,11 +58,34 @@ pub fn count(got: &[Got], message: &str) -> (usize, usize) {
 
 pub(crate) struct Tally(File);
 impl Tally {
-    pub fn open(dir: &Path) -> Result<Self> { Ok(Self(out::open_to_add(&file(dir))?)) }
+    pub fn open(dir: &Path) -> Result<Self> {
+        let path = file(dir);
+        // Half a line of an agent that was ended while it wrote. It counted nothing yet, and would make the file unreadable.
+        if let Ok(b) = std::fs::read(&path) && !b.is_empty() && !b.ends_with(b"\n") {
+            let whole = b.iter().rposition(|c| *c == b'\n').map_or(0, |i| i + 1);
+            File::options().write(true).open(&path)?.set_len(whole as u64)?;
+        }
+        Ok(Self(out::open_to_add(&path)?))
+    }
     /// One write per line, so several agents can share a file.
     pub fn add(&mut self, session: Option<&str>, what: What) {
         let line = serde_json::to_string(&Got { pid: std::process::id(), session: session.map(str::to_owned), what }).expect("a tally line is plain JSON") + "\n";
         // A count that can't be trusted is worse than none.
         if let Err(e) = self.0.write_all(line.as_bytes()) { eprintln!("loaf-fake-agent: the tally can't be written: {e}"); std::process::exit(4) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn half_a_line_is_dropped_by_the_next_run() {
+        let dir = tempfile::tempdir().unwrap();
+        Tally::open(dir.path()).unwrap().add(None, What::Stop);
+        std::fs::OpenOptions::new().append(true).open(file(dir.path())).unwrap().write_all(b"{\"pid\":12,\"wh").unwrap();
+        assert_eq!(read(dir.path()).unwrap().len(), 1);
+        Tally::open(dir.path()).unwrap().add(Some("s"), What::Stop);
+        assert_eq!(read(dir.path()).unwrap().len(), 2);
     }
 }

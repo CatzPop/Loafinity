@@ -701,6 +701,9 @@ name = "loaf-fake-agent"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "loaf-agent-acp",
+ "loaf-agent-claude",
+ "loaf-core",
  "serde",
  "serde_json",
  "tempfile",

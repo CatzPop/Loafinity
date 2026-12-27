@@ -79,7 +79,7 @@ fn a_whole_chat_with_a_crash_and_a_resume() {
     assert_eq!((&q["id"], &q["params"]["toolCall"]["rawInput"]["command"]), (&json!(0), &json!("echo hello > made.txt")));
     b.choose(&q, "allow-once");
     let r = b.answer(i);
-    assert_eq!((&r["result"]["stopReason"], &r["result"]["_meta"]["inputTokens"], &r["result"]["_meta"]["promptId"]), (&json!("end_turn"), &json!(1000), &json!("m3")));
+    assert_eq!((&r["result"]["stopReason"], &r["result"]["_meta"]["inputTokens"], &r["result"]["_meta"]["promptId"]), (&json!("end_turn"), &json!(2000), &json!("m3")));
     assert_eq!(shape(&b.a.said[from..]), [
         "_x.ai/queue/changed", "agent_thought_chunk", "agent_message_chunk", "tool_call", "session/request_permission", "interaction_resolved", "tool_call_update",
         "agent_message_chunk", "turn_completed", "_x.ai/session/prompt_complete", "_x.ai/queue/changed", "answer",
@@ -101,7 +101,7 @@ fn a_plain_agent_refuses_a_second_message_and_has_no_extras() {
     // A no: this agent goes on.
     c.choose(&q, "reject-once");
     let r = c.answer(i);
-    assert_eq!((&r["result"]["stopReason"], &r["result"]["usage"]["inputTokens"], &r["result"]["_meta"]), (&json!("end_turn"), &json!(1000), &Value::Null));
+    assert_eq!((&r["result"]["stopReason"], &r["result"]["usage"]["inputTokens"], &r["result"]["_meta"]), (&json!("end_turn"), &json!(2000), &Value::Null));
     assert_eq!(text(&c.a.said), "done");
     assert!(!c.a.said.iter().any(|v| v.to_string().contains("x.ai")));
     assert_eq!(c.call("_x.ai/account/usage", json!({}))["error"]["code"], -32601);

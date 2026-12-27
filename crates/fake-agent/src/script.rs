@@ -51,7 +51,7 @@ pub struct Turn {
     #[serde(rename = "do")]
     pub steps: Vec<Step>,
     pub tokens: Tokens,
-    /// When the turn has ended.
+    /// When the turn has ended, whichever way. Not played for a message that joined another one's turn.
     pub after: Vec<Step>,
     #[serde(skip)]
     pub(crate) nr: usize,
@@ -163,7 +163,8 @@ pub struct Fail { pub reason: String, #[serde(default)] pub why: Why }
 #[serde(rename_all = "snake_case")]
 pub enum Why { Limit, SignIn, #[default] Other }
 
-/// Of the whole turn. `input` is all that was read, the cached parts included; each dialect splits it its own way.
+/// `input` is all that each answer of the model reads, the cached parts included; a turn has one more answer after each tool, and its
+/// total counts them all, as with the real ones. `output` and `thinking` are of the whole turn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Tokens { pub input: u64, pub output: u64, pub cache_read: u64, pub cache_write: u64, pub thinking: u64 }
@@ -191,8 +192,8 @@ impl Script {
             t.nr = nr;
             let k = t.tokens;
             if k.cache_read + k.cache_write > k.input || k.thinking > k.output { bail!("the tokens of {:?}: a part is more than the whole", t.when) }
-            check(&mut t.steps, dialect, false, &mut nr)?;
-            check(&mut t.after, dialect, true, &mut nr)?;
+            check(&mut t.steps, dialect, Place::Turn, &mut nr)?;
+            check(&mut t.after, dialect, Place::After, &mut nr)?;
         }
         Ok(s)
     }
@@ -206,13 +207,20 @@ impl Script {
     }
 }
 
-fn check(steps: &mut [Step], dialect: Dialect, after: bool, nr: &mut usize) -> Result<()> {
+#[derive(Clone, Copy, PartialEq)]
+enum Place { Turn, /** While a tool runs or is asked about. */ InTool, After }
+
+fn check(steps: &mut [Step], dialect: Dialect, place: Place, nr: &mut usize) -> Result<()> {
     for s in steps {
         match s {
             Step::Crash(c) => { *nr += 1; c.nr = *nr; }
             Step::Limits(_) | Step::Raw(_) | Step::Stderr(_) | Step::WaitMs(_) | Step::Hang(_) => {}
-            _ if after => bail!("only limits, raw, stderr, wait_ms, hang and crash can come after a turn, not {s:?}"),
-            Step::Tool(t) => for part in [&mut t.while_asked, &mut t.if_denied, &mut t.while_running] { check(part, dialect, false, nr)? },
+            _ if place == Place::After => bail!("only limits, raw, stderr, wait_ms, hang and crash can come after a turn, not {s:?}"),
+            Step::Tool(_) | Step::Question(_) | Step::Request { .. } if place == Place::InTool => bail!("one tool or question at a time: not {s:?} inside a tool"),
+            Step::Tool(t) => {
+                for part in [&mut t.while_asked, &mut t.while_running] { check(part, dialect, Place::InTool, nr)? }
+                check(&mut t.if_denied, dialect, place, nr)?;
+            }
             Step::Question(_) if dialect == Dialect::Acp => bail!("ACP version 1 has no question: use `request`"),
             Step::Count(c) if c.per_block == Some(0) => bail!("`per_block` can't be 0"),
             _ => {}
@@ -230,7 +238,8 @@ mod tests {
         for (bad, d) in [
             (r#"{"turn":[]}"#, Dialect::Acp), (r#"{"turns":[{"do":[{"txt":"a"}]}]}"#, Dialect::Acp), (r#"{"busy":"join"}"#, Dialect::Acp), (r#"{"busy":"refuse"}"#, Dialect::Claude),
             (r#"{"turns":[{"after":[{"text":"a"}]}]}"#, Dialect::Claude), (r#"{"turns":[{"do":[{"question":{"text":"a","options":[]}}]}]}"#, Dialect::Acp),
-            (r#"{"turns":[{"tokens":{"input":1}}]}"#, Dialect::Claude),
+            (r#"{"turns":[{"tokens":{"input":1}}]}"#, Dialect::Claude), (r#"{"turns":[{"do":[{"tool":{"name":"A","while_running":[{"tool":{"name":"B"}}]}}]}]}"#, Dialect::Claude),
+            (r#"{"turns":[{"do":[{"tool":{"name":"A","ask":true,"while_asked":[{"request":{"method":"x"}}]}}]}]}"#, Dialect::Acp),
         ] { assert!(Script::parse(bad, d).is_err(), "{bad}"); }
     }
 

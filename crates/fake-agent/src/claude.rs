@@ -83,9 +83,10 @@ impl Claude {
             Err(e) => json!({ "subtype": "error", "request_id": id, "error": e }),
         } }))
     }
-    fn lifecycle(&self, message: &str, state: &str) {
+    fn lifecycle(&self, message: &str, state: &str) { self.moved(message, state, false) }
+    fn moved(&self, message: &str, state: &str, idle: bool) {
         let mut v = json!({ "type": "command_lifecycle", "command_uuid": message, "state": state, "written_at": now_text() });
-        if state == "cancelled" { v["idle"] = json!(true); }
+        if idle { v["idle"] = json!(true); }
         self.line(v)
     }
     fn event(&self, event: Value) {
@@ -107,9 +108,9 @@ impl Claude {
         if let Err(e) = self.history.write_all(text.as_bytes()) { eprintln!("loaf-fake-agent: the history can't be written: {e}"); std::process::exit(4) }
     }
 
-    /// What this call read and wrote. All reading counts for the first call, and what is left of the output for the last.
+    /// What this call read and wrote. What is left of the output counts for the last one.
     fn usage(&self, last: bool) -> Value {
-        let k = if self.turn.calls <= 1 { self.turn.tokens } else { Tokens { input: 0, output: 0, cache_read: 0, cache_write: 0, thinking: 0 } };
+        let k = self.turn.tokens;
         let output = if last { self.turn.tokens.output.saturating_sub(self.turn.calls.saturating_sub(1)).max(1) } else { 1 };
         let thinking = if last { self.turn.tokens.thinking.min(output) } else { 0 };
         json!({ "input_tokens": k.input - k.cache_read - k.cache_write, "cache_creation_input_tokens": k.cache_write, "cache_read_input_tokens": k.cache_read, "output_tokens": output, "output_tokens_details": { "thinking_tokens": thinking } })
@@ -205,6 +206,12 @@ fn window(k: &str) -> &str { if k == "week" { "seven_day" } else { k } }
 /// In seconds; a round number, five hours from now at most.
 fn resets() -> u64 { (out::now_ms() / 1000).div_ceil(18_000) * 18_000 }
 
+/// All of the old text out, all of the new in.
+fn patch(c: &Change) -> Value {
+    let lines: Vec<_> = c.old.lines().map(|l| format!("-{l}")).chain(c.new.lines().map(|l| format!("+{l}"))).collect();
+    json!([{ "oldStart": 1, "oldLines": c.old.lines().count(), "newStart": 1, "newLines": c.new.lines().count(), "lines": lines }])
+}
+
 fn text_of(content: &Value) -> (String, usize) {
     match content {
         Value::String(s) => (s.clone(), 0),
@@ -244,6 +251,8 @@ impl Talk for Claude {
                     }
                     Some("set_model") => set(&mut self.model, "model"),
                     Some("set_permission_mode") => set(&mut self.mode, "mode"),
+                    // How the effort is changed.
+                    Some("apply_flag_settings") => Ok(Value::Null),
                     Some("get_usage") => {
                         let limits: Map<String, Value> = self.limits.iter().map(|(k, p)| (window(k).into(), json!({ "utilization": p, "resets_at": out::iso(resets() * 1000) }))).collect();
                         Ok(json!({ "session": { "model_usage": self.model_usage(self.used) }, "rate_limits_available": !limits.is_empty(), "rate_limits": limits }))
@@ -312,10 +321,10 @@ impl Talk for Claude {
     }
     fn end_block(&mut self) { self.close_block(false) }
 
-    fn tool(&mut self, t: &Tool) {
+    fn tool(&mut self, t: &Tool, asks: bool) {
         let input = match (&t.input, &t.change) { (Value::Null, Some(c)) => json!({ "file_path": c.path, "old_string": c.old, "new_string": c.new }), (Value::Null, None) => json!({}), (i, _) => i.clone() };
         self.use_tool(&t.name, input);
-        if !t.ask { self.close_call(Some("tool_use")); }
+        if !asks { self.close_call(Some("tool_use")); }
     }
     fn ask(&mut self, t: &Tool) -> String {
         self.ask_for(json!({ "permission_suggestions": [{ "type": "addRules", "rules": [{ "toolName": t.name }], "behavior": "allow", "destination": "session" }] }))
@@ -340,7 +349,7 @@ impl Talk for Claude {
         out::say(&json!({ "type": "control_response", "response": reply.said }));
     }
     fn tool_ended(&mut self, t: &Tool, denied: Option<&Reply>) {
-        // A tool that wasn't asked about, though the script says "ask", because of an earlier "always".
+        // Something may have been said meanwhile.
         self.close_call(Some("tool_use"));
         let Some(r) = self.turn.tool.take() else { return };
         if let Some(d) = denied {
@@ -349,21 +358,19 @@ impl Talk for Claude {
             return self.tool_result(&r, &why, true, json!(format!("Error: {why}")));
         }
         if r.name == "AskUserQuestion" { return self.tool_result(&r, "The user has answered.", false, Value::Null) }
-        let details = match &t.change { Some(c) => json!({ "filePath": c.path, "oldString": c.old, "newString": c.new, "structuredPatch": [] }), None => json!({ "stdout": if t.failed { "" } else { &t.output }, "stderr": if t.failed { &t.output } else { "" }, "interrupted": false }) };
+        let details = match &t.change { Some(c) => json!({ "filePath": c.path, "oldString": c.old, "newString": c.new, "structuredPatch": patch(c) }), None => json!({ "stdout": if t.failed { "" } else { &t.output }, "stderr": if t.failed { &t.output } else { "" }, "interrupted": false }) };
         self.tool_result(&r, &t.output, t.failed, details)
     }
 
     fn limits(&mut self, now: &BTreeMap<String, f64>) { self.limits = now.clone(); self.limits_line() }
 
-    fn end(&mut self, end: &End, _: &VecDeque<Msg>) {
+    fn end(&mut self, end: &End, waiting: &VecDeque<Msg>) {
         let stopped = matches!(end, End::Stopped | End::BrokenInto);
         self.close_call(if stopped { None } else { Some("end_turn") });
+        // Both not seen: a stop was only tried in the middle of a text.
+        if let Some(to) = self.turn.ask.take() { out::say(&json!({ "type": "control_cancel_request", "request_id": to })); }
+        if let Some(t) = self.turn.tool.take() { self.tool_result(&t, "The user doesn't want to proceed with this tool use.", true, json!("Error: interrupted")); }
         if stopped {
-            // Both not seen: a stop was only tried in the middle of a text.
-            if let Some(to) = self.turn.ask.take() { out::say(&json!({ "type": "control_cancel_request", "request_id": to })); }
-            if let Some(t) = self.turn.tool.take() {
-                self.tool_result(&t, "The user doesn't want to proceed with this tool use.", true, json!("Error: interrupted"));
-            }
             let (uuid, message) = (new_id(), json!({ "role": "user", "content": [{ "type": "text", "text": "[Request interrupted by user]" }] }));
             self.line(json!({ "type": "user", "message": message, "parent_tool_use_id": null, "uuid": uuid, "timestamp": now_text() }));
             self.keep_talk(json!({ "type": "user", "uuid": uuid, "message": message }));
@@ -382,7 +389,8 @@ impl Talk for Claude {
         // What joined is done before the result, the message that started the turn after it. [seen]
         for id in self.turn.messages.iter().skip(1) { self.lifecycle(id, if stopped { "cancelled" } else { "completed" }); }
         let none = Tokens { input: 0, output: 0, cache_read: 0, cache_write: 0, thinking: 0 };
-        let k = if self.turn.calls == 0 { none } else { self.turn.tokens };
+        let (k, n) = (self.turn.tokens, self.turn.calls);
+        let k = if n == 0 { none } else { Tokens { input: k.input * n, cache_read: k.cache_read * n, cache_write: k.cache_write * n, ..k } };
         let u = &mut self.used;
         (u.input, u.output, u.cache_read, u.cache_write, u.thinking) = (u.input + k.input, u.output + k.output, u.cache_read + k.cache_read, u.cache_write + k.cache_write, u.thinking + k.thinking);
         // Seen: the result of a stopped turn counts nothing, but its `modelUsage` does.
@@ -398,7 +406,8 @@ impl Talk for Claude {
         if stopped { v["errors"] = json!(["[made up] stopped"]) } else { v["result"] = json!(self.turn.last_text) }
         self.line(v);
         self.results += 1;
-        if let Some(id) = self.turn.messages.first() { self.lifecycle(id, if stopped { "cancelled" } else { "completed" }); }
+        // `idle` only here: whoever reads it takes the turn for over. [seen]
+        if let Some(id) = self.turn.messages.first() { self.moved(id, if stopped { "cancelled" } else { "completed" }, stopped && waiting.is_empty()); }
     }
 }
 

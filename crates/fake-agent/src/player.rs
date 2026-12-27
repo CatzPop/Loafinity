@@ -24,7 +24,7 @@ pub enum Input { /** The dialect dealt with it. */ Done, Bad, Message(Msg), Answ
 #[derive(Clone, Debug)]
 pub enum End { Finished, Stopped, /** A message broke in. */ BrokenInto, Denied, Failed(Fail) }
 
-/// What stops the steps before the last one.
+/// What stops the steps before the last one: only the rest of this message's own, or the whole turn.
 enum Cut { Rest, End(End) }
 
 /// One way of talking.
@@ -42,7 +42,8 @@ pub trait Talk {
     /// More text; a new block if none of this kind is open.
     fn piece(&mut self, kind: Kind, piece: &str);
     fn end_block(&mut self);
-    fn tool(&mut self, t: &Tool);
+    /// `asks`: `ask` comes next.
+    fn tool(&mut self, t: &Tool, asks: bool);
     /// May it run? Gives what the answer is for.
     fn ask(&mut self, t: &Tool) -> String;
     fn question(&mut self, q: &Question) -> String;
@@ -63,6 +64,8 @@ struct Player<T> {
     closed: bool,
     waiting: VecDeque<Msg>,
     in_turn: bool,
+    /// The steps after a turn play. A stop ends them too; what waits then still gets its turn.
+    after: bool,
     /// What it waits for an answer to, and the answer.
     open: Option<String>,
     reply: Option<Reply>,
@@ -87,7 +90,7 @@ pub fn play<T: Talk>(talk: T, script: Script, o: &Options) -> Result<()> {
     let mut tally = Tally::open(&o.dir)?;
     tally.add(talk.session().as_deref(), What::Started { args: o.all.clone() });
     let nothing = Msg { id: None, text: String::new(), images: 0, how: How::InTurn, request: Value::Null };
-    let mut p = Player { talk, script, tally, dir: o.dir.clone(), lines, closed: false, waiting: VecDeque::new(), in_turn: false, open: None, reply: None, always: HashSet::new(), now: nothing, extra: VecDeque::new() };
+    let mut p = Player { talk, script, tally, dir: o.dir.clone(), lines, closed: false, waiting: VecDeque::new(), in_turn: false, after: false, open: None, reply: None, always: HashSet::new(), now: nothing, extra: VecDeque::new() };
     loop {
         if let Some(m) = p.waiting.pop_front() { p.turn(m) } else if p.closed { return Ok(()) } else { _ = p.hear(None); }
     }
@@ -113,7 +116,7 @@ impl<T: Talk> Player<T> {
         match input {
             Input::Done => {}
             Input::Bad => self.note(What::Bad { line }),
-            Input::Stop => { self.note(What::Stop); if self.in_turn { return Err(Cut::End(End::Stopped)) } }
+            Input::Stop => { self.note(What::Stop); if self.in_turn || self.after { return Err(Cut::End(End::Stopped)) } }
             Input::Answer { to, reply } => {
                 let open = self.reply.is_none() && self.open.as_deref() == Some(&to);
                 self.note(What::Answer { to: to.clone(), open, said: reply.said.clone() });
@@ -153,7 +156,7 @@ impl<T: Talk> Player<T> {
         self.talk.begin(&m, &self.waiting, turn.tokens);
         // An ACP agent that wants a sign-in has no chat, so it never gets here.
         let mut r = if self.script.signed_out { Err(Cut::End(End::Failed(Fail { reason: "Please run /login".into(), why: Why::SignIn }))) } else { self.steps(&turn.steps) };
-        while r.is_ok() && let Some((m, steps)) = self.extra.pop_front() {
+        while !matches!(r, Err(Cut::End(_))) && let Some((m, steps)) = self.extra.pop_front() {
             self.now = m;
             r = self.steps(&steps);
         }
@@ -161,8 +164,9 @@ impl<T: Talk> Player<T> {
         (self.open, self.reply, self.in_turn) = (None, None, false);
         let end = match r { Ok(()) | Err(Cut::Rest) => End::Finished, Err(Cut::End(e)) => e };
         self.talk.end(&end, &self.waiting);
-        // Only a running turn can be cut.
-        if matches!(end, End::Finished) { self.now = m; _ = self.steps(&turn.after); }
+        (self.now, self.after) = (m, true);
+        _ = self.steps(&turn.after);
+        self.after = false;
     }
 
     /// The agent starts on a message: first in its own history, then in the tally.
@@ -227,8 +231,9 @@ impl<T: Talk> Player<T> {
     }
 
     fn tool(&mut self, t: &Tool) -> Result<(), Cut> {
-        self.talk.tool(t);
-        if t.ask && !self.always.contains(&t.name) {
+        let asks = t.ask && !self.always.contains(&t.name);
+        self.talk.tool(t, asks);
+        if asks {
             let to = self.talk.ask(t);
             let reply = self.answer_to(to, &t.while_asked)?;
             if reply.always { self.always.insert(t.name.clone()); }
