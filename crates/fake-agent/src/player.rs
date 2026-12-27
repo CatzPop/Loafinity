@@ -199,8 +199,8 @@ impl<T: Talk> Player<T> {
     fn steps(&mut self, steps: &[Step]) -> Result<(), Cut> { for s in steps { self.step(s)? } Ok(()) }
 
     fn step(&mut self, step: &Step) -> Result<(), Cut> {
-        // What came in before this step counts before it.
-        self.wait(0)?;
+        // What came in before this step counts before it. Not for a deaf one: a stop sent on seeing its last block would sometimes still be heard.
+        if !matches!(step, Step::Hang(Hang::Deaf)) { self.wait(0)?; }
         match step {
             Step::Text(t) => { self.say(Kind::Text, &self.fill(t))?; self.talk.end_block(); }
             Step::HalfText(t) => self.say(Kind::Text, &self.fill(t))?,

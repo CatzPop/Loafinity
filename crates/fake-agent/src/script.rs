@@ -139,7 +139,7 @@ pub struct Question { pub text: String, pub options: Vec<String>, #[serde(defaul
 pub enum Hang {
     /// Says nothing more, but still hears a stop.
     Quiet,
-    /// Hears nothing at all, not even that its input is closed. Ends by itself after ten minutes, so a failed test leaves nothing behind.
+    /// Hears nothing at all from the end of the step before it, not even that its input is closed. Ends by itself after ten minutes, so a failed test leaves nothing behind.
     Deaf,
 }
 
