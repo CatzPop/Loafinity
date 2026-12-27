@@ -44,8 +44,9 @@ pub struct Claude {
     asks: Vec<OpenAsk>,
     /// Running, and for a tool of a helper of Claude's: the tool that is that helper.
     tools: BTreeMap<ToolId, Option<String>>,
-    /// Which piece of work (its id) a tool started.
+    /// Which piece of work (its id) a tool started, and which work each of them is a part of.
     works: BTreeMap<String, String>,
+    part_of: BTreeMap<String, Option<String>>,
     /// What we asked Claude, until it answers.
     requests: BTreeMap<String, Value>,
     /// Work that goes on by itself: its id and what it is.
@@ -85,7 +86,7 @@ fn request(id: String, what: Value) -> Vec<SendLine> { let v = json!({ "type": "
 impl Claude {
     pub fn new(spec: RunSpec) -> Self {
         Self { session: spec.resume.clone(), named: false, model: spec.model.clone(), mode: words::mode_of(spec.permissions).into(), spec, version: None, abilities: Abilities::default(), models: BTreeMap::new(), ready: Readiness::No,
-            in_turn: false, stopping: false, ended: None, waiting: false, fault: None, started: None, sent: BTreeMap::new(), dropped: BTreeMap::new(), taken: vec![], asks: vec![], tools: BTreeMap::new(), works: BTreeMap::new(), requests: BTreeMap::new(), background: vec![],
+            in_turn: false, stopping: false, ended: None, waiting: false, fault: None, started: None, sent: BTreeMap::new(), dropped: BTreeMap::new(), taken: vec![], asks: vec![], tools: BTreeMap::new(), works: BTreeMap::new(), part_of: BTreeMap::new(), requests: BTreeMap::new(), background: vec![],
             message: String::new(), next_block: 0, writing: None, totals: BTreeMap::new(), context: None }
     }
 
@@ -117,11 +118,20 @@ impl Claude {
         let block = self.block(w.index);
         event(out, if w.thinking { EventBody::Thinking { block, text: w.text } } else { EventBody::Text { block, text: w.text } });
     }
+    /// Whether this work, or work it is a part of, is in the background. Work we can't place counts as such: a question must never be hidden.
+    fn goes_on(&self, work: Option<&String>) -> bool {
+        let mut work = work;
+        for _ in 0..=self.part_of.len() {
+            let Some(w) = work else { break };
+            if self.background.iter().any(|b| b.0 == *w) { return true; }
+            match self.part_of.get(w) { Some(None) => return false, Some(Some(up)) => work = Some(up), None => break }
+        }
+        !self.background.is_empty()
+    }
     /// Ends the open questions and tools, but not those of helpers in the background: these go on.
     fn drop_open(&mut self, out: &mut Vec<Out>) {
-        let goes_on = |work: &String| self.background.iter().any(|b| b.0 == *work);
-        let (stay, gone) = std::mem::take(&mut self.asks).into_iter().partition(|a| a.helper.as_ref().is_some_and(goes_on));
-        let (keep, drop) = std::mem::take(&mut self.tools).into_iter().partition(|t| t.1.as_ref().and_then(|h| self.works.get(h)).is_some_and(goes_on));
+        let (stay, gone) = std::mem::take(&mut self.asks).into_iter().partition(|a| a.helper.is_some() && self.goes_on(a.helper.as_ref()));
+        let (keep, drop) = std::mem::take(&mut self.tools).into_iter().partition(|t| t.1.as_ref().is_some_and(|h| self.goes_on(self.works.get(h))));
         (self.asks, self.tools) = (stay, keep);
         self.gone(gone, out);
         let drop: BTreeMap<ToolId, Option<String>> = drop;
@@ -242,7 +252,10 @@ impl Claude {
             Some("notification") => if let Some(t) = said("text") { notice(out, L::Info, t); },
             Some("model_refusal_fallback" | "model_refusal_no_fallback") => if let Some(t) = said("content") { notice(out, L::Warning, t); },
             Some("mirror_error" | "session_writes_lost") => notice(out, L::Error, "Claude Code couldn't write a part of its own history."),
-            Some("task_started") => if let (Some(tool), Some(work)) = (text(v, "tool_use_id"), text(v, "task_id")) { self.works.insert(tool.into(), work.into()); },
+            Some("task_started") => if let Some(work) = text(v, "task_id") {
+                if let Some(tool) = text(v, "tool_use_id") { self.works.insert(tool.into(), work.into()); }
+                self.part_of.insert(work.into(), text(v, "parent_task_id").map(Into::into));
+            },
             Some("thinking_tokens" | "task_progress" | "task_updated" | "task_notification" | "hook_started" | "hook_progress" | "hook_response" | "permission_denied" | "session_state_changed" | "files_persisted"
                 | "commands_changed" | "plugin_install" | "memory_recall" | "control_request_progress" | "elicitation_complete" | "worker_shutting_down" | "active_goal") => {}
             _ => return false,

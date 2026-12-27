@@ -117,6 +117,24 @@ fn a_turn_cut_short_closes_its_tools_and_keeps_the_text() {
     }
 }
 
+/// Only the outer helper stands in the list of work in the background.
+#[test]
+fn a_helper_of_a_helper_in_the_background_goes_on_too() {
+    let task = |id: &str, tool: &str, parent: Value| json!({ "type": "system", "subtype": "task_started", "task_id": id, "tool_use_id": tool, "parent_task_id": parent, "description": "x" });
+    for known in [true, false] {
+        let mut p = in_turn();
+        hear(&mut p, task("h1", "a1", Value::Null));
+        hear(&mut p, background(json!([{ "task_id": "h1", "description": "Look" }])));
+        if known { hear(&mut p, task("h2", "a2", json!("h1"))); }
+        hear(&mut p, json!({ "type": "assistant", "parent_tool_use_id": "a2", "message": { "id": "m", "content": [{ "type": "tool_use", "id": "t", "name": "Bash", "input": {} }] } }));
+        let mut v = may_i("r2", "Bash", json!({ "command": "ls" }));
+        v["request"]["agent_id"] = json!("h2");
+        let ask = ask_id(&hear(&mut p, v));
+        assert_eq!(short(&hear(&mut p, result(json!({ "is_error": true })))), ["end Failed Other Waiting(\"Look\")", "message Answered", "ready ForTurn"], "{known}");
+        assert!(p.compose(&answer(&ask, choice("allow", None))).is_ok());
+    }
+}
+
 #[test]
 fn a_stop_that_hit_nothing_does_not_hide_a_later_failure() {
     let mut p = Claude::new(spec());
@@ -222,11 +240,12 @@ fn tokens_without_the_newest_field() {
 fn did_it_arrive() {
     let p = Claude::new(spec());
     let id: MessageId = M1.parse().unwrap();
-    let user = |u: &str| json!({ "type": "user", "uuid": u, "message": { "role": "user", "content": format!("about {M1}") } }).to_string();
+    let user = |u: &str| json!({ "type": "user", "promptSource": "sdk", "uuid": u, "message": { "role": "user", "content": format!("about {M1}") } }).to_string();
     let queue = |op: &str| json!({ "type": "queue-operation", "operation": op, "content": "hi" }).to_string();
     let joined = json!({ "type": "attachment", "uuid": M2, "attachment": { "type": "queued_command", "prompt": "hi", "source_uuid": M1 } }).to_string();
     let removed = |u: &str| json!({ "type": "queue-operation", "operation": "remove", "reason": "absorbed_mid_turn", "commandUuid": u }).to_string();
     for (lines, want) in [(vec![queue("enqueue"), queue("dequeue"), user(M1)], Arrived::Yes), (vec![user(M2), joined], Arrived::Yes), (vec![user(M2)], Arrived::No), (vec![user(M2), queue("enqueue"), queue("remove")], Arrived::CannotTell), (vec![queue("enqueue"), queue("remove"), user(M2)], Arrived::No),
+        (vec![queue("enqueue"), queue("enqueue"), queue("dequeue"), queue("dequeue"), user(M2)], Arrived::CannotTell), (vec![queue("enqueue"), queue("dequeue"), json!({ "type": "user", "uuid": M2 }).to_string()], Arrived::CannotTell),
         (vec![queue("enqueue"), removed(M2)], Arrived::No), (vec![queue("enqueue"), removed(M1)], Arrived::Yes), (vec![user(M2), queue("enqueue"), queue("dequeue")], Arrived::CannotTell),
         (vec![user(M2), queue("enqueue")], Arrived::CannotTell), (vec![user(M2), "{\"type\":\"us".into()], Arrived::CannotTell), (vec![], Arrived::CannotTell)] {
         assert_eq!(p.arrived(&lines.join("\n"), id), want, "{lines:?}");
@@ -237,7 +256,7 @@ fn did_it_arrive() {
 #[test]
 fn what_an_earlier_run_left_in_line_is_no_doubt() {
     let queue = |op: &str, at: &str| json!({ "type": "queue-operation", "operation": op, "timestamp": format!("2027-01-15T{at}Z") }).to_string();
-    let user = json!({ "type": "user", "uuid": M2 }).to_string();
+    let user = json!({ "type": "user", "promptSource": "sdk", "uuid": M2 }).to_string();
     let run = |started_at: u64, sent_at: u64| {
         let mut p = Claude::new(spec());
         p.on_record(started_at, &Said::Started { pid: 1 });
