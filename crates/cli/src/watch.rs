@@ -1,0 +1,124 @@
+//! Follows one chat, and picks up where it left off after a lost connection.
+
+use crate::{client::Client, show::Printer};
+use anyhow::{Result, bail, ensure};
+use loaf_core::{command::*, event::*, ids::*, status::{ChatState, Status}};
+use std::{collections::HashSet, io::{self, Write}, time::Duration};
+
+pub struct Options { pub after: u64, /** Skip what is there already. */ pub only_new: bool, /** End when the chat comes to rest. */ pub until_rest: bool, pub json: bool }
+
+/// Whether anything more is to be expected without the user.
+#[derive(Default)]
+struct Rest { status: Status, /** Held by the engine, not given to the agent yet. */ held: HashSet<MessageId>, unclear: HashSet<MessageId> }
+
+impl Rest {
+    fn apply(&mut self, e: &EventBody) {
+        self.status.apply(e);
+        match e {
+            EventBody::MessageAdded { message, .. } => { self.held.insert(*message); }
+            EventBody::MessageMoved { message, state } => {
+                self.unclear.remove(message);
+                if *state == MessageState::Waiting { self.held.insert(*message); } else { self.held.remove(message); }
+                if *state == MessageState::Unclear { self.unclear.insert(*message); }
+            }
+            // After a crash nothing goes out before the user resumes the chat.
+            EventBody::RunEnded { end, .. } if *end != RunEnd::Asked => self.held.clear(),
+            EventBody::Closed => self.held.clear(),
+            _ => {}
+        }
+    }
+    fn reached(&self) -> bool {
+        let asks = self.status.open_asks().next().is_some() || !self.unclear.is_empty();
+        asks || self.held.is_empty() && self.status.state() != ChatState::Working
+    }
+}
+
+pub async fn run(client: &mut Client, chat: ChatId, o: Options) -> Result<()> {
+    let mut printer = Printer::new(io::stdout());
+    let mut rest = Rest::default();
+    // Up to where it is printed already, up to where events came in, and the position of the last one.
+    let (mut skip, mut last, mut pos) = (o.after, None::<u64>, None::<u64>);
+    loop {
+        // Which events there are now: until the last of them is here, the state is an old one.
+        // New ids every time: a repeated id would get the old answer, and a new connection would watch nothing.
+        let known = match client.ask_once(CommandId::new(), &Command::History { chat, before_seq: None, limit: 1 }).await? {
+            Some(Ok(Reply::Events { events, .. })) => Some(events.last().map_or(0, |e| e.seq)),
+            Some(Ok(other)) => bail!("the engine gave a strange answer: {other:?}"),
+            Some(Err(Problem::NotThere { .. })) if last.is_some() => return gone(&mut printer, chat, o.json),
+            Some(Err(p)) => return Err(p.into()),
+            None => None,
+        };
+        if let Some(known) = known {
+            // The state needs all events; the ones not asked for are only not printed.
+            if last.is_none() {
+                if o.only_new { skip = known; }
+                last = Some(if o.until_rest { 0 } else { skip });
+            }
+            let have = last.unwrap_or(0);
+            ensure!(pos.is_none() || known >= have, "the engine lost history: it has {known} events, and {have} were seen");
+            let watching = if pos.is_some() { true } else {
+                match client.ask_once(CommandId::new(), &Command::Watch { chat, after_seq: have }).await? { Some(r) => { r?; true } None => false }
+            };
+            if watching {
+                if o.until_rest && have >= known && rest.reached() { return Ok(printer.break_line()?); }
+                while let Some(m) = client.next().await? {
+                    match &m {
+                        FromEngine::Event { event: e } if e.chat == chat => {
+                            let have = last.unwrap_or(0);
+                            if e.seq <= have { continue; }
+                            ensure!(e.seq == have + 1, "the engine skipped events: after {have} came {}", e.seq);
+                            (last, pos) = (Some(e.seq), Some(e.pos));
+                            rest.apply(&e.body);
+                            if e.seq > skip { if o.json { json(&m)?; } else { printer.event(e)?; } }
+                            if o.until_rest && e.seq >= known && rest.reached() { return Ok(printer.break_line()?); }
+                        }
+                        FromEngine::Live { chat: of, live } if *of == chat => if o.json { json(&m)?; } else { printer.live(live)?; },
+                        FromEngine::ChatDeleted { chat: of } if *of == chat => return gone(&mut printer, chat, o.json),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        printer.break_line()?;
+        eprintln!("loaf: lost the engine, trying to come back");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if pos.is_some() { (client.have_pos, client.watching) = (pos, vec![chat]); }
+        client.again().await?;
+    }
+}
+
+fn json(m: &FromEngine) -> io::Result<()> {
+    let mut out = io::stdout().lock();
+    writeln!(out, "{}", serde_json::to_string(m)?)?;
+    out.flush()
+}
+
+fn gone(printer: &mut Printer<io::Stdout>, chat: ChatId, as_json: bool) -> Result<()> {
+    printer.break_line()?;
+    if as_json { json(&FromEngine::ChatDeleted { chat })?; } else { writeln!(io::stdout(), "-- the chat was deleted")?; }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_chat_with_a_message_on_its_way_is_not_at_rest() {
+        use EventBody as E;
+        let (m, run) = (MessageId::new(), RunId::new());
+        let moved = |state| E::MessageMoved { message: m, state };
+        let at_rest = |all: &[E]| { let mut r = Rest::default(); all.iter().for_each(|e| r.apply(e)); r.reached() };
+        let done = E::TurnEnded { end: TurnEnd::Finished, need: Some(Need::Reply("r".into())) };
+        let added = E::MessageAdded { message: m, text: "t".into(), attachments: vec![] };
+        assert!(at_rest(&[]));
+        assert!(at_rest(&[E::TurnStarted, done.clone()]));
+        assert!(!at_rest(&[E::TurnStarted, done.clone(), added.clone()]));
+        assert!(!at_rest(&[done.clone(), added.clone(), moved(MessageState::Waiting)]));
+        assert!(!at_rest(&[done.clone(), added.clone(), moved(MessageState::Sent)]));
+        assert!(!at_rest(&[done.clone(), added.clone(), moved(MessageState::Sent), moved(MessageState::TakenUp), E::TurnStarted]));
+        assert!(at_rest(&[added.clone(), moved(MessageState::Sent), moved(MessageState::TakenUp), E::TurnStarted, done]));
+        assert!(at_rest(&[added.clone(), moved(MessageState::Unclear)]));
+        assert!(at_rest(&[added, E::RunEnded { run, end: RunEnd::CouldNotStart { reason: "r".into() } }]));
+    }
+}
