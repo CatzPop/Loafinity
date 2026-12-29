@@ -320,6 +320,25 @@ mod tests {
         }
     }
 
+    /// An engine that is killed with someone at its door is gone, as any other: whoever connects waits for the next one, and doesn't give up.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_listener_that_goes_while_one_connects_is_only_gone() {
+        let n = name();
+        let over = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let all: Vec<_> = (0..4).map(|_| { let (n, over) = (n.clone(), over.clone()); tokio::spawn(async move {
+            let (mut inside, mut other) = (0, vec![]);
+            while !over.load(std::sync::atomic::Ordering::SeqCst) {
+                match connect(&n, Duration::ZERO).await { Ok(_) => inside += 1, Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ResourceBusy) => {} Err(e) => other.push(e.to_string()) }
+            }
+            (inside, other)
+        }) }).collect();
+        for _ in 0..3000 { drop(Listener::bind(&n).unwrap()); tokio::task::yield_now().await; }
+        over.store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut inside = 0;
+        for t in all { let (i, other) = t.await.unwrap(); inside += i; assert!(other.is_empty(), "{} times, first: {}", other.len(), other[0]); }
+        assert!(inside > 0, "nobody was ever at the door");
+    }
+
     /// The name goes from hand to hand while many want it: never two have it, also not when one removes the files as another opens them.
     #[test]
     fn a_name_that_changes_hands_is_never_held_twice() {
