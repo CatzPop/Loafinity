@@ -204,6 +204,9 @@ async fn a_check_tells_whether_an_agent_works() {
         let w = World::new(talk, script(talk, true));
         let at = w.dir.path().join("check");
         let check = || w.loaf(&["check", "fake", "--folder", at.to_str().unwrap()]);
+        std::fs::create_dir(&at).unwrap();
+        assert_eq!(check()["problem"]["kind"], "not_trusted", "a folder the user names is theirs to trust");
+        w.loaf(&["trust", at.to_str().unwrap()]);
         let tested = || agents(&w).into_iter().find(|a| a.id.0 == "fake").unwrap().tested;
         let r = check();
         assert_eq!(r["kind"], "checked", "{talk:?}: {r}");
@@ -213,7 +216,7 @@ async fn a_check_tells_whether_an_agent_works() {
         // One that asks nobody any more. Its chat stays, to be looked at.
         w.script(script(talk, false));
         let r = check();
-        assert!(r["text"].as_str().is_some_and(|t| t.contains("without asking")) && !tested(), "{talk:?}: {r}");
+        assert!(r["text"].as_str().is_some_and(|t| t.contains("didn't ask before")) && !tested(), "{talk:?}: {r}");
         let chats = w.loaf(&["list"])["chats"].clone();
         assert_eq!((chats.as_array().unwrap().len(), &chats[0]["state"]), (1, &json!("closed")));
     }

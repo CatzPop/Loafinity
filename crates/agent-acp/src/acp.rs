@@ -52,12 +52,14 @@ pub struct Acp {
     last_error: Option<String>,
     /// Grok works on a turn it began by itself, for example because its work in the background is over. No message of ours belongs to it.
     own_turn: bool,
+    /// By its name for them, the messages and own turns that are over. A late word about one begins or ends nothing.
+    over: BTreeSet<String>,
+    /// What it named last as the turn it works on.
+    runs: Option<String>,
     background: BTreeMap<String, Work>,
-    /// How the last turn ended, and whether it was told that work in the background goes on.
+    /// How the last turn ended, and what it was told to wait for.
     turn_end: Option<TurnEnd>,
-    waits: bool,
-    /// The last message that was answered. A late word about it begins no turn.
-    answered: Option<MessageId>,
+    waits: Option<Need>,
     /// How often we asked for the limits by ourselves, and what was told last.
     limits_asked: u32,
     limits: Vec<Limit>,
@@ -74,7 +76,7 @@ impl Acp {
             spec, init: Value::Null, is_grok: false, models: Value::Null, config: Config::default(), abilities: Abilities::default(), session: None, waiting: BTreeMap::new(),
             setup: VecDeque::new(), ready: false, replaying: false, prompts: VecDeque::new(), dropped: BTreeMap::new(), in_turn: false, stopping: false, block: None, blocks: 0,
             tools: BTreeMap::new(), ended: BTreeSet::new(), asks: BTreeMap::new(), used: BTreeSet::new(), context: None, told: Default::default(), last_error: None,
-            own_turn: false, background: BTreeMap::new(), turn_end: None, waits: false, answered: None, limits_asked: 0, limits: vec![],
+            own_turn: false, over: BTreeSet::new(), runs: None, background: BTreeMap::new(), turn_end: None, waits: None, limits_asked: 0, limits: vec![],
         }
     }
 
@@ -201,7 +203,7 @@ impl Acp {
 
     fn turn_starts(&mut self, out: &mut Vec<Out>) {
         self.close_block(out);
-        (self.in_turn, self.waits, self.turn_end) = (true, false, None);
+        (self.in_turn, self.waits, self.turn_end) = (true, None, None);
         out.push(Out::Event(EventBody::TurnStarted));
     }
     fn turn_ends(&mut self, end: TurnEnd, out: &mut Vec<Out>) {
@@ -212,11 +214,12 @@ impl Acp {
             self.background.retain(|_, w| !w.helper);
         }
         let need = self.background_need();
-        (self.in_turn, self.stopping, self.own_turn, self.waits, self.turn_end) = (false, false, false, need.is_some(), Some(end.clone()));
+        (self.in_turn, self.stopping, self.own_turn, self.waits, self.turn_end) = (false, false, false, need.clone(), Some(end.clone()));
         out.push(Out::Event(EventBody::TurnEnded { end, need }));
     }
     fn own_turn_over(&mut self, end: TurnEnd, out: &mut Vec<Out>) {
         if !self.own_turn { return; }
+        self.over.extend(self.runs.take());
         self.turn_ends(if self.stopping { TurnEnd::Stopped } else { end }, out);
         self.tell_ready(out);
         self.ask_limits(out);
@@ -226,7 +229,7 @@ impl Acp {
     /// Between two turns the end of the last one is said again when this changes what it waits for.
     fn background_changed(&mut self, out: &mut Vec<Out>) {
         let need = self.background_need();
-        if !self.in_turn && need.is_some() != self.waits && let Some(end) = self.turn_end.clone() { self.waits = need.is_some(); out.push(Out::Event(EventBody::TurnEnded { end, need })); }
+        if !self.in_turn && need != self.waits && let Some(end) = self.turn_end.clone() { self.waits = need.clone(); out.push(Out::Event(EventBody::TurnEnded { end, need })); }
     }
 
     /// Grok tells its limits only when asked. It costs no tokens.
@@ -344,6 +347,7 @@ impl Acp {
         if at > 0 || self.own_turn {
             // Taken out of the agent's own line, while something else is worked on. Not read, unless the agent says it ended well.
             let Some(message) = self.prompts.remove(at).and_then(|p| p.message) else { return };
+            self.over.insert(message.to_string());
             let read = r.is_ok_and(|r| r["stopReason"] == "end_turn");
             if let Err(e) = r { out.push(notice(NoticeLevel::Warning, format!("The agent didn't take the message: {}", error_text(e)))); }
             if !read { *self.dropped.entry(message).or_default() += 1; }
@@ -367,7 +371,7 @@ impl Acp {
         };
         if let Ok(r) = r { self.tell_tokens(r, out); }
         self.turn_ends(end, out);
-        if let Some(message) = self.prompts.pop_front().and_then(|p| p.message) { self.answered = Some(message); out.push(Out::Event(EventBody::MessageMoved { message, state: MessageState::Answered })); }
+        if let Some(message) = self.prompts.pop_front().and_then(|p| p.message) { self.over.insert(message.to_string()); out.push(Out::Event(EventBody::MessageMoved { message, state: MessageState::Answered })); }
         self.tell_ready(out);
         self.ask_limits(out);
     }
@@ -488,7 +492,7 @@ impl Acp {
                 let update = p["update"]["sessionUpdate"].as_str().unwrap_or_default();
                 // It has a line of its own, and says when a message's turn has come.
                 if method == "_x.ai/queue/changed" { self.works_on(p, out); }
-                if update == "turn_completed" && self.own_turn && self.is_ours(p) && !p["update"]["prompt_id"].as_str().and_then(|s| s.parse().ok()).is_some_and(|m| self.prompts.iter().any(|q| q.message == Some(m))) {
+                if update == "turn_completed" && self.own_turn && self.is_ours(p) && !p["update"]["prompt_id"].as_str().is_some_and(|id| self.over.contains(id) || self.is_waiting(id)) {
                     self.close_block(out);
                     self.tell_tokens(&p["update"], out);
                     self.own_turn_over(match p["update"]["stop_reason"].as_str() { Some("end_turn") | None => TurnEnd::Finished, Some("cancelled") => TurnEnd::Stopped, Some(o) => TurnEnd::Failed { reason: format!("The agent ended the turn: {o}"), why: FailWhy::Other } }, out);
@@ -508,18 +512,22 @@ impl Acp {
         }
     }
 
+    fn is_waiting(&self, id: &str) -> bool { id.parse().is_ok_and(|m| self.prompts.iter().any(|q| q.message == Some(m))) }
+
     /// Grok says what it works on now, a message of ours or something of its own, or that it has nothing left.
     fn works_on(&mut self, p: &Value, out: &mut Vec<Out>) {
         let running = p["runningPromptId"].as_str();
         let message: Option<MessageId> = running.and_then(|s| s.parse().ok());
+        if running.is_some_and(|r| self.over.contains(r)) { return; }
         if message.is_some() && self.prompts.front().is_some_and(|f| f.message == message) {
             self.own_turn_over(TurnEnd::Stopped, out);
             return self.begin(out);
         }
         if !self.is_ours(p) || !self.ready || self.replaying { return; }
         if running.is_none() { return self.own_turn_over(TurnEnd::Finished, out); }
-        if self.in_turn || message.is_some() && (message == self.answered || self.prompts.iter().any(|q| q.message == message)) { return; }
+        if self.in_turn || running.is_some_and(|r| self.is_waiting(r)) { return; }
         self.turn_starts(out);
+        self.runs = running.map(Into::into);
         self.own_turn = true;
         self.tell_ready(out);
     }
@@ -576,7 +584,7 @@ impl Acp {
         self.drop_tools(out);
         if self.in_turn { out.push(Out::Event(EventBody::TurnEnded { end: TurnEnd::CutOff, need: None })); }
         if !self.ready && let Some(e) = self.last_error.take() { out.push(notice(NoticeLevel::Error, e)); }
-        (self.in_turn, self.stopping, self.ready, self.own_turn, self.waits, self.turn_end) = (false, false, false, false, false, None);
+        (self.in_turn, self.stopping, self.ready, self.own_turn, self.waits, self.turn_end) = (false, false, false, false, None, None);
         self.background.clear();
         self.prompts.clear();
         self.tell_ready(out);

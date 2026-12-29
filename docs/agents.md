@@ -45,7 +45,7 @@ fifteen of each through the engine and `loaf` (Claude Code 2.1.358, Grok Build 2
 - "Always allow all edits": Claude tells of its new way of working, and the chat keeps it after a resume. A rule for a command goes in the project's
   `.claude/settings.local.json`.
 - Work in the background: told when it begins and ends, and Claude begins a turn by itself after it. Helpers, and helpers of helpers: all their
-  approvals come to us.
+  approvals come to us. **A stop between two turns doesn't end it**, though Claude says yes to it; closing the chat does. Grok the same.
 - A message sent during a tool and then a stop: Claude keeps the message and gives it a turn of its own.
 - Planned with `CronCreate`: **still there after `--resume`**, though the tool says it dies with Claude.
 - Its MCP servers start with the program, before the first turn.

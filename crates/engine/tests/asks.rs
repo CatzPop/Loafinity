@@ -140,6 +140,18 @@ fn an_agent_that_ends_before_its_first_turn_is_not_started_again_by_itself() {
     }); });
 }
 
+/// Neither Claude nor Grok ends its work in the background for a stop. Closing the chat does.
+#[test]
+fn a_stop_says_so_when_only_work_in_the_background_runs() {
+    let w = World::new(Talk::Claude, json!({ "turns": [{ "when": "build", "do": [{ "raw": { "type": "system", "subtype": "background_tasks_changed", "tasks": [{ "task_id": "b1", "description": "A build" }] } }, { "text": "It runs." }] }] }));
+    let chat = w.start("build it");
+    wait_for("it waits for the build", || w.line(&chat).state == ChatState::Waiting);
+    let no = w.loaf(&["stop", &chat]);
+    assert!(no["problem"]["text"].as_str().is_some_and(|t| t.contains("close the chat")), "{no}");
+    assert_eq!(w.line(&chat).state, ChatState::Waiting);
+    assert_eq!(w.loaf(&["close", &chat]), json!({ "kind": "ok" }));
+}
+
 #[test]
 fn a_message_that_waits_for_a_sign_in_goes_out_when_the_chat_is_resumed() {
     let w = World::new(Talk::Acp, json!({ "signed_out": true }));

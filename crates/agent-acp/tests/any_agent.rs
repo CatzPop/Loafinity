@@ -352,11 +352,13 @@ fn grok_goes_on_by_itself_after_work_in_the_background() {
     assert_eq!(states(&c.say(works_on(json!("remote-turn-1")))), ["turn_started"]);
     assert!(matches!(c.p.compose(&message().1), Err(Refused::NotNow(_))));
     c.update(chunk("It is built."));
+    assert_eq!(c.say(note("session_notification", json!({ "sessionUpdate": "turn_completed", "prompt_id": m, "stop_reason": "end_turn" }))), [], "about the message before");
     let end = |stop: &str| note("session_notification", json!({ "sessionUpdate": "turn_completed", "prompt_id": "task-completed-w1", "stop_reason": stop, "usage": { "inputTokens": 7, "outputTokens": 2 } }));
     let ended = c.say(end("end_turn"));
     assert_eq!(states(&ended), ["text", "tokens_used", "turn_ended:finished"]);
     assert!(ended.contains(&Out::Ready(Readiness::ForTurn)));
     assert_eq!(c.say(works_on(Value::Null)), []);
+    assert_eq!(c.say(works_on(json!("remote-turn-1"))), [], "a late word about its own turn");
     // The user can stop one, and a message that breaks in ends it.
     c.say(works_on(json!("remote-turn-2")));
     c.tell(&ToAgent::Stop { command: CommandId::new() });
@@ -365,6 +367,17 @@ fn grok_goes_on_by_itself_after_work_in_the_background() {
     let (m, ToAgent::Message { message, text, images, paths, .. }) = message() else { panic!() };
     c.tell(&ToAgent::Message { message, text, images, paths, now: true });
     assert_eq!(states(&c.say(works_on(json!(m)))), ["turn_ended:stopped", "turn_started", "taken_up"]);
+}
+
+#[test]
+fn what_a_chat_waits_for_is_told_again_when_it_changes() {
+    let mut c = grok(spec(), grok_modes("default"));
+    c.tell(&message().1);
+    let request = c.last()["id"].clone();
+    for w in ["A build", "Tests"] { c.say(note("task_backgrounded", json!({ "sessionUpdate": "task_backgrounded", "task_id": w, "description": w }))); }
+    assert_eq!(states(&c.say(json!({ "id": request, "result": { "stopReason": "end_turn" } }))), ["turn_started", "taken_up", "waits for A build, Tests", "answered"]);
+    let mut done = |w: &str| states(&c.say(note("task_completed", json!({ "sessionUpdate": "task_completed", "task_snapshot": { "task_id": w } }))));
+    assert_eq!([done("A build"), done("A build"), done("Tests")], [vec!["waits for Tests".to_string()], vec![], vec!["turn_ended:finished".into()]]);
 }
 
 #[test]

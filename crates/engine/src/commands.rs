@@ -262,8 +262,11 @@ impl Heart {
             Some(run) => { let here = sent_in(&self.store, chat, run)?; self.store.messages(MessageState::Sent)?.iter().any(|m| m.chat == chat && !here.contains(&m.id)) }
             None => false,
         };
-        if left || !busy(&c.status) {
+        if left || !busy(&c.status) && !matches!(c.line.need, Some(Need::Waiting(_))) {
             if left || self.store.messages(MessageState::Waiting)?.iter().any(|m| m.chat == chat) { return Err(failed("nothing is running yet: the message hasn't gone to the agent")); }
+        } else if matches!(c.status.state(), ChatState::Waiting | ChatState::Stopped) && matches!(c.line.need, Some(Need::Waiting(_))) {
+            // Seen with Claude and Grok: a stop between two turns doesn't end it.
+            return Err(failed("only its work in the background still runs, and a stop doesn't end that: close the chat to end it"));
         } else if let Some(r) = self.run_of(chat) { r.order(id, ToAgent::Stop { command: id }); return Ok(false); }
         else if c.status.running { return Err(failed(UNREACHABLE)); }
         self.store.write(|w| w.command_done(id, now(), &Ok(Reply::Ok)))?;
