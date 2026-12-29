@@ -321,6 +321,8 @@ fn a_chat_that_waits_for_the_shell_is_started_by_the_next_engine() {
         w.start_engine();
         wait_for("the shell is asked", || asked.exists());
         let chat = w.start("hello");
+        // First it looks for a keeper that is there already. Nothing shows when it has come to the shell; a quit before that would prove nothing.
+        std::thread::sleep(std::time::Duration::from_secs(1));
         assert_eq!(w.loaf(&["quit"])["kind"], "ok");
         assert!(w.wait_engine());
         // The PC was so busy that the shell's time was over first, and then the agent is rightly not found.
