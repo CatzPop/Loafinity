@@ -295,7 +295,7 @@ async fn an_agent_that_is_only_asked_what_it_can_do_is_stopped_with_the_chats() 
         let program = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32/sort.exe");
         let agent = AgentSetup { id: "deaf".into(), name: "Deaf".into(), talk: Talk::Acp, program, args: vec![], env: Env::default() };
         let (mut s, mut other) = (Screen::new(&w, vec![]).await, Screen::new(&w, vec![]).await);
-        let added = tokio::spawn(async move { s.ask(Command::AddAgent { agent }).await });
+        let added = tokio::spawn(async move { s.ask(Command::AddAgent { agent, change: false }).await });
         if at_once { wait_for("it is being asked", || !files().is_empty()); }
         else { wait_for("it is asked", || files().iter().any(|l| std::fs::read_to_string(l).is_ok_and(|t| t.contains("initialize")))); }
         let began = std::time::Instant::now();

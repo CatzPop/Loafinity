@@ -19,6 +19,8 @@ use tokio::sync::mpsc::UnboundedSender;
 const TRY_AGAIN: Duration = Duration::from_secs(1);
 /// Longer, because the whole log is read again.
 const AFTER_NOT_SAVED: Duration = Duration::from_secs(5);
+/// Where Claude keeps its history, when it isn't the usual place.
+const CLAUDE_FOLDER: &str = "CLAUDE_CONFIG_DIR";
 const DAY: Millis = 24 * 60 * 60 * 1000;
 /// Claude's tool that plans turns for later. By its docs the next agent of a chat takes up what an earlier one planned; the tool's own words say it is gone.
 /// Until that is tried, nothing depends on the one or the other but how long an agent stays.
@@ -168,6 +170,13 @@ impl Run {
     fn anew(self, saved: u64) -> Self {
         let new = Self::new(self.chat, (self.agent, self.talk), self.spec, self.start.spec.log, self.start.spec.pipe, self.start.program, saved);
         Self { shown: self.shown.max(saved), undelivered: self.undelivered, orders: self.orders.into_iter().map(|(c, o, _)| (c, o, None)).collect(), closing: self.closing, deleting: self.deleting, restarting: self.restarting, had: self.had, answering: self.answering, answered: self.answered, resuming: self.resuming, unanswered: self.unanswered, fewer_unanswered: self.fewer_unanswered, given_up: self.given_up, resting: self.resting, quitting: self.quitting, told_to_end: self.told_to_end, ..new }
+    }
+
+    /// Whether the agent is still started like this one was. What `new_run` adds doesn't count.
+    pub fn is_of(&self, s: &AgentSetup) -> bool {
+        let a = &self.spec.agent;
+        let own = a.env.0.iter().filter(|(k, _)| s.env.0.contains_key(*k) || !k.eq_ignore_ascii_case(CLAUDE_FOLDER));
+        self.talk == s.talk && a.program == s.program && a.args == s.args && own.eq(&s.env.0)
     }
 
     /// The plug-in isn't yet where the screens are, so what is being written now isn't known.
@@ -820,8 +829,7 @@ pub(crate) fn new_run(store: &Store, logs: &Path, keeper: &Result<Program, Strin
     for f in std::iter::once(&w.folder).chain(&w.folders) { trusted(store, f)?; }
     let mut agent = setup.launch(w.folder);
     // The agent gets the engine's own environment, but its plug-in sees only this one, and must know where Claude keeps its history.
-    const FOLDER: &str = "CLAUDE_CONFIG_DIR";
-    if setup.talk == Talk::Claude && !agent.env.0.keys().any(|k| k.eq_ignore_ascii_case(FOLDER)) && let Some(d) = env::var(FOLDER).ok().filter(|d| !d.is_empty()) { agent.env.0.insert(FOLDER.into(), d); }
+    if setup.talk == Talk::Claude && !agent.env.0.keys().any(|k| k.eq_ignore_ascii_case(CLAUDE_FOLDER)) && let Some(d) = env::var(CLAUDE_FOLDER).ok().filter(|d| !d.is_empty()) { agent.env.0.insert(CLAUDE_FOLDER.into(), d); }
     let run = RunId::new();
     let spec = RunSpec {
         run, agent, resume: w.resume, new_session: SessionId(uuid::Uuid::new_v4().to_string()), folders: w.folders, model: w.model, effort: w.effort, permissions: w.permissions, note: None,

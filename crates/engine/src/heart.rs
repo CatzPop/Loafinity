@@ -3,12 +3,12 @@
 //! What agents do is taken from the queue as it comes and saved together, one write per run. Everything else waits for that write, so whatever a
 //! screen asks or is told, the history is as far as the plug-ins are. Commands are in `commands`, what goes to the agents in `runs`.
 
-use crate::{Options, agents::{Asked, Told}, before, link::Says, logs, quit::Quitting, runs::{Run, keep_unanswered, next_run, sent_in}, screens::{self, Screen, Seen}};
+use crate::{Options, agents::{Asked, For, Told}, before, link::Says, logs, quit::Quitting, runs::{Run, keep_unanswered, next_run, sent_in}, screens::{self, Screen, Seen}};
 use loaf_core::{Millis, command::*, event::*, ids::*};
 use loaf_pipe::Listener;
 use loaf_store::{After, SavedAgent, Store, Writer};
 use loaf_keeper::Program;
-use std::{collections::HashMap, env, path::{Path, PathBuf}, time::{Duration, SystemTime, UNIX_EPOCH}};
+use std::{collections::{HashMap, HashSet}, env, path::{Path, PathBuf}, time::{Duration, SystemTime, UNIX_EPOCH}};
 use tokio::sync::{mpsc::{Sender, channel}, watch};
 
 /// So many messages are taken together at most.
@@ -30,8 +30,8 @@ pub(crate) enum Msg {
     Keeper { run: RunId, link: u64, says: Says },
     /// Try the lines of this run again.
     Again(RunId),
-    /// What an agent said it can do, or why it didn't. `new`: it is to be added.
-    Asked { id: CommandId, setup: Box<AgentSetup>, told: Result<Told, String>, new: bool },
+    /// What an agent said it can do, or why it didn't.
+    Asked { id: CommandId, setup: Box<AgentSetup>, told: Result<Told, String>, what: For },
     /// Nothing is left of one that was asked, or (`false`) it may still run.
     AskOver(RunId, bool),
     /// The public list, for the screen that asked.
@@ -66,6 +66,8 @@ pub(crate) struct Heart {
     /// All that were there at the start were looked for.
     looked: bool,
     looking: bool,
+    /// Agents that ran or were removed since that look began: it can't tell of them.
+    pub news: HashSet<AgentId>,
     /// Who asked for the agents before that. A list that is wrong for a moment would be all that `loaf agents` ever sees.
     want_agents: Vec<(u64, CommandId)>,
     /// An agent that did nothing for so long is ended.
@@ -85,9 +87,10 @@ pub(crate) struct Heart {
 
 pub(crate) fn now() -> Millis { SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as Millis) }
 
-pub(crate) async fn run(store: Store, Options { data, idle, keep_logs, stop_within, version, .. }: Options, keeper: Result<Program, String>, listener: Listener) -> loaf_store::Result<()> {
+pub(crate) async fn run(store: Store, options: Options, keeper: Result<Program, String>, listener: Listener) -> loaf_store::Result<()> {
     let (tx, mut rx) = channel(256);
-    let mut h = Heart { store, tx: tx.clone(), folder: data.join("runs"), keeper, screens: HashMap::new(), runs: HashMap::new(), asking: HashMap::new(), lines: HashMap::new(), found: HashMap::new(), looked: false, looking: false, want_agents: vec![], idle, links: 0, quitting: None, stop_within, asked: HashMap::new(), stop_asking: watch::Sender::new(false), version };
+    let mut h = Heart::new(store, tx.clone(), &options, keeper);
+    let Options { idle, keep_logs, .. } = options;
     h.take_over()?;
     if let Err(e) = h.give_known_agents() { tracing::error!("Claude and Grok can't be put in the list of agents: {e}"); }
     h.end_left_over();
@@ -117,6 +120,10 @@ pub(crate) async fn run(store: Store, Options { data, idle, keep_logs, stop_with
 }
 
 impl Heart {
+    pub(crate) fn new(store: Store, tx: Sender<Msg>, o: &Options, keeper: Result<Program, String>) -> Self {
+        Self { store, tx, folder: o.data.join("runs"), keeper, screens: HashMap::new(), runs: HashMap::new(), asking: HashMap::new(), lines: HashMap::new(), found: HashMap::new(), looked: false, looking: false, news: HashSet::new(), want_agents: vec![], idle: o.idle, links: 0, quitting: None, stop_within: o.stop_within, asked: HashMap::new(), stop_asking: watch::Sender::new(false), version: o.version.clone() }
+    }
+
     /// `true`: the engine is to end.
     fn take(&mut self, m: Msg) -> bool {
         match m {
@@ -142,20 +149,11 @@ impl Heart {
             Msg::Left(id) => { self.screens.remove(&id); }
             Msg::Keeper { run, link, says } => self.keeper(run, link, says),
             Msg::Again(run) => self.again(run),
-            Msg::Asked { id, setup, told, new: true } => self.agent_asked(id, *setup, told),
-            Msg::Asked { id, setup, told, new: false } => self.agent_asked_again(id, &setup, told),
+            Msg::Asked { id, setup, told, what: For::Add { change, was } } => self.agent_asked(id, *setup, (change, was), told),
+            Msg::Asked { id, setup, told, what: For::News } => self.agent_asked_again(id, &setup, told),
             Msg::AskOver(run, over) => self.ask_over(run, over),
             Msg::Public { screen, id, list } => self.tell(screen, FromEngine::Answer { id, result: list.map(|agents| Reply::PublicAgents { agents }).map_err(|text| Problem::Failed { text }) }),
-            Msg::Found(found) => {
-                (self.looking, self.looked) = (false, true);
-                let changed: Vec<_> = found.iter().filter(|(a, f)| self.found.get(*a) != Some(f)).map(|(a, _)| a.clone()).collect();
-                self.found.extend(found);
-                for a in changed { self.agent_changed(&a); }
-                for (screen, id) in std::mem::take(&mut self.want_agents) {
-                    let result = self.agents().map(|agents| Reply::Agents { agents }).map_err(Problem::from);
-                    self.tell(screen, FromEngine::Answer { id, result });
-                }
-            }
+            Msg::Found(found) => self.programs_found(found),
             Msg::LookForIdle => self.rest_idle(),
             Msg::LooksOn(screen, id) => if let Some(i) = self.want_agents.iter().position(|w| *w == (screen, id)) {
                 self.want_agents.remove(i);
@@ -196,7 +194,12 @@ impl Heart {
         let told = run.abilities.take();
         // Of this agent only: another chat may be paid otherwise.
         let key = told.as_ref().and_then(|a| a.by_key);
-        let abilities = match (told, self.store.agent(&agent)) { (Some(new), Ok(Some(a))) => Some(new.after(&a.abilities)).filter(|new| *new != a.abilities), (new, _) => new };
+        let abilities = match (told, self.store.agent(&agent)) {
+            // Its start command was changed since: what the old program can do says nothing of the new one.
+            (Some(_), Ok(Some(a))) if !run.is_of(&a.setup) => None,
+            (Some(new), Ok(Some(a))) => Some(new.after(&a.abilities)).filter(|new| *new != a.abilities),
+            (new, _) => new,
+        };
         // Its end is what those wait for.
         let (answers, left_over) = if ended { (run.answers(), run.left_over()) } else { (vec![], vec![]) };
         let limits = new.records.iter().flat_map(|r| &r.events).any(|e| matches!(e, EventBody::LimitsSeen { .. }));
@@ -356,13 +359,28 @@ impl Heart {
         tokio::spawn(async move { tokio::time::sleep(LOOK_WITHIN).await; tx.send(Msg::LooksOn(screen, id)).await.ok(); });
     }
     /// Beside the heart: a folder in the search path may be on a sleeping network drive.
-    fn look_for_agents(&mut self) {
+    pub(crate) fn look_for_agents(&mut self) {
         if self.looking { return; }
         let Ok(agents) = self.store.agents() else { return };
         self.looking = true;
+        self.news.clear();
         let tx = self.tx.clone();
         tokio::spawn(async move { tx.send(Msg::Found(tokio::task::spawn_blocking(move || look_for(&agents)).await.unwrap_or_default())).await.ok(); });
     }
+    /// What such a look found.
+    pub(crate) fn programs_found(&mut self, mut found: HashMap<AgentId, bool>) {
+        (self.looking, self.looked) = (false, true);
+        found.retain(|a, _| !self.news.contains(a));
+        let changed: Vec<_> = found.iter().filter(|(a, f)| self.found.get(*a) != Some(f)).map(|(a, _)| a.clone()).collect();
+        self.found.extend(found);
+        for a in changed { self.agent_changed(&a); }
+        for (screen, id) in std::mem::take(&mut self.want_agents) {
+            let result = self.agents().map(|agents| Reply::Agents { agents }).map_err(Problem::from);
+            self.tell(screen, FromEngine::Answer { id, result });
+        }
+    }
+    /// It has just run.
+    pub(crate) fn is_found(&mut self, agent: &AgentId) { self.found.insert(agent.clone(), true); self.news.insert(agent.clone()); }
 }
 
 /// Marks a chat that costs extra money. `key`: whether its own agent told just now that it is paid with an API key. `true`: the mark is another one now.

@@ -23,6 +23,10 @@ pub struct Script {
     pub signed_out: bool,
     /// It ends at once with this text as its error.
     pub wont_start: Option<String>,
+    /// ACP: tells nothing of itself but what it must.
+    pub bare: bool,
+    /// Claude: refuses the first request with this text.
+    pub refuses: Option<String>,
     pub version: Option<String>,
     /// Claude: it is paid with an API key, not with a plan. Told when a turn begins.
     pub key: bool,

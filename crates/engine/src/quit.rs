@@ -6,11 +6,13 @@
 use crate::{commands::failed, heart::{Heart, Msg, now}};
 use loaf_core::{command::*, ids::*};
 use std::time::{Duration, Instant};
-use tokio::{sync::mpsc::Receiver, time::{sleep, timeout}};
+use tokio::{sync::mpsc::Receiver, time::{Instant as At, sleep, timeout_at}};
 
 const LOOK: Duration = Duration::from_millis(200);
 /// For the last words to the screens.
 const HANG_UP: Duration = Duration::from_secs(1);
+/// For agents that are just asked what they can do. One that isn't gone by then is ended by the next engine.
+const END_ASKED: Duration = Duration::from_secs(5);
 
 /// `who`: wants to know when all chats are stopped. `since`: they are being stopped.
 pub(crate) struct Quitting { who: Vec<(u64, CommandId)>, since: Instant }
@@ -74,19 +76,21 @@ impl Heart {
         }
     }
 
-    /// The last thing the engine does: a screen has its answer before the engine is gone.
+    /// The last thing the engine does: a screen has its answer before the engine is gone, and no agent that has no chat stays behind.
     pub(crate) async fn hang_up(&mut self, mut rx: Receiver<Msg>) {
         let bye = FromEngine::Bye { reason: "the engine was told to quit".into() };
         self.tell_all(&bye);
-        timeout(HANG_UP, async {
-            while !self.screens.is_empty() {
-                match rx.recv().await {
-                    Some(Msg::Left(id)) => { self.screens.remove(&id); }
-                    Some(Msg::Screen { id, screen }) => if screen.tell(bye.clone()) { self.screens.insert(id, screen); },
-                    Some(_) => {}
-                    None => return,
-                }
+        self.stop_asking.send_replace(true);
+        let now = At::now();
+        loop {
+            let until = if self.any_asked() { now + END_ASKED } else if !self.screens.is_empty() { now + HANG_UP } else { return };
+            match timeout_at(until, rx.recv()).await {
+                Ok(Some(Msg::Left(id))) => { self.screens.remove(&id); }
+                Ok(Some(Msg::Screen { id, screen })) => if screen.tell(bye.clone()) { self.screens.insert(id, screen); },
+                Ok(Some(Msg::AskOver(run, over))) => self.ask_over(run, over),
+                Ok(Some(_)) => {}
+                Ok(None) | Err(_) => return,
             }
-        }).await.ok();
+        }
     }
 }

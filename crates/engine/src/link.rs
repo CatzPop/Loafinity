@@ -74,7 +74,8 @@ async fn talk(start: &Start, from: u64, link: u64, tx: &Sender<Msg>) -> Says {
     // Its own task: a line must be written to its end.
     let mut writing = tokio::spawn(async move { while let Some(m) = told.recv().await { if w.send(&m).await.is_err() { return; } } });
     loop {
-        let m = tokio::select! { m = r.next::<FromKeeper>() => m, _ = &mut writing => return Says::Down };
+        // An agent may say nothing for long, so that nobody listens any more is not only seen when there is something to tell.
+        let m = tokio::select! { m = r.next::<FromKeeper>() => m, _ = &mut writing => return Says::Down, () = tx.closed() => return Says::Down };
         match m {
             Ok(Some(m)) => if tx.send(Msg::Keeper { run, link, says: Says::Said(m) }).await.is_err() { return Says::Down },
             Err(ReadError::NotUnderstood { why, .. }) => tracing::error!(%run, "a line of the keeper can't be read: {why}"),

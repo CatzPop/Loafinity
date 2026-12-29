@@ -93,7 +93,7 @@ fn abilities() -> Abilities {
 #[test]
 fn printing_shows_no_keys() {
     let setup = AgentSetup { id: "x".into(), name: "X".into(), talk: Talk::Acp, program: "x".into(), args: vec![], env: launch().env };
-    for text in [format!("{:?}", launch()), format!("{:#?}", Command::AddAgent { agent: setup })] {
+    for text in [format!("{:?}", launch()), format!("{:#?}", Command::AddAgent { agent: setup, change: false })] {
         assert!(text.contains("A_KEY") && !text.contains("secret"), "{text}");
     }
 }
@@ -122,7 +122,7 @@ fn screen_language() {
         Command::TakeBack { chat, message }, Command::Settle { chat, message, send_again: true }, Command::Stop { chat }, Command::Resume { chat }, Command::Close { chat }, Command::Delete { chat },
         Command::Rename { chat, title: "t".into() }, Command::File { chat, area: Some(area.id) }, Command::AddArea { project: area.project, name: "A".into(), parent: None }, Command::RenameArea { area: area.id, name: "B".into() }, Command::RemoveArea { area: area.id },
         Command::AddImage { image: ImageData { mime: "image/png".into(), base64: "AA==".into() } }, Command::Watch { chat, after_seq: 5 }, Command::Unwatch { chat }, Command::List, Command::History { chat, before_seq: Some(9), limit: 50 },
-        Command::Search { text: "t".into(), chat: Some(chat), limit: 5 }, Command::Usage { chat: None }, Command::Agents, Command::AddAgent { agent: setup.clone() }, Command::RemoveAgent { agent: "x".into() }, Command::AskAgent { agent: "x".into() }, Command::PublicAgents, Command::TrustFolder { folder: folder.clone() }, Command::Quit { stop_chats: true },
+        Command::Search { text: "t".into(), chat: Some(chat), limit: 5 }, Command::Usage { chat: None }, Command::Agents, Command::AddAgent { agent: setup.clone(), change: true }, Command::RemoveAgent { agent: "x".into() }, Command::AskAgent { agent: "x".into() }, Command::PublicAgents, Command::TrustFolder { folder: folder.clone() }, Command::Quit { stop_chats: true },
     ];
     commands.extend([When::Soon, When::After, When::Now].map(|when| Command::Send { chat, text: "t".into(), attachments: attachments(), when }));
     commands.extend(answers().into_iter().map(|answer| Command::Answer { chat, ask: "1".into(), answer }));

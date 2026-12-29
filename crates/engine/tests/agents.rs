@@ -50,6 +50,16 @@ fn one_added_with_a_name_and_a_command_runs_a_whole_chat() {
         assert_eq!(w.loaf(&["agent", "remove", "my-agent"])["kind"], "ok");
         assert!(!ids(&w).contains(&"my-agent".into()));
         assert_eq!(w.history(&chat).last().map(|e| matches!(e.body, EventBody::Closed)), Some(true), "its chats stay");
+
+        // Those can go on only in their own way of talking, also after the agent was away.
+        let other = if talk == "acp" { "claude" } else { "acp" };
+        for there in [false, true] {
+            if there { assert_eq!(add(&w, "My Agent", talk, &[])["kind"], "agent_added"); }
+            assert!(why(&add(&w, "My Agent", other, &["--change"])).contains("under another name"), "there: {there}");
+        }
+        w.loaf(&["send", &chat, "once more"]);
+        assert!(text(&w.at_rest(&chat)).ends_with("You said: once more"));
+        w.loaf(&["close", &chat]);
     }
 }
 
@@ -69,6 +79,58 @@ fn one_that_does_not_start_is_not_saved_and_says_why() {
     wait_for("nothing is left of them", || left(&w) == 0);
 }
 
+#[test]
+fn one_that_tells_nothing_of_itself_is_added_and_one_that_refuses_says_why() {
+    let w = World::new(Talk::Acp, json!({ "bare": true }));
+    assert_eq!(add(&w, "Mine", "acp", &[])["kind"], "agent_added");
+    w.script(json!({ "refuses": "this version is too old" }));
+    let r = add(&w, "Old", "claude", &[]);
+    assert!(why(&r).contains("this version is too old"), "{r}");
+    assert!(ids(&w).contains(&"mine".into()) && !ids(&w).contains(&"old".into()));
+}
+
+#[test]
+fn a_changed_one_that_wants_a_sign_in_keeps_what_is_known_of_it() {
+    let w = World::new(Talk::Acp, json!({ "models": ["one", "two"] }));
+    let models = || agents(&w).into_iter().find(|a| a.id.0 == "mine").unwrap().abilities.models.len();
+    add(&w, "Mine", "acp", &[]);
+    w.script(json!({ "signed_out": true, "version": "7.8.9" }));
+    assert!(add(&w, "Mine", "acp", &["--change", "--env", "A=b"])["note"].is_string());
+    assert_eq!((models(), agents(&w).into_iter().find(|a| a.id.0 == "mine").unwrap().abilities.version.as_deref()), (2, Some("7.8.9")));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn of_two_added_at_once_with_one_name_the_second_is_refused() {
+    let mut w = World::asleep(Talk::Acp, json!({}));
+    let setup = w.setup();
+    w.start_engine();
+    let (mut a, mut b) = (Screen::new(&w, vec![]).await, Screen::new(&w, vec![]).await);
+    let one = |name: &str| Command::AddAgent { agent: AgentSetup { id: "mine".into(), name: name.into(), ..setup.clone() }, change: false };
+    let (a, b) = tokio::join!(a.ask(one("A")), b.ask(one("B")));
+    let (name, no) = match (a, b) { (Ok(_), Err(no)) => ("A", no), (Err(no), Ok(_)) => ("B", no), both => panic!("{both:?}") };
+    assert!(matches!(&no, Problem::Failed { text } if text.contains("already")), "{no:?}");
+    assert_eq!(agents(&w).into_iter().find(|a| a.id.0 == "mine").unwrap().name, name);
+}
+
+/// Its log goes on, and tells of the program as it was.
+#[test]
+fn a_chat_that_runs_the_old_program_says_nothing_of_the_new_one() {
+    let w = World::new(Talk::Claude, json!({ "models": ["old"], "turns": [{ "when": "key", "do": [{ "raw": { "type": "system", "subtype": "init", "apiKeySource": "made-up" } }, { "text": "told" }] }] }));
+    let models = || agents(&w).into_iter().find(|a| a.id.0 == "mine").unwrap().abilities.models.into_iter().map(|m| m.id).collect::<Vec<_>>();
+    add(&w, "Mine", "claude", &[]);
+    let shop = w.dir.path().join("shop");
+    let chat = w.loaf(&["start", "mine", "hello", "--folder", shop.to_str().unwrap()])["chat"].as_str().unwrap().to_string();
+    w.at_rest(&chat);
+    w.script(json!({ "models": ["new"] }));
+    assert_eq!(add(&w, "Mine", "claude", &["--change", "--env", "A=b"])["kind"], "agent_added");
+    w.loaf(&["send", &chat, "key"]);
+    assert!(text(&w.at_rest(&chat)).ends_with("told"));
+    // The chat itself is paid as its own agent says.
+    assert!(w.line(&chat).costs_extra);
+    assert_eq!(models(), ["new"]);
+    w.loaf(&["close", &chat]);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn claude_and_grok_are_there_and_one_that_was_removed_stays_away() {
     let mut w = World::new(Talk::Acp, json!({}));
@@ -79,7 +141,7 @@ async fn claude_and_grok_are_there_and_one_that_was_removed_stays_away() {
     assert_eq!(s.told.iter().filter(|m| matches!(m, FromEngine::AgentRemoved { agent } if agent.0 == "grok")).count(), 1);
     assert!(matches!(s.ask(remove).await, Err(Problem::NotThere { .. })));
     let bad = AgentSetup { id: "a b".into(), name: "x".into(), talk: Talk::Acp, program: "x".into(), args: vec![], env: Env::default() };
-    assert!(s.ask(Command::AddAgent { agent: bad }).await.is_err());
+    assert!(s.ask(Command::AddAgent { agent: bad, change: false }).await.is_err());
     w.kill_engine();
     // What can't be read is not written over, but can be removed.
     assert_eq!(rusqlite::Connection::open(w.db()).unwrap().execute("UPDATE agents SET setup = '{}' WHERE id = 'claude'", []).unwrap(), 1);
@@ -92,21 +154,30 @@ async fn claude_and_grok_are_there_and_one_that_was_removed_stays_away() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn one_that_is_being_asked_when_the_engine_dies_is_ended_by_the_next() {
-    let mut w = World::new(Talk::Acp, json!({}));
-    // Reads all it is given, and says nothing before its end.
-    let program = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32/sort.exe");
-    let (_r, mut to) = loaf_pipe::connect(w.pipe(), std::time::Duration::from_secs(20)).await.unwrap();
-    to.send(&ToEngine::Hello { protocol: PROTOCOL, screen: "test".into(), have_pos: None, watch: vec![] }).await.unwrap();
-    let agent = AgentSetup { id: "deaf".into(), name: "Deaf".into(), talk: Talk::Acp, program, args: vec![], env: Env::default() };
-    to.send(&ToEngine::Do { id: CommandId::new(), command: Command::AddAgent { agent } }).await.unwrap();
-    let folder = w.dir.path().join("data/ask");
-    let log = || std::fs::read_dir(&folder).into_iter().flatten().flatten().map(|f| f.path()).find(|p| p.extension().is_some_and(|e| e == "log"));
-    wait_for("it is asked", || log().is_some_and(|l| std::fs::read_to_string(l).is_ok_and(|t| t.contains("initialize"))));
-    let run = log().unwrap().file_stem().unwrap().to_str().unwrap().to_string();
-    w.kill_engine();
-    assert!(std::fs::exists(format!(r"\\.\pipe\loaf-keeper-{run}")).unwrap_or(true), "it ended with the engine, so this proves nothing");
-    w.start_engine();
-    wait_for("it is ended", || left(&w) == 0);
-    assert!(!ids(&w).contains(&"deaf".into()));
+async fn one_that_is_being_asked_when_the_engine_ends_is_ended_too() {
+    for quits in [true, false] {
+        let mut w = World::new(Talk::Acp, json!({}));
+        // Reads all it is given, and says nothing before its end.
+        let program = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32/sort.exe");
+        let (_r, mut to) = loaf_pipe::connect(w.pipe(), std::time::Duration::from_secs(20)).await.unwrap();
+        to.send(&ToEngine::Hello { protocol: PROTOCOL, screen: "test".into(), have_pos: None, watch: vec![] }).await.unwrap();
+        let agent = AgentSetup { id: "deaf".into(), name: "Deaf".into(), talk: Talk::Acp, program, args: vec![], env: Env::default() };
+        to.send(&ToEngine::Do { id: CommandId::new(), command: Command::AddAgent { agent, change: false } }).await.unwrap();
+        let folder = w.dir.path().join("data/ask");
+        let log = || std::fs::read_dir(&folder).into_iter().flatten().flatten().map(|f| f.path()).find(|p| p.extension().is_some_and(|e| e == "log"));
+        wait_for("it is asked", || log().is_some_and(|l| std::fs::read_to_string(l).is_ok_and(|t| t.contains("initialize"))));
+        let run = log().unwrap().file_stem().unwrap().to_str().unwrap().to_string();
+        if quits {
+            // The chats go on without an engine, but nobody would ever see this one.
+            assert_eq!(w.loaf(&["quit"])["kind"], "ok");
+            assert!(w.wait_engine());
+            assert_eq!(left(&w), 0);
+            continue;
+        }
+        w.kill_engine();
+        assert!(std::fs::exists(format!(r"\\.\pipe\loaf-keeper-{run}")).unwrap_or(true), "it ended with the engine, so this proves nothing");
+        w.start_engine();
+        wait_for("it is ended", || left(&w) == 0);
+        assert!(!ids(&w).contains(&"deaf".into()));
+    }
 }

@@ -17,6 +17,7 @@ pub struct Claude {
     cwd: String,
     version: String,
     models: Vec<String>,
+    refuses: Option<String>,
     model: String,
     mode: String,
     /// `--include-partial-messages`
@@ -65,7 +66,7 @@ impl Claude {
         let known = old.iter().filter(|l| l["type"] == "user").filter_map(|l| l["uuid"].as_str().map(str::to_owned)).collect();
         let parent = old.iter().rev().find(|l| l["type"] == "user" || l["type"] == "assistant").map_or(Value::Null, |l| l["uuid"].clone());
         Ok(Self {
-            cwd: o.cwd.to_string_lossy().into_owned(), version: s.version.clone().unwrap_or_else(|| "2.1.354".into()), models: s.models.clone(), model: o.value("--model").unwrap_or_else(|| s.models[0].clone()),
+            cwd: o.cwd.to_string_lossy().into_owned(), version: s.version.clone().unwrap_or_else(|| "2.1.354".into()), models: s.models.clone(), refuses: s.refuses.clone(), model: o.value("--model").unwrap_or_else(|| s.models[0].clone()),
             mode: o.value("--permission-mode").unwrap_or_else(|| "default".into()), pieces: o.has("--include-partial-messages"), replay: o.has("--replay-user-messages"), limits: s.limits.clone(), key: s.key,
             history: out::open_to_add(&path)?, known, parent, used: Tokens { input: 0, output: 0, cache_read: 0, cache_write: 0, thinking: 0 }, results: 0, turn: Turn::default(), session,
         })
@@ -246,6 +247,7 @@ impl Talk for Claude {
                 let set = |to: &mut String, name: &str| match r[name].as_str() { Some(s) => { *to = s.into(); Ok(Value::Null) } None => Err(format!("{name} is missing")) };
                 let answer = match r["subtype"].as_str() {
                     Some("interrupt") => { self.control(id, Ok(Value::Null)); return Input::Stop }
+                    Some("initialize") if self.refuses.is_some() => Err(self.refuses.clone().unwrap_or_default()),
                     Some("initialize") => {
                         let models: Vec<_> = self.models.iter().map(|m| json!({ "value": m, "resolvedModel": m, "displayName": m, "description": "Made up", "supportsEffort": true, "supportedEffortLevels": ["low", "medium", "high"] })).collect();
                         Ok(json!({ "commands": [], "agents": [], "output_style": "default", "models": models, "account": { "email": "someone@example.com", "subscriptionType": "Made-up plan" }, "pid": std::process::id(), "claude_code_version": self.version }))

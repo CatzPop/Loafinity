@@ -17,6 +17,7 @@ const MODES: [&str; 2] = ["default", "plan"];
 pub struct Acp {
     grok: bool,
     signed_out: bool,
+    bare: bool,
     version: String,
     models: Vec<String>,
     model: String,
@@ -46,7 +47,7 @@ struct Turn {
 impl Acp {
     pub fn new(o: &Options, s: &Script) -> Self {
         Self {
-            grok: s.grok, signed_out: s.signed_out, version: s.version.clone().unwrap_or_else(|| "2.0.25".into()), models: s.models.clone(), model: s.models[0].clone(), effort: "high".into(), mode: MODES[0].into(),
+            grok: s.grok, signed_out: s.signed_out, bare: s.bare, version: s.version.clone().unwrap_or_else(|| "2.0.25".into()), models: s.models.clone(), model: s.models[0].clone(), effort: "high".into(), mode: MODES[0].into(),
             limits: s.limits.clone(), dir: o.dir.join("chats"), chat: None, asked: 0, turn: Turn::default(),
         }
     }
@@ -123,7 +124,7 @@ impl Acp {
         self.chat = Some((session.clone(), out::open_to_add(&path).map_err(failed)?));
         if new { self.keep(json!({ "kind": "chat", "cwd": p["cwd"] })); }
         if method == "session/load" { self.replay(&old); }
-        let mut v = self.state();
+        let mut v = if self.bare { json!({}) } else { self.state() };
         if new { v["sessionId"] = json!(session); }
         Ok(v)
     }
@@ -215,7 +216,7 @@ impl Talk for Acp {
             _ if id.is_null() => return Input::Done,
             "initialize" => {
                 if !p["protocolVersion"].is_u64() { self.answer(id, Err((BAD_PARAMS, "protocolVersion is needed".into()))); return Input::Bad }
-                self.answer(id, Ok(self.hello()));
+                self.answer(id, Ok(if self.bare { json!({ "protocolVersion": 1 }) } else { self.hello() }));
             }
             "authenticate" => {
                 let known = self.auth().as_array().is_some_and(|a| a.iter().any(|m| m["id"] == p["methodId"]));

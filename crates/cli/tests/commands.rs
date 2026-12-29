@@ -249,7 +249,7 @@ async fn the_public_list_only_shows_how_to_add_one() {
     let line = r#"loaf agent add --env MADE_UP=1 "Made Up" npx -y "@made-up/tool@1.2" --acp "-model=a.b""#;
     for part in ["version 1.2", "https://example.com/x", "npx downloads it", line] { assert!(r.out.contains(part), "{part}: {}", r.out); }
     // And that line does add it. (Without the quotes PowerShell 5.1 makes two words of the last one, `-model=a` and `.b`.)
-    let Command::AddAgent { agent: added } = e.does(&["agent", "add", "--env", "MADE_UP=1", "Made Up", "npx", "-y", "@made-up/tool@1.2", "--acp", "-model=a.b"]).await else { panic!() };
+    let Command::AddAgent { agent: added, change: false } = e.does(&["agent", "add", "--env", "MADE_UP=1", "Made Up", "npx", "-y", "@made-up/tool@1.2", "--acp", "-model=a.b"]).await else { panic!() };
     assert_eq!(Some(added), tool.setup);
     assert!(e.loaf(&["agent", "public", "too"]).await.out.contains("install it first"));
     assert!(e.loaf(&["agent", "public", "nowhere"]).await.out.contains("none for this system"));
@@ -266,9 +266,9 @@ async fn usage_agents_trust_quit() {
     assert_eq!(e.loaf(&["usage"]).await.out, "tokens: 40.4k in, 116 out\nfake: 40.4k in, 116 out\n  limit: five hour 42% used\n");
     assert_eq!(e.does(&["usage", &chat.to_string()]).await, Command::Usage { chat: Some(chat) });
     assert_eq!(e.loaf(&["agents"]).await.out, "fake  Fake\n  small  Small  effort: low\n");
-    let add = |id: &str, name: &str, talk, program: &str, args: &[&str], env: &[(&str, &str)]| Command::AddAgent { agent: AgentSetup { id: id.into(), name: name.into(), talk, program: program.into(), args: args.iter().map(|a| a.to_string()).collect(), env: Env(env.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()) } };
-    assert_eq!(e.does(&["agent", "add", "Open Code", "opencode", "acp", "--port", "1"]).await, add("open-code", "Open Code", Talk::Acp, "opencode", &["acp", "--port", "1"], &[]));
-    assert_eq!(e.does(&["agent", "add", "--talk", "claude", "--env", "KEY=a=b", "--change", "Fake", r"C:\made-up\fake.exe"]).await, add("fake", "Fake", Talk::Claude, r"C:\made-up\fake.exe", &[], &[("KEY", "a=b")]));
+    let add = |change, id: &str, name: &str, talk, program: &str, args: &[&str], env: &[(&str, &str)]| Command::AddAgent { change, agent: AgentSetup { id: id.into(), name: name.into(), talk, program: program.into(), args: args.iter().map(|a| a.to_string()).collect(), env: Env(env.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()) } };
+    assert_eq!(e.does(&["agent", "add", "Open Code", "opencode", "acp", "--port", "1"]).await, add(false, "open-code", "Open Code", Talk::Acp, "opencode", &["acp", "--port", "1"], &[]));
+    assert_eq!(e.does(&["agent", "add", "--talk", "claude", "--env", "KEY=a=b", "--change", "Fake", r"C:\made-up\fake.exe"]).await, add(true, "fake", "Fake", Talk::Claude, r"C:\made-up\fake.exe", &[], &[("KEY", "a=b")]));
     for wrong in [&["agent", "add", "Fake", "x"][..], &["agent", "add", "New"], &["agent", "add", "!", "x"], &["agent", "add", "--env", "KEY", "New", "x"]] { assert_eq!(e.loaf(wrong).await.code, 2, "{wrong:?}"); }
     assert_eq!(e.does(&["agent", "remove", "fake"]).await, Command::RemoveAgent { agent: "fake".into() });
     assert_eq!(e.does(&["trust", FOLDER]).await, Command::TrustFolder { folder: FOLDER.into() });
