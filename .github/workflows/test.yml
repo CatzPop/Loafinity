@@ -1,12 +1,12 @@
 name: Test
 
 # Started by hand: gh workflow run test.yml -f crates="loaf-core loaf-agent-acp" -f systems="linux mac"
-# The crash trial alone: gh workflow run test.yml -f crates="" -f trial=500 -f systems="linux mac"
+# The crash trial alone: gh workflow run test.yml -f crates=none -f trial=500 -f systems="linux mac"
 on:
   workflow_dispatch:
     inputs:
       crates:
-        description: Packages to test, with spaces between
+        description: Packages to test, with spaces between, or none
         default: loaf-core loaf-agent-claude loaf-agent-acp
       systems:
         description: Any of windows, mac, linux
@@ -31,7 +31,9 @@ jobs:
         env:
           SYSTEMS: ${{ inputs.systems }}
           RUNS: ${{ inputs.trial }}
+          CRATES: ${{ inputs.crates }}
         run: |
+          if [ "$CRATES" = none ] && [ "$RUNS" = 0 ]; then echo "nothing to test"; exit 1; fi
           list=$(jq -cn --arg s "$SYSTEMS" '
             {windows: "windows-latest", mac: "macos-latest", linux: "ubuntu-latest"} as $os
             | [$s | splits("[ ,]+") | select(. != "")] | unique
@@ -44,7 +46,7 @@ jobs:
 
   test:
     needs: systems
-    if: inputs.crates != ''
+    if: inputs.crates != 'none'
     strategy:
       fail-fast: false
       matrix:
@@ -113,7 +115,12 @@ jobs:
         run: |
           mkdir "$RUNNER_TEMP/runs"
           export TMPDIR="$RUNNER_TEMP/runs" TMP="$RUNNER_TEMP/runs" TEMP="$RUNNER_TEMP/runs"
-          target/debug/loaf-trial --from ${{ matrix.from }} --runs ${{ matrix.runs }} --jobs 8
+          target/debug/loaf-trial --from ${{ matrix.from }} --runs ${{ matrix.runs }} --jobs 8 --missing "missing-${{ matrix.from }}"
+      - uses: actions/upload-artifact@v5
+        if: ${{ !cancelled() }}
+        with:
+          name: missing-${{ matrix.system }}-${{ matrix.from }}
+          path: missing-${{ matrix.from }}
       # A failed run leaves its folder: made-up chats of the fake agent.
       - uses: actions/upload-artifact@v5
         if: failure()
@@ -121,3 +128,25 @@ jobs:
           name: failed-${{ matrix.system }}-${{ matrix.from }}
           path: ${{ runner.temp }}/runs
           include-hidden-files: true
+
+  # A big trial must have ended each program at each spot, all parts together.
+  trial-whole:
+    needs: [systems, trial]
+    if: ${{ !cancelled() && inputs.trial >= 500 }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.systems.outputs.list) }}
+    name: trial ${{ matrix.system }}, nothing left out
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@v6
+        with:
+          pattern: missing-${{ matrix.system }}-*
+          merge-multiple: true
+          path: parts
+      - run: |
+          [ "$(ls parts | wc -l)" = 4 ] || { echo "a part has no counts"; exit 1; }
+          never=$(cat parts/* | sort | uniq -c | awk '$1 == 4')
+          if [ -n "$never" ]; then echo "never came up:"; echo "$never"; exit 1; fi

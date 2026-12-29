@@ -33,7 +33,7 @@ impl Proc {
             if handle.is_null() { return None; }
             let mut p = Self { pid, handle, began: 0, frozen: false };
             // One that has ended stays in the lists of Windows as long as any program looks at it.
-            if WaitForSingleObject(handle, 0) != WAIT_TIMEOUT { return None; }
+            if !p.is_there() { return None; }
             let mut t = [FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 }; 4];
             let [began, ended, kernel, user] = &mut t;
             if GetProcessTimes(handle, began, ended, kernel, user) == 0 { return None; }
@@ -80,6 +80,7 @@ impl Proc {
         // It listens now, so it can't be another one.
         Self::open(pid, name, Millis::MAX)
     }
+    pub fn is_there(&self) -> bool { unsafe { WaitForSingleObject(self.handle, 0) == WAIT_TIMEOUT } }
     /// `false`: it had ended already.
     pub fn kill(&self) -> bool { unsafe { TerminateProcess(self.handle, 1) != 0 } }
     /// Until it is really gone, and holds no file any more.

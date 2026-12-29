@@ -129,7 +129,7 @@ impl World {
 
     fn logs(&self) -> Vec<PathBuf> { std::fs::read_dir(self.dir.path().join("data/runs")).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "log")).collect() }
     // The keeper and the agent of the newest run. Ids of runs count up with the time.
-    fn newest(&self) -> Option<PathBuf> { self.logs().into_iter().max() }
+    pub fn newest(&self) -> Option<PathBuf> { self.logs().into_iter().max() }
     pub fn keeper(&self) -> Option<Proc> { Proc::keeper(&self.newest()?) }
     pub fn agent_program(&self) -> Option<Proc> { agent_of(&self.newest()?) }
     /// Whether the newest agent had ended, as far as its keeper wrote.

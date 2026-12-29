@@ -165,17 +165,24 @@ fn one(programs: &Path, seed: u64) -> Result<Done> {
 
 fn now() -> Millis { SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as Millis) }
 
-/// Ends them. `held`: the frozen one, which can't be asked who it is. `false`: there was nothing
+/// The keeper or the agent that is to be ended. To find it takes long beside a message on its way.
+fn find(w: &World, victim: Victim) -> Option<Proc> {
+    use Victim::*;
+    match victim { Keeper | EngineAndKeeper => w.keeper(), Agent | EngineAndAgent => w.agent_program(), Engine | Loaf => None }
+}
+
+/// Ends them. `held`: the one it is about, if it was found before; a frozen one can't be asked who it is. Gives when that was. `None`: there was nothing
 /// to end any more.
-fn end(w: &mut World, victim: Victim, held: Option<&Proc>, d: &mut Done) -> Result<bool> {
+fn end(w: &mut World, victim: Victim, held: Option<&Proc>, d: &mut Done) -> Result<Option<Millis>> {
     use Victim::*;
     let keeper = matches!(victim, Keeper | EngineAndKeeper);
-    let found = match victim { Keeper | EngineAndKeeper => w.keeper(), Agent | EngineAndAgent => w.agent_program(), Engine | Loaf => None };
+    let found = if held.is_none() { find(w, victim) } else { None };
     let other = held.or(found.as_ref());
     // A keeper stays a while when its agent has ended. Ending it then costs no agent.
     let over = w.over();
+    let when = now();
     if matches!(victim, Engine | EngineAndKeeper | EngineAndAgent) { w.kill_engine()?; }
-    if matches!(victim, Engine) { return Ok(true); }
+    if matches!(victim, Engine) { return Ok(Some(when)); }
     let killed = other.is_some_and(Proc::kill);
     if killed && !over { d.kills += 1; d.keepers += usize::from(keeper); }
     if let Some(k) = other.filter(|_| keeper) {
@@ -188,7 +195,7 @@ fn end(w: &mut World, victim: Victim, held: Option<&Proc>, d: &mut Done) -> Resu
             std::thread::sleep(Duration::from_millis(5));
         }
     }
-    Ok(killed && !(keeper && over))
+    Ok((killed && !(keeper && over)).then_some(when))
 }
 
 fn play(w: &mut World, plan: Vec<Step>, d: &mut Done) -> Result<()> {
@@ -242,14 +249,19 @@ fn around(w: &mut World, s: &Step, n: usize, d: &mut Done) -> Result<bool> {
         }
         _ => [&["send", &chat, &s.text][..], how].concat(),
     };
+    let before = (w.newest(), find(w, s.victim));
     let mut child = w.spawn(&command)?;
     if s.aimed && s.spot == Spot::Sending {
         while child.try_wait()?.is_none() && !w.watcher_saw(&s.text) { std::thread::sleep(Duration::from_micros(200)); }
     }
     std::thread::sleep(s.wait);
-    let when = now();
-    let killed = if s.victim == Victim::Loaf { let there = child.try_wait()?.is_none(); child.kill()?; there } else { end(w, s.victim, None, d)? };
-    if killed && s.spot == Spot::Sending { d.sending.push((s.text.clone(), when)); }
+    let killed = if s.victim == Victim::Loaf { let there = child.try_wait()?.is_none().then(now); child.kill()?; there } else {
+        // Another agent may have begun since.
+        let same = before.1.as_ref().filter(|p| p.is_there() && w.newest() == before.0);
+        end(w, s.victim, same, d)?
+    };
+    if let Some(when) = killed.filter(|_| s.spot == Spot::Sending) { d.sending.push((s.text.clone(), when)); }
+    let killed = killed.is_some();
     w.start_engine()?;
     let Some(said) = World::said(child)? else {
         ensure!(killed && s.victim == Victim::Loaf, "loaf said nothing");
@@ -294,7 +306,7 @@ fn exactly(w: &mut World, s: &Step, n: usize, d: &mut Done) -> Result<bool> {
         _ => {}
     }
     let held = frozen.as_ref().filter(|_| matches!((s.spot, s.victim), (Spot::Saved, Victim::Keeper | Victim::EngineAndKeeper) | (Spot::Logged, Victim::Agent | Victim::EngineAndAgent)));
-    ensure!(end(w, s.victim, held, d)?, "there was nobody to end");
+    ensure!(end(w, s.victim, held, d)?.is_some(), "there was nobody to end");
     drop(frozen);
     w.start_engine()?;
     Ok(there)
