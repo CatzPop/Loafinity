@@ -524,6 +524,8 @@ async fn a_window_that_only_flashes_up_is_seen() { assert_ne!(windows_of("flash"
 const NONE: Vec<String> = vec![];
 
 /// Those that came up, also for a moment only, from before the engine starts until the agent, what it started and the keeper have ended.
+///
+/// Where Windows Terminal shows all consoles, one of an agent would come up there and not on our desktop. So the agent says itself that it has none.
 async fn windows_of(part: &str, script: bool) -> Vec<String> {
     let mut run = prepare(part);
     if script {
@@ -578,17 +580,16 @@ impl Desktop {
     }
 }
 
-thread_local! { static SHOWN: std::cell::RefCell<Vec<(usize, String)>> = const { std::cell::RefCell::new(vec![]) }; }
+thread_local! { static SHOWN: std::cell::RefCell<Vec<(usize, (u32, String))>> = const { std::cell::RefCell::new(vec![]) }; }
 
-/// What Windows itself sometimes puts on a new desktop: its sign for the language of the keyboard, without a size.
-const OF_WINDOWS: [&str; 2] = ["UAC_InputIndicatorOverlayWnd of", "UAC Input Indicator of"];
-/// For whoever reads why the test failed. Nothing is known of one that is gone already.
-fn about(w: HWND) -> String {
+/// The program it belongs to, and more for whoever reads why the test failed. Nothing is known of one that is gone already.
+fn about(w: HWND) -> (u32, String) {
     let (mut class, mut pid) = ([0; 100], 0);
     let n = unsafe { GetWindowThreadProcessId(w, &mut pid); GetClassNameW(w, class.as_mut_ptr(), 100) };
     let mut place = RECT { left: 0, top: 0, right: 0, bottom: 0 };
     unsafe { GetWindowRect(w, &mut place) };
-    format!("{} of process {pid}, visible {}, {} x {}", String::from_utf16_lossy(&class[..n as usize]), unsafe { IsWindowVisible(w) } != 0, place.right - place.left, place.bottom - place.top)
+    let text = format!("{} of process {pid}, visible {}, {} x {}", String::from_utf16_lossy(&class[..n as usize]), unsafe { IsWindowVisible(w) } != 0, place.right - place.left, place.bottom - place.top);
+    (pid, text)
 }
 
 /// Windows tells of every window in turn, also when it is gone again by then. One of our own at the beginning shows that it does, and one at the end that
@@ -615,7 +616,8 @@ fn watch(d: HDESK, ready: &std::sync::mpsc::Sender<()>, ended: &std::sync::mpsc:
         while ended.recv_timeout(Duration::from_millis(5)) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) { listen(); }
         let last = own();
         UnhookWinEvent(hook);
-        SHOWN.take().into_iter().filter(|s| s.0 != last).map(|s| s.1).filter(|s| !OF_WINDOWS.iter().any(|c| s.starts_with(c))).collect()
+        // Windows sometimes gives this program its sign for the language of the keyboard, because of our own windows here.
+        SHOWN.take().into_iter().filter(|s| s.0 != last).map(|s| s.1).filter(|s| s.0 != std::process::id()).map(|s| s.1).collect()
     }
 }
 
