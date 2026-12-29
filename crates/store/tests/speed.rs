@@ -1,4 +1,4 @@
-//! A search through 100,000 messages takes under 0.2 s.
+//! A search through 100,000 messages takes under 0.2 s of processor time, and never waits long.
 
 mod common;
 use common::*;
