@@ -72,7 +72,7 @@ async fn a_picture_goes_with_a_message() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_name_and_settings() {
     for talk in BOTH {
-        let w = World::new(talk, json!({ "every_ms": 5, "turns": [{ "when": "count", "do": [{ "count": { "to": 200 } }] }] }));
+        let w = World::new(talk, json!({ "turns": [{ "when": "count", "do": [{ "count": { "to": 20 } }, { "hang": "quiet" }] }] }));
         let chat = w.start("hello");
         w.at_rest(&chat);
         assert_eq!(w.loaf(&["rename", &chat, " The  shop "])["kind"], "ok");

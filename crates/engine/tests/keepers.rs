@@ -8,9 +8,6 @@ use std::{os::windows::io::FromRawHandle, time::Duration};
 use windows_sys::Win32::System::JobObjects::CreateJobObjectW;
 use world::*;
 
-/// Only a failure waits this long: a busy PC can be slow.
-const SOON: Duration = Duration::from_secs(60);
-
 async fn next<T: serde::de::DeserializeOwned>(r: &mut loaf_pipe::Reader) -> T { tokio::time::timeout(SOON, r.next()).await.expect("nothing comes").unwrap().expect("hung up") }
 
 /// An engine that connects, and from where on it wants to read.
@@ -207,14 +204,17 @@ async fn screens_do_not_wait_until_the_agents_are_looked_for() {
     let FromEngine::Hello { picture, .. } = next(&mut screen).await else { panic!("no hello") };
     let found_in = |agents: &[AgentLine]| agents.iter().find(|a| a.id.0 == "fake").unwrap().found;
     assert_eq!(found_in(&picture.agents), None, "it was looked for first");
-    // Who asks only once gets no wrong answer, unless it takes longer than ten seconds: then the answer comes first.
+    // Who asks only once gets no wrong answer. When it takes longer than ten seconds, as on a busy PC, the answer comes first and says so.
     let (mut found, mut answered) = (false, false);
     while !found || !answered {
         match next(&mut screen).await {
             FromEngine::Agent { agent } => if agent.id.0 == "fake" { assert_eq!(agent.found, Some(true)); found = true; },
             FromEngine::Answer { result, .. } => {
-                let Ok(Reply::Agents { agents }) = result else { panic!("{result:?}") };
-                assert!((found_in(&agents) == Some(true)) == found && (found || asked.elapsed() > Duration::from_secs(9)), "a wrong answer after {:?}", asked.elapsed());
+                match result {
+                    Ok(Reply::Agents { agents }) => assert!(found && found_in(&agents) == Some(true), "a wrong answer after {:?}", asked.elapsed()),
+                    Err(Problem::Failed { text }) => assert!(!found && text.contains("still being looked for") && asked.elapsed() > Duration::from_secs(9), "{text}, after {:?}", asked.elapsed()),
+                    other => panic!("{other:?}"),
+                }
                 answered = true;
             }
             _ => {}

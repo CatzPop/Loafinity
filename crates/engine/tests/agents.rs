@@ -172,7 +172,7 @@ async fn one_that_is_being_asked_when_the_engine_ends_is_ended_too() {
         let mut w = World::new(Talk::Acp, json!({}));
         // Reads all it is given, and says nothing before its end.
         let program = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32/sort.exe");
-        let (_r, mut to) = loaf_pipe::connect(w.pipe(), std::time::Duration::from_secs(20)).await.unwrap();
+        let (_r, mut to) = loaf_pipe::connect(w.pipe(), SOON).await.unwrap();
         to.send(&ToEngine::Hello { protocol: PROTOCOL, screen: "test".into(), have_pos: None, watch: vec![] }).await.unwrap();
         let agent = AgentSetup { id: "deaf".into(), name: "Deaf".into(), talk: Talk::Acp, program, args: vec![], env: Env::default() };
         to.send(&ToEngine::Do { id: CommandId::new(), command: Command::AddAgent { agent, change: false } }).await.unwrap();

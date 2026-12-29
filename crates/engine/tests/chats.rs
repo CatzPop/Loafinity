@@ -68,17 +68,24 @@ fn starts_streams_sends_stops_and_closes() {
 #[test]
 fn a_turn_goes_on_after_the_engine_was_ended_by_force() {
     for talk in BOTH {
+        let numbers = |from: u64, to: u64| (from..=to).map(|n| format!("{n}\n")).collect::<String>();
+        let mut steps = vec![json!({ "half_text": numbers(21, 30) }), json!({ "wait_for": "killed" }), json!({ "half_text": numbers(31, 60) }), json!({ "wait_for": "seen" }), json!({ "text": numbers(61, 400) })];
         // ACP has no ends of blocks, so there the numbers of two would stick together.
-        let per_block = if talk == Talk::Claude { 20 } else { 400 };
-        let mut w = World::new(talk, json!({ "every_ms": 10, "turns": [{ "when": "count", "do": [{ "count": { "to": 400, "per_block": per_block } }] }] }));
+        steps.insert(0, if talk == Talk::Claude { json!({ "text": numbers(1, 20) }) } else { json!({ "half_text": numbers(1, 20) }) });
+        let mut w = World::new(talk, json!({ "every_ms": 10, "turns": [{ "when": "count", "do": steps }] }));
         let chat = w.start("count for me");
         let mut watch = w.watch(&chat, &["--until-rest"]);
         // In the middle of a block: Claude's second one, and the only one of ACP.
         let mut live = String::new();
         let mut seen = watch.until(|m| { if let FromEngine::Live { live: Live::Text { piece, .. }, .. } = m { live += piece; } live.contains("30") });
         w.kill_engine();
+        let said = || std::fs::read_dir(w.runs()).unwrap().map(|f| std::fs::read(f.unwrap().path()).unwrap().len()).sum::<usize>();
+        let before = said();
+        w.go("killed");
+        wait_for("it goes on without an engine", || said() > before);
         w.start_engine();
-        assert_eq!(w.line(&chat).state, ChatState::Working, "the turn was over too early to prove anything");
+        assert_eq!(w.line(&chat).state, ChatState::Working);
+        w.go("seen");
         seen.extend(watch.all());
         let all = w.history(&chat);
         no_gaps(&all);
@@ -120,7 +127,7 @@ async fn the_same_command_twice_does_it_once() {
     let w = World::new(Talk::Acp, json!({}));
     let chat: loaf_core::ids::ChatId = w.start("hello").parse().unwrap();
     w.at_rest(&chat.to_string());
-    let (mut r, mut to) = loaf_pipe::connect(w.pipe(), std::time::Duration::from_secs(20)).await.unwrap();
+    let (mut r, mut to) = loaf_pipe::connect(w.pipe(), SOON).await.unwrap();
     to.send(&ToEngine::Hello { protocol: PROTOCOL, screen: "test".into(), have_pos: None, watch: vec![] }).await.unwrap();
     for command in [Command::Send { chat, text: "again".into(), attachments: vec![], when: When::Soon }, Command::Stop { chat }, Command::Close { chat }] {
         let id = loaf_core::ids::CommandId::new();
@@ -209,13 +216,14 @@ fn an_agent_that_cannot_be_read_holds_up_only_its_own_chats() {
 
 #[test]
 fn nothing_is_lost_while_the_history_cannot_be_saved() {
-    let w = World::new(Talk::Claude, json!({ "every_ms": 10, "turns": [{ "when": "count", "do": [{ "count": { "to": 200, "per_block": 5 } }] }] }));
+    let w = World::new(Talk::Claude, json!({ "every_ms": 10, "turns": [{ "when": "count", "do": [{ "count": { "to": 5 } }, { "wait_for": "locked" }, { "count": { "from": 6, "to": 200, "per_block": 5 } }] }] }));
     let chat = w.start("count for me");
     let mut watch = w.watch(&chat, &["--until-rest"]);
     let mut seen = watch.until(|m| matches!(m, FromEngine::Event { event: Event { body: EventBody::Text { .. }, .. } }));
     // Longer than the engine waits for a lock.
     let other = rusqlite::Connection::open(w.db()).unwrap();
     other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    w.go("locked");
     wait_for("the engine can't save", || w.log().contains("isn't saved yet"));
     other.execute_batch("ROLLBACK").unwrap();
     seen.extend(watch.all());

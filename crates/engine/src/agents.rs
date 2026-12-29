@@ -16,6 +16,8 @@ const GIVEN: &str = "given_agents";
 const REMOVED: &str = "removed_agents";
 /// So long after it read its `spec` a keeper may take until it listens.
 const LATE: Duration = Duration::from_secs(5);
+/// So long it is tried to end an agent that was asked. Shorter than all chats get to stop.
+const END_TRIES: Duration = Duration::from_secs(20);
 
 /// What a new agent said. `note`: what the user still has to do.
 pub(crate) struct Told { abilities: Abilities, note: Option<String> }
@@ -262,34 +264,35 @@ async fn end(folder: &Path, run: RunId) -> bool {
     let log = log_of(folder, run);
     // Without it a late keeper can't start any more.
     std::fs::remove_file(log.with_extension("spec")).ok();
-    let until = Instant::now() + LATE;
-    let keeper = loop {
+    let (late, give_up) = (Instant::now() + LATE, Instant::now() + END_TRIES);
+    let over = loop {
         // It listens before it makes its log, so one that has a log and doesn't listen is gone. In this order, as in `link`.
         let was_there = log.exists() || log.with_extension("failed").exists();
         match loaf_pipe::connect(&pipe_of(run), Duration::from_millis(200)).await {
             // Else it may have read its `spec` a moment ago.
-            Err(e) if e.kind() == io::ErrorKind::NotFound && !was_there && Instant::now() < until => sleep(Duration::from_millis(50)).await,
-            k => break k,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => if was_there || Instant::now() >= late { break true },
+            Ok((r, w)) => if timeout(give_up.saturating_duration_since(Instant::now()), tell_to_end(r, w)).await == Ok(true) { break true },
+            // It is there, and on a busy PC it may need a while to let the next one in.
+            Err(_) => {}
         }
-    };
-    let over = match keeper {
-        Err(e) => e.kind() == io::ErrorKind::NotFound,
-        Ok((mut r, mut w)) => {
-            for m in [ToKeeper::Hello { protocol: loaf_core::keeper::PROTOCOL }, ToKeeper::End { wait_ms: END_WITHIN_MS }, ToKeeper::ReadFrom { pos: 1 }] { w.send(&m).await.ok(); }
-            timeout(Duration::from_secs(20), async {
-                loop {
-                    match r.next::<FromKeeper>().await {
-                        Ok(Some(FromKeeper::Record { record: Record { what: Said::Ended { .. } | Said::CouldNotStart { .. }, .. } })) => return true,
-                        Ok(Some(_)) | Err(loaf_pipe::ReadError::NotUnderstood { .. }) => {}
-                        Ok(None) | Err(_) => return false,
-                    }
-                }
-            }).await.unwrap_or(false)
-        }
+        if Instant::now() >= give_up { break false }
+        sleep(Duration::from_millis(50)).await;
     };
     if !over { tracing::warn!(%run, "an agent that was asked what it can do may still run"); return false; }
     for f in [log.with_extension("failed"), log] { std::fs::remove_file(f).ok(); }
     true
+}
+
+/// `false`: the keeper hung up before its agent had ended.
+async fn tell_to_end(mut r: loaf_pipe::Reader, mut w: loaf_pipe::Writer) -> bool {
+    for m in [ToKeeper::Hello { protocol: loaf_core::keeper::PROTOCOL }, ToKeeper::End { wait_ms: END_WITHIN_MS }, ToKeeper::ReadFrom { pos: 1 }] { w.send(&m).await.ok(); }
+    loop {
+        match r.next::<FromKeeper>().await {
+            Ok(Some(FromKeeper::Record { record: Record { what: Said::Ended { .. } | Said::CouldNotStart { .. }, .. } })) => return true,
+            Ok(Some(_)) | Err(loaf_pipe::ReadError::NotUnderstood { .. }) => {}
+            Ok(None) | Err(_) => return false,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -313,6 +316,27 @@ mod tests {
             while !matches!(r.next::<ToKeeper>().await.unwrap().unwrap(), ToKeeper::End { .. }) {}
             w.send(&FromKeeper::Record { record: Record { pos: 1, at: 1, what: Said::Ended { code: Some(0), asked: true } } }).await.unwrap();
             // Until it was read.
+            while let Ok(Some(_)) = r.next::<ToKeeper>().await {}
+        });
+        assert!(end(dir.path(), run).await);
+        keeper.await.unwrap();
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    /// On a busy PC a keeper may need a while to let the next one in, or hang up on one that was slow to say hello.
+    #[tokio::test]
+    async fn an_agent_whose_keeper_is_slow_to_let_in_is_ended_too() {
+        let (dir, run) = (tempfile::tempdir().unwrap(), RunId::new());
+        let mut l = loaf_pipe::Listener::bind(&pipe_of(run)).unwrap();
+        std::fs::write(log_of(dir.path(), run), "").unwrap();
+        // This one has the only place, until the keeper looks.
+        let _other = loaf_pipe::connect(&pipe_of(run), Duration::ZERO).await.unwrap();
+        let keeper = tokio::spawn(async move {
+            sleep(Duration::from_secs(1)).await;
+            drop((l.accept().await.unwrap(), l.accept().await.unwrap()));
+            let (mut r, mut w) = timeout(Duration::from_secs(20), l.accept()).await.expect("it was given up").unwrap();
+            while !matches!(r.next::<ToKeeper>().await.unwrap().unwrap(), ToKeeper::End { .. }) {}
+            w.send(&FromKeeper::Record { record: Record { pos: 1, at: 1, what: Said::Ended { code: Some(0), asked: true } } }).await.unwrap();
             while let Ok(Some(_)) = r.next::<ToKeeper>().await {}
         });
         assert!(end(dir.path(), run).await);

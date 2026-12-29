@@ -169,7 +169,7 @@ async fn an_engine_that_cannot_stop_a_chat_stays_and_says_which() {
     // A keeper that lets the engine in and never says a word.
     let mut l = loaf_pipe::Listener::bind(&format!("loaf-keeper-{run}")).unwrap();
     w.start_engine();
-    let _deaf = tokio::time::timeout(Duration::from_secs(60), l.accept()).await.unwrap().unwrap();
+    let _deaf = tokio::time::timeout(SOON, l.accept()).await.unwrap().unwrap();
     let (mut s, mut other) = (Screen::new(&w, vec![]).await, Screen::new(&w, vec![]).await);
     let (all, start) = tokio::join!(s.ask(Command::Quit { stop_chats: true }), async {
         tokio::time::sleep(Duration::from_secs(1)).await;
@@ -191,7 +191,7 @@ async fn an_engine_that_cannot_stop_a_chat_stays_and_says_which() {
 
 /// A keeper played by the test, once the engine has found it. It has told these records.
 async fn keeper(l: &mut loaf_pipe::Listener, chat: ChatId, run: RunId, said: Vec<Said>) -> (loaf_pipe::Reader, loaf_pipe::Writer, u64) {
-    let (r, mut to) = tokio::time::timeout(Duration::from_secs(60), l.accept()).await.unwrap().unwrap();
+    let (r, mut to) = tokio::time::timeout(SOON, l.accept()).await.unwrap().unwrap();
     let last = said.len() as u64;
     to.send(&FromKeeper::Hello { protocol: keeper::PROTOCOL, run, chat, last, running: true }).await.unwrap();
     for (i, what) in said.into_iter().enumerate() { to.send(&FromKeeper::Record { record: Record { pos: i as u64 + 1, at: 1, what } }).await.unwrap(); }
@@ -199,7 +199,7 @@ async fn keeper(l: &mut loaf_pipe::Listener, chat: ChatId, run: RunId, said: Vec
 }
 /// Its agent ends as it was told, and it was told.
 async fn ends((r, to, last): &mut (loaf_pipe::Reader, loaf_pipe::Writer, u64)) {
-    while !matches!(tokio::time::timeout(Duration::from_secs(60), r.next::<ToKeeper>()).await.unwrap().unwrap().unwrap(), ToKeeper::End { .. }) {}
+    while !matches!(tokio::time::timeout(SOON, r.next::<ToKeeper>()).await.unwrap().unwrap().unwrap(), ToKeeper::End { .. }) {}
     to.send(&FromKeeper::Record { record: Record { pos: *last + 1, at: 1, what: Said::Ended { code: Some(0), asked: true } } }).await.unwrap();
 }
 
@@ -285,7 +285,10 @@ async fn what_is_asked_of_chats_that_are_being_stopped_is_done_with_their_end() 
 async fn an_agent_that_is_only_asked_what_it_can_do_is_stopped_with_the_chats() {
     // Also one whose keeper isn't even there yet.
     for at_once in [false, true] {
-        let mut w = World::new(Talk::Acp, json!({}));
+        let mut w = World::asleep(Talk::Acp, json!({}));
+        // Longer than an agent gets to tell what it can do. So an engine that doesn't stop it shows by what it says, not by a clock.
+        w.env.push(("LOAF_STOP_WITHIN".into(), "100".into()));
+        w.start_engine();
         let folder = w.dir.path().join("data/ask");
         let files = || std::fs::read_dir(&folder).into_iter().flatten().flatten().map(|f| f.path()).filter(|p| p.is_file() && p.extension().is_none_or(|e| e != "ini")).collect::<Vec<_>>();
         std::fs::create_dir_all(&folder).unwrap();
@@ -298,9 +301,7 @@ async fn an_agent_that_is_only_asked_what_it_can_do_is_stopped_with_the_chats() 
         let added = tokio::spawn(async move { s.ask(Command::AddAgent { agent, change: false }).await });
         if at_once { wait_for("it is being asked", || !files().is_empty()); }
         else { wait_for("it is asked", || files().iter().any(|l| std::fs::read_to_string(l).is_ok_and(|t| t.contains("initialize")))); }
-        let began = std::time::Instant::now();
         assert_eq!(other.ask(Command::Quit { stop_chats: true }).await, Ok(Reply::Ok), "{}", w.log());
-        assert!(began.elapsed() < Duration::from_secs(25), "it waited to the end");
         let added = added.await.unwrap();
         assert!(matches!(&added, Err(Problem::Failed { text }) if text.contains("being stopped")), "{added:?}");
         assert!(w.wait_engine());
@@ -353,7 +354,7 @@ async fn an_engine_that_cannot_run_waits_for_the_pipe_to_say_why() {
     tokio::time::sleep(Duration::from_millis(500)).await;
     drop(holds);
     // Not before it listens: `loaf` gives up after two seconds.
-    drop(loaf_pipe::connect(w.pipe(), Duration::from_secs(20)).await.unwrap());
+    drop(loaf_pipe::connect(w.pipe(), SOON).await.unwrap());
     assert!(w.loaf_says(&["list"]).contains("the engine can't run: "));
 }
 
@@ -392,9 +393,9 @@ async fn an_engine_that_cannot_run_says_why_until_one_can() {
     w.start_engine();
     // Everybody is told, not only the first.
     for _ in 0..2 {
-        let (mut r, mut say) = loaf_pipe::connect(w.pipe(), Duration::from_secs(20)).await.unwrap();
+        let (mut r, mut say) = loaf_pipe::connect(w.pipe(), SOON).await.unwrap();
         say.send(&ToEngine::Hello { protocol: PROTOCOL, screen: "test".into(), have_pos: None, watch: vec![] }).await.unwrap();
-        let said = tokio::time::timeout(Duration::from_secs(20), r.next::<FromEngine>()).await.unwrap().unwrap();
+        let said = tokio::time::timeout(SOON, r.next::<FromEngine>()).await.unwrap().unwrap();
         assert!(matches!(&said, Some(FromEngine::Bye { reason }) if reason.starts_with("the engine can't run: ") && reason.contains("history file")), "{said:?}");
     }
     let said = w.loaf_says(&["list"]);

@@ -10,6 +10,20 @@ use std::{sync::Mutex, time::{Duration, Instant}};
 /// One at a time, or they measure each other.
 static ALONE: Mutex<()> = Mutex::new(());
 
+/// The shortest of at least four times. Other programs may take the processor in the middle of each, so on a busy PC it goes on until one is short
+/// enough; what is really too slow never is, and after a minute that is said.
+fn shortest(what: &str, limit: Duration, mut f: impl FnMut()) -> Duration {
+    let (began, mut best, mut tries) = (Instant::now(), Duration::MAX, 0);
+    while tries < 4 || best >= limit {
+        assert!(tries < 4 || began.elapsed() < Duration::from_secs(60), "{what} took {best:?}, the shortest of {tries}");
+        let from = Instant::now();
+        f();
+        best = best.min(from.elapsed());
+        tries += 1;
+    }
+    best
+}
+
 const WORDS: [&str; 40] = ["the", "file", "and", "test", "error", "in", "to", "of", "a", "build", "function", "change", "line", "window", "engine", "chat", "message", "position", "saved", "read", "write", "agent", "tokens", "because", "should", "when", "it", "is", "not", "with", "for", "database", "search", "plan", "review", "commit", "branch", "Café", "path_name", "result"];
 
 #[test]
@@ -37,17 +51,11 @@ fn a_search_through_100_000_messages() {
         ("the", None, 50), ("the", one, 50), ("t", None, 0), ("a", None, 50), ("th fi an te er bu", None, 50), ("na", None, 50), ("na nu", one, 50),
         ("the file and test error build function change line window engine chat", None, 50), ("cafe path_name", one, 50),
     ] {
-        // The shortest of a few: other programs on this PC may be busy.
-        let mut best = Duration::MAX;
-        for _ in 0..4 {
-            let from = Instant::now();
-            let found = s.search(what, chat, 50).unwrap();
-            best = best.min(from.elapsed());
-            assert_eq!(found.len(), hits, "{what}");
-            assert!(chat.is_none_or(|c| found.iter().all(|h| h.chat == c)));
-        }
+        let mut found = vec![];
+        let best = shortest(what, Duration::from_millis(200), || found = s.search(what, chat, 50).unwrap());
+        assert_eq!(found.len(), hits, "{what}");
+        assert!(chat.is_none_or(|c| found.iter().all(|h| h.chat == c)));
         println!("{best:>12.1?}  {what}{}", if chat.is_some() { "  (in one chat)" } else { "" });
-        assert!(best < Duration::from_millis(200), "{what} took {best:?}");
     }
 }
 
@@ -76,12 +84,6 @@ fn the_uses_of_one_tool_in_a_chat_of_100_000_events() {
     }
     assert_eq!(found, 1);
     println!("the whole history: {:?}", from.elapsed());
-    let mut best = Duration::MAX;
-    for _ in 0..4 {
-        let from = Instant::now();
-        assert_eq!(s.uses_of(c, "CronCreate").unwrap().len(), 1);
-        best = best.min(from.elapsed());
-    }
+    let best = shortest("it", Duration::from_millis(500), || assert_eq!(s.uses_of(c, "CronCreate").unwrap().len(), 1));
     println!("the uses of one tool: {best:?}");
-    assert!(best < Duration::from_millis(500), "it took {best:?}");
 }

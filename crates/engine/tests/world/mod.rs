@@ -7,6 +7,8 @@ use std::{io::{BufRead, BufReader}, os::windows::{io::AsRawHandle, process::Comm
 use windows_sys::Win32::{Foundation::{CloseHandle, ERROR_PIPE_BUSY}, System::{Pipes::GetNamedPipeServerProcessId, Threading::{OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject}}};
 
 const NO_WINDOW: u32 = 0x0800_0000;
+/// For what comes at once on a quiet PC. Only a failure waits this long, and on a PC at 100% one start of a program can take half a minute.
+pub const SOON: Duration = Duration::from_secs(120);
 
 /// Built by `cargo test -p loaf-engine`; with `--test` cargo leaves them out, or as they were.
 pub fn program(name: &str) -> PathBuf {
@@ -115,7 +117,7 @@ impl World {
 
     fn program(&self, args: &[&str]) -> Program {
         let mut p = Program::new(program("loaf"));
-        p.args(["--json", "--wait", "30", "--pipe", &self.pipe]).args(args).stdin(Stdio::null()).stderr(Stdio::null()).creation_flags(NO_WINDOW);
+        p.args(["--json", "--wait", "120", "--pipe", &self.pipe]).args(args).stdin(Stdio::null()).stderr(Stdio::null()).creation_flags(NO_WINDOW);
         p
     }
     /// What `loaf` prints: one answer.
@@ -223,7 +225,7 @@ fn end_keeper(run: &str) -> bool {
 pub struct Screen { pub r: loaf_pipe::Reader, w: loaf_pipe::Writer, pub told: Vec<FromEngine> }
 impl Screen {
     pub async fn new(w: &World, watch: Vec<ChatId>) -> Self {
-        let (r, mut to) = loaf_pipe::connect(w.pipe(), Duration::from_secs(20)).await.unwrap();
+        let (r, mut to) = loaf_pipe::connect(w.pipe(), SOON).await.unwrap();
         to.send(&ToEngine::Hello { protocol: PROTOCOL, screen: "test".into(), have_pos: None, watch }).await.unwrap();
         Self { r, w: to, told: vec![] }
     }
@@ -231,7 +233,7 @@ impl Screen {
     pub async fn ask_as(&mut self, id: CommandId, command: Command) -> Result<Reply, Problem> {
         self.w.send(&ToEngine::Do { id, command }).await.unwrap();
         loop {
-            match tokio::time::timeout(Duration::from_secs(30), self.r.next()).await.expect("no answer").unwrap().expect("hung up") {
+            match tokio::time::timeout(SOON, self.r.next()).await.expect("no answer").unwrap().expect("hung up") {
                 FromEngine::Answer { id: of, result } if of == id => return result,
                 m => self.told.push(m),
             }

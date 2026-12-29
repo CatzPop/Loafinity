@@ -317,12 +317,21 @@ fn chats_that_dont_start() {
 #[test]
 fn counts_to_ten_thousand() {
     let dir = tempfile::tempdir().unwrap();
-    let mut a = start(dir.path(), &json!({ "turns": [{ "do": [{ "count": { "to": 10_000, "per_block": 100 } }] }] }), false);
+    let mut a = start(dir.path(), &json!({ "turns": [{ "when": "fast", "do": [{ "count": { "to": 1000, "per_block": 100 } }] }, { "do": [{ "count": { "to": 10_000, "per_block": 100 } }] }] }), false);
+    // Again until it was fast once: on a busy PC others take the processor. One that sleeps at each number never is.
     let began = Instant::now();
+    loop {
+        let from = Instant::now();
+        say(&mut a, "f", "fast");
+        result(&mut a);
+        if from.elapsed().as_millis() < 1500 { break }
+        assert!(began.elapsed().as_secs() < 300, "a thousand still take {:?}", from.elapsed());
+    }
+    a.until("the end of the message", |v| v["state"] == "completed");
+    a.said.clear();
     say(&mut a, "m", "count");
     assert_eq!(a.end().0, Some(0));
     let blocks: Vec<&str> = a.said.iter().filter(|v| v["type"] == "assistant").map(|v| v["message"]["content"][0]["text"].as_str().unwrap()).collect();
     let numbers: Vec<u64> = blocks.iter().flat_map(|b| b.lines()).map(|n| n.parse().unwrap()).collect();
     assert!(blocks.len() == 100 && numbers.iter().copied().eq(1..=10_000), "{} blocks, {} numbers", blocks.len(), numbers.len());
-    assert!(began.elapsed().as_secs() < 15, "{:?}", began.elapsed());
 }

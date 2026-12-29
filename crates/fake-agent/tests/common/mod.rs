@@ -5,7 +5,8 @@ use loaf_fake_agent::tally::{self, Got};
 use serde_json::{Value, json};
 use std::{io::{BufRead, BufReader, Read, Write}, path::{Path, PathBuf}, process::{Child, ChildStdin, Command, Stdio}, sync::mpsc::{Receiver, channel}, time::Duration};
 
-const LONG: Duration = Duration::from_secs(20);
+/// Only a failure waits this long: a busy PC can be slow.
+const LONG: Duration = Duration::from_secs(120);
 
 /// No window of its own; only Windows would open one.
 fn no_window(c: &mut Command) -> &mut Command {

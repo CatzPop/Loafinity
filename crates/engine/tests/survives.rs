@@ -13,9 +13,10 @@ const BOTH: [Talk; 2] = [Talk::Claude, Talk::Acp];
 /// Risk 1 of `docs/design.md`.
 fn a_hundred_kills(talk: Talk) {
     // The pause is in the middle of each block, so most kills are too. (`every_ms` would do the same in three minutes: Windows waits 16 ms at least.)
+    // Every fifth block waits there for the next kill. So it isn't done before the last one, however slow the engines are.
     // A tool behind each: only that ends a block of text in ACP.
     let numbers = |from: u64| (from..from + 10).map(|n| format!("{n}\n")).collect::<String>();
-    let steps: Vec<_> = (0..500).flat_map(|n| [json!({ "half_text": numbers(n * 20 + 1) }), json!({ "wait_ms": 80 }), json!({ "text": numbers(n * 20 + 11) }), json!({ "tool": { "name": "Bash", "input": { "command": "echo hi" }, "output": "hi" } })]).collect();
+    let steps: Vec<_> = (0..500).flat_map(|n| [json!({ "half_text": numbers(n * 20 + 1) }), if n % 5 == 4 { json!({ "wait_for": format!("kill-{}", n / 5) }) } else { json!({ "wait_ms": 80 }) }, json!({ "text": numbers(n * 20 + 11) }), json!({ "tool": { "name": "Bash", "input": { "command": "echo hi" }, "output": "hi" } })]).collect();
     let mut w = World::new(talk, json!({ "turns": [{ "when": "count", "do": steps }] }));
     let chat = w.start("count for me");
     let mut saved = 0_u64;
@@ -25,6 +26,7 @@ fn a_hundred_kills(talk: Talk) {
         // On a busy PC no engine may have lived long enough to save anything, so this one may.
         if n % 10 == 9 { wait_for("something is saved between the kills", || w.last_seq(&chat) > saved); }
         w.kill_engine();
+        w.go(&format!("kill-{n}"));
         if n % 10 == 9 {
             let all = w.store().history(chat.parse().unwrap(), None, 100_000).unwrap().0;
             saved = all.last().unwrap().seq;
@@ -125,7 +127,7 @@ async fn a_screen_that_does_not_read_holds_up_nobody() {
     assert!(text(&w.at_rest(&chat)).ends_with("60000"));
     // It was hung up on, and not everything kept for it.
     let mut n = 0;
-    while let Ok(Some(_)) = tokio::time::timeout(Duration::from_secs(20), deaf.r.next::<FromEngine>()).await.expect("still connected") { n += 1; }
+    while let Ok(Some(_)) = tokio::time::timeout(SOON, deaf.r.next::<FromEngine>()).await.expect("still connected") { n += 1; }
     assert!(n < 30_000, "{n}");
     for c in [&chat, &other] { w.loaf(&["close", c]); }
 }
@@ -136,7 +138,7 @@ fn loaf_finds_the_engine_without_being_told_where() {
     let user = format!("Zoë O'Till-{}", std::process::id());
     let run = |p: std::path::PathBuf| { let mut p = Program::new(p); p.env("USERNAME", &user).env_remove("LOAF_PIPE").stdin(Stdio::null()).stderr(Stdio::null()).creation_flags(0x0800_0000); p };
     let mut engine = run(env!("CARGO_BIN_EXE_loaf-engine").into()).env("LOAF_DATA", dir.path()).env("LOAF_KEEPER", program("loaf-keeper")).stdout(Stdio::null()).spawn().unwrap();
-    let out = run(program("loaf")).args(["--json", "--wait", "20", "list"]).output().unwrap();
+    let out = run(program("loaf")).args(["--json", "--wait", "120", "list"]).output().unwrap();
     engine.kill().unwrap();
     engine.wait().unwrap();
     assert_eq!(serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap(), json!({ "kind": "chats", "chats": [] }));

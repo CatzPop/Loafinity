@@ -3,7 +3,8 @@
 use loaf_core::{command::*, ids::*};
 use std::{os::windows::process::CommandExt, path::Path, process::{Child, Command as Program, Stdio}, time::Duration};
 
-const SOON: Duration = Duration::from_secs(20);
+/// Only a failure waits this long: a busy PC can be slow.
+const SOON: Duration = Duration::from_secs(120);
 
 struct Engine(Child);
 impl Drop for Engine { fn drop(&mut self) { self.0.kill().ok(); self.0.wait().ok(); } }
