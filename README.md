@@ -2,8 +2,8 @@
 
 One app for any AI coding agent, written in Rust.
 
-**Early work: there is nothing to use yet.** The engine that runs the chats is being built first. There is no window so far. It runs on
-Windows only for now; Mac and Linux are planned.
+**Early work: there is nothing to use yet.** The engine that runs the chats is being built first. There is no window so far. It is
+tested on Windows, Mac and Linux.
 
 ## The idea
 
