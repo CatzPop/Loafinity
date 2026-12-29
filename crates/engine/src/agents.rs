@@ -131,8 +131,7 @@ impl Heart {
         let told = told.map_err(|why| Problem::Failed { text: format!("the agent wasn't saved: {why}") }).and_then(|t| if self.may_save(&setup, change)? || !was { Ok(t) } else { Err(failed("the agent was removed meanwhile")) });
         let Told { abilities, note } = match told { Ok(t) => t, Err(e) => return self.finish(id, Err(e)) };
         let abilities = match self.store.agent(&setup.id) {
-            // Without a sign-in it tells little, and what is known of the same program stays true.
-            Ok(Some(a)) if note.is_some() && same_program(&a.setup, &setup) => Abilities { version: abilities.version.or(a.abilities.version), ..a.abilities },
+            Ok(Some(a)) if note.is_some() && same_program(&a.setup, &setup) => without_sign_in(abilities, a.abilities),
             Ok(Some(a)) if a.setup == setup => abilities.after(&a.abilities),
             _ => abilities,
         };
@@ -180,8 +179,17 @@ impl Heart {
     }
 }
 
-/// Not one that downloads the agent: which one, its arguments say.
-fn same_program(a: &AgentSetup, b: &AgentSetup) -> bool { a == b || a.talk == b.talk && a.program == b.program && !a.may_download() }
+/// With its arguments: of `npx` or `node` those say which agent it is.
+fn same_program(a: &AgentSetup, b: &AgentSetup) -> bool { a.talk == b.talk && a.program == b.program && a.args == b.args }
+
+/// What an agent tells before the user has signed in, with what only an open chat shows as it was known before.
+fn without_sign_in(new: Abilities, old: Abilities) -> Abilities {
+    if new == Abilities::default() { return old; }
+    Abilities {
+        models: if new.models.is_empty() { old.models } else { new.models }, permissions: if new.permissions.is_empty() { old.permissions } else { new.permissions },
+        in_plan: if new.in_plan.is_empty() { old.in_plan } else { new.in_plan }, by_key: new.by_key.or(old.by_key), version: new.version.or(old.version), ..new
+    }
+}
 
 fn too_late(setup: &AgentSetup) -> String {
     let (within, program) = (setup.tells_within().as_secs(), setup.program.display());
@@ -353,8 +361,9 @@ mod tests {
     #[test]
     fn what_is_known_of_a_program_is_not_told_of_another() {
         let more = |program: &str| AgentSetup { args: vec!["more".into()], ..setup(program) };
-        assert!(same_program(&setup("x"), &more("x")) && same_program(&setup("npx"), &setup("npx")));
-        assert!(!same_program(&setup("x"), &setup("y")) && !same_program(&setup("npx"), &more("npx")));
+        let key = AgentSetup { env: Env([("KEY".to_string(), "made-up".to_string())].into()), ..more("node") };
+        assert!(same_program(&more("node"), &key));
+        assert!(!same_program(&setup("x"), &setup("y")) && !same_program(&setup("node"), &more("node")));
         assert!(!same_program(&setup("x"), &AgentSetup { talk: Talk::Claude, ..setup("x") }));
     }
 

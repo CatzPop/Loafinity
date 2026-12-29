@@ -96,6 +96,9 @@ fn a_changed_one_that_wants_a_sign_in_keeps_what_is_known_of_it() {
     add(&w, "Mine", "acp", &[]);
     w.script(json!({ "signed_out": true, "version": "7.8.9" }));
     assert!(add(&w, "Mine", "acp", &["--change", "--env", "A=b"])["note"].is_string());
+    // One of which nothing was known: what it tells without a sign-in counts.
+    assert!(add(&w, "Fake", "acp", &["--change"])["note"].is_string());
+    assert!(agents(&w).into_iter().find(|a| a.id.0 == "fake").unwrap().abilities.resume);
     assert_eq!((models(), agents(&w).into_iter().find(|a| a.id.0 == "mine").unwrap().abilities.version.as_deref()), (2, Some("7.8.9")));
 }
 

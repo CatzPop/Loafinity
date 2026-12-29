@@ -172,12 +172,8 @@ impl Run {
         Self { shown: self.shown.max(saved), undelivered: self.undelivered, orders: self.orders.into_iter().map(|(c, o, _)| (c, o, None)).collect(), closing: self.closing, deleting: self.deleting, restarting: self.restarting, had: self.had, answering: self.answering, answered: self.answered, resuming: self.resuming, unanswered: self.unanswered, fewer_unanswered: self.fewer_unanswered, given_up: self.given_up, resting: self.resting, quitting: self.quitting, told_to_end: self.told_to_end, ..new }
     }
 
-    /// Whether the agent is still started like this one was. What `new_run` adds doesn't count.
-    pub fn is_of(&self, s: &AgentSetup) -> bool {
-        let a = &self.spec.agent;
-        let own = a.env.0.iter().filter(|(k, _)| s.env.0.contains_key(*k) || !k.eq_ignore_ascii_case(CLAUDE_FOLDER));
-        self.talk == s.talk && a.program == s.program && a.args == s.args && own.eq(&s.env.0)
-    }
+    /// Whether the agent is still started like this one was.
+    pub fn is_of(&self, s: &AgentSetup) -> bool { self.talk == s.talk && started_as(&self.spec.agent, s, env::var(CLAUDE_FOLDER).ok().as_deref()) }
 
     /// The plug-in isn't yet where the screens are, so what is being written now isn't known.
     pub fn behind(&self) -> bool { self.at < self.shown }
@@ -823,6 +819,12 @@ pub(crate) fn trusted(store: &Store, folder: &Path) -> Result<(), Problem> {
     if store.project_of(folder)?.is_some_and(|p| p.trusted) { Ok(()) } else { Err(Problem::NotTrusted { folder: folder.into() }) }
 }
 
+/// `folder`: the engine's own `CLAUDE_CONFIG_DIR`, which `new_run` adds. Another one is the user's, and another account.
+fn started_as(a: &Launch, s: &AgentSetup, folder: Option<&str>) -> bool {
+    let own = a.env.0.iter().filter(|(k, v)| s.env.0.contains_key(*k) || !k.eq_ignore_ascii_case(CLAUDE_FOLDER) || folder != Some(v.as_str()));
+    a.program == s.program && a.args == s.args && own.eq(&s.env.0)
+}
+
 /// A run that isn't saved yet, and not started. `logs`: their folder.
 pub(crate) fn new_run(store: &Store, logs: &Path, keeper: &Result<Program, String>, w: Want) -> Result<Run, Problem> {
     let setup = store.agent(&w.agent)?.ok_or_else(|| Problem::NotThere { what: "agent".into() })?.setup;
@@ -872,6 +874,19 @@ pub(crate) fn busy(s: &Status) -> bool { s.in_turn() || s.open_asks().next().is_
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_run_of_another_account_is_not_of_the_agent_as_it_is_now() {
+        let env = |all: &[(&str, &str)]| Env(all.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect());
+        let run = |all: &[(&str, &str)]| Launch { program: "claude".into(), args: vec![], env: env(all), cwd: "C:/work".into() };
+        let now = |all: &[(&str, &str)]| AgentSetup { id: "x".into(), name: "X".into(), talk: Talk::Claude, program: "claude".into(), args: vec![], env: env(all) };
+        let (a, b) = ([(CLAUDE_FOLDER, "C:/a")], [(CLAUDE_FOLDER, "C:/b")]);
+        // The engine put it there.
+        assert!(started_as(&run(&a), &now(&[]), Some("C:/a")) && started_as(&run(&a), &now(&a), None));
+        // The user did.
+        assert!(!started_as(&run(&a), &now(&[]), None) && !started_as(&run(&a), &now(&[]), Some("C:/b")) && !started_as(&run(&a), &now(&b), None));
+        assert!(!started_as(&run(&[]), &now(&[("KEY", "made-up")]), None));
+    }
 
     /// The engine was to quit with all chats, and stays. Only an agent whose keeper was told to end it can't be used any more.
     #[test]
