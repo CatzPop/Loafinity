@@ -369,18 +369,6 @@ fn grok_goes_on_by_itself_after_work_in_the_background() {
     assert_eq!(states(&c.say(works_on(json!(m)))), ["turn_ended:stopped", "turn_started", "taken_up"]);
 }
 
-/// Its word for the end of a turn has another name for it than its word for the beginning.
-#[test]
-fn a_late_end_of_one_own_turn_does_not_end_the_next() {
-    let mut c = grok(spec(), grok_modes("default"));
-    c.say(works_on(json!("remote-turn-1")));
-    assert_eq!(states(&c.say(works_on(Value::Null))), ["turn_ended:finished"]);
-    assert_eq!(states(&c.say(works_on(json!("remote-turn-2")))), ["turn_started"]);
-    let end = |id: &str| note("session_notification", json!({ "sessionUpdate": "turn_completed", "prompt_id": id, "stop_reason": "end_turn", "usage": { "inputTokens": 7, "outputTokens": 2 } }));
-    assert_eq!(states(&c.say(end("task-completed-w1"))), ["tokens_used"]);
-    assert_eq!(states(&c.say(end("task-completed-w2"))), ["tokens_used", "turn_ended:finished"]);
-}
-
 #[test]
 fn a_message_that_goes_again_begins_its_turn_when_grok_says_so() {
     let mut c = grok(spec(), grok_modes("default"));

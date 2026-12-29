@@ -25,6 +25,8 @@
 //!
 //! Never seen live: Grok's finished plan and the forms of its MCP servers (`grok`; shapes and words are from its public source, commit 2bdd1d6),
 //! how Grok takes our offer to answer forms (`elicitation`), a refused "send now", and a stop during a turn Grok began by itself.
+//! Four such turns were seen: each got one `turn_completed`, before `queue/changed` said that nothing runs. Were one to come only after the next had
+//! begun, it would end that one too early: its name (`task-completed-…`) isn't that of the turn (`remote-turn-…`).
 //!
 //! **Version 2 of ACP** (a preview, looked at on 2026-12-26) has the message key we miss: `session/prompt` takes an `idempotencyKey`, and
 //! an agent that knows it doesn't run the message again. Our message id belongs in it, in `Acp::prompt`, the one place that writes a prompt.

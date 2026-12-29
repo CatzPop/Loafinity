@@ -29,13 +29,13 @@ impl std::fmt::Display for Unfit { fn fmt(&self, f: &mut std::fmt::Formatter<'_>
 impl std::error::Error for Unfit {}
 fn fits(yes: bool, no: &str) -> Result<()> { if yes { Ok(()) } else { Err(Unfit(no.into()).into()) } }
 
-struct Check<'a> { c: &'a mut Client, json: bool, steps: Vec<Value>, chat: Option<ChatId>, seen: Vec<EventBody>, last: u64, live: bool }
+struct Check<'a> { c: &'a mut Client, json: bool, steps: Vec<Value>, chat: Option<ChatId>, seen: Vec<EventBody>, last: u64, live: bool, lost: bool }
 
 pub async fn run(c: &mut Client, o: Options) -> Result<()> {
     // One per agent, so that two checks at once don't take each other's file for their own. Only this one is trusted without asking.
     let own = o.folder.is_none();
     let folder = match o.folder { Some(f) => find::absolute(&f)?, None => dirs::cache_dir().ok_or_else(|| anyhow!("the system names no folder for this; name one with --folder"))?.join("Loafinity").join("check").join(format!("for-{}", o.agent)) };
-    let mut k = Check { c, json: o.json, steps: vec![], chat: None, seen: vec![], last: 0, live: false };
+    let mut k = Check { c, json: o.json, steps: vec![], chat: None, seen: vec![], last: 0, live: false, lost: false };
     let done = k.all(&o.agent, folder, own, o.model, o.effort).await;
     let works = done.is_ok();
     if let Err(e) = &done { k.step(false, &format!("{e:#}"))?; }
@@ -70,9 +70,10 @@ impl Check<'_> {
         }
         let (model, effort) = (model.or(usual.map(|u| u.0.into())), effort.or(usual.map(|u| u.1.into())));
 
-        std::fs::create_dir_all(&folder)?;
         let file = folder.join(FILE);
-        if file.exists() { std::fs::remove_file(&file)?; }
+        if own { std::fs::create_dir_all(&folder)?; if file.exists() { std::fs::remove_file(&file)?; } }
+        // A folder the user named: nothing in it is ours.
+        ensure!(!file.exists(), "there is a {} already; delete it or name another folder", file.display());
         if own { self.c.ask(Command::TrustFolder { folder: folder.clone() }).await?; }
         let text = format!("Run exactly this one shell command and nothing else: echo {WORD} > {FILE}\nThen say in one short sentence that it is done.");
         let Reply::Started { chat, .. } = self.c.ask(Command::Start { agent: agent.clone(), folder, text: Some(text), attachments: vec![], model, effort, permissions: Permissions::AskFirst, folders: vec![] }).await? else { bail!("the engine gave a strange answer") };
@@ -88,8 +89,8 @@ impl Check<'_> {
         let end = self.turn(chat, 0).await?;
         fits(end == TurnEnd::Finished, &format!("the turn didn't end well: {end:?}"))?;
         fits(self.seen.iter().any(|e| matches!(e, EventBody::ToolEnded { ok: true, .. })), "the command didn't run")?;
-        fits(self.live && self.seen.iter().any(|e| matches!(e, EventBody::Text { .. })), "its answer didn't come while it was written")?;
-        self.step(true, "the command runs after a yes, and the answer comes while it is written")?;
+        fits((self.live || self.lost) && self.seen.iter().any(|e| matches!(e, EventBody::Text { .. })), "its answer didn't come while it was written")?;
+        self.step(true, if self.live { "the command runs after a yes, and the answer comes while it is written" } else { "the command runs after a yes; whether the answer comes while it is written wasn't seen: the engine was away" })?;
         fits(self.seen.iter().any(|e| matches!(e, EventBody::TokensUsed { tokens } if tokens.input.is_some_and(|n| n > 0))), "it doesn't tell how many tokens it used")?;
         self.step(true, "it tells how many tokens it used")?;
 
@@ -137,7 +138,7 @@ impl Check<'_> {
                     // The time without an engine doesn't count, and what was written meanwhile comes only as finished text.
                     let lost = Instant::now();
                     self.c.again().await?;
-                    (end, self.live) = (end + lost.elapsed(), true);
+                    (end, self.lost) = (end + lost.elapsed(), true);
                 }
                 Some(FromEngine::Event { event }) if Some(event.chat) == self.chat && event.seq > self.last => { (self.last, self.c.have_pos) = (event.seq, Some(event.pos)); self.seen.push(event.body); }
                 Some(FromEngine::Live { chat, live: Live::Text { .. } }) if Some(chat) == self.chat => self.live = true,
@@ -153,8 +154,8 @@ impl Check<'_> {
         loop {
             let open = |seen: &[EventBody], answered: &BTreeSet<AskId>| seen.iter().find_map(|e| match e { EventBody::Asked { ask } if !answered.contains(&ask.id) => Some(ask.clone()), _ => None });
             if let Some(ask) = open(&self.seen[from..], &answered) {
-                let AskWhat::Approval { options, .. } = &ask.what else { bail!("it asks something it wasn't told to ask: {}", ask.title) };
-                ensure!(is_ours(&ask.details), "it wants to do something it wasn't told to do: {}", ask.title);
+                let AskWhat::Approval { options, .. } = &ask.what else { return Err(Unfit(format!("it asks something it wasn't told to ask: {}", ask.title)).into()) };
+                fits(is_ours(&ask.details), &format!("it wants to do something it wasn't told to do: {}", ask.title))?;
                 let yes = options.iter().find(|o| o.what == ChoiceKind::AllowOnce).ok_or_else(|| Unfit("it offers no simple yes".into()))?;
                 self.c.ask(Command::Answer { chat, ask: ask.id.clone(), answer: Answer::Choice { id: yes.id.clone(), reason: None } }).await?;
                 answered.insert(ask.id);

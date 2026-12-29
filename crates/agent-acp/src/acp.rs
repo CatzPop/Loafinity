@@ -56,8 +56,6 @@ pub struct Acp {
     over: BTreeSet<String>,
     /// What it named last as the turn it works on.
     runs: Option<String>,
-    /// Own turns that were over before Grok said how they ended. That word is still to come, under a name we can't tell from the next one's.
-    unsaid: u32,
     background: BTreeMap<String, Work>,
     /// How the last turn ended, and what it was told to wait for.
     turn_end: Option<TurnEnd>,
@@ -78,7 +76,7 @@ impl Acp {
             spec, init: Value::Null, is_grok: false, models: Value::Null, config: Config::default(), abilities: Abilities::default(), session: None, waiting: BTreeMap::new(),
             setup: VecDeque::new(), ready: false, replaying: false, prompts: VecDeque::new(), dropped: BTreeMap::new(), in_turn: false, stopping: false, block: None, blocks: 0,
             tools: BTreeMap::new(), ended: BTreeSet::new(), asks: BTreeMap::new(), used: BTreeSet::new(), context: None, told: Default::default(), last_error: None,
-            own_turn: false, over: BTreeSet::new(), runs: None, unsaid: 0, background: BTreeMap::new(), turn_end: None, waits: None, limits_asked: 0, limits: vec![],
+            own_turn: false, over: BTreeSet::new(), runs: None, background: BTreeMap::new(), turn_end: None, waits: None, limits_asked: 0, limits: vec![],
         }
     }
 
@@ -494,13 +492,10 @@ impl Acp {
                 let update = p["update"]["sessionUpdate"].as_str().unwrap_or_default();
                 // It has a line of its own, and says when a message's turn has come.
                 if method == "_x.ai/queue/changed" { self.works_on(p, out); }
-                if update == "turn_completed" && !self.replaying && self.is_ours(p) && !p["update"]["prompt_id"].as_str().is_some_and(|id| self.over.contains(id) || self.is_waiting(id)) {
-                    self.over.extend(p["update"]["prompt_id"].as_str().map(Into::into));
-                    let late = self.unsaid > 0;
-                    self.unsaid -= u32::from(late);
-                    if self.own_turn && !late { self.close_block(out); }
-                    if self.own_turn { self.tell_tokens(&p["update"], out); }
-                    if !late { self.own_turn_over(match p["update"]["stop_reason"].as_str() { Some("end_turn") | None => TurnEnd::Finished, Some("cancelled") => TurnEnd::Stopped, Some(o) => TurnEnd::Failed { reason: format!("The agent ended the turn: {o}"), why: FailWhy::Other } }, out); }
+                if update == "turn_completed" && self.own_turn && self.is_ours(p) && !p["update"]["prompt_id"].as_str().is_some_and(|id| self.over.contains(id) || self.is_waiting(id)) {
+                    self.close_block(out);
+                    self.tell_tokens(&p["update"], out);
+                    self.own_turn_over(match p["update"]["stop_reason"].as_str() { Some("end_turn") | None => TurnEnd::Finished, Some("cancelled") => TurnEnd::Stopped, Some(o) => TurnEnd::Failed { reason: format!("The agent ended the turn: {o}"), why: FailWhy::Other } }, out);
                 }
                 if !self.replaying && self.is_ours(p) && let Some((id, work)) = grok::background(&p["update"]) {
                     match work { Some((what, helper)) => { self.background.insert(id, Work { what, helper }); } None => { self.background.remove(&id); } }
@@ -525,13 +520,12 @@ impl Acp {
         let message: Option<MessageId> = running.and_then(|s| s.parse().ok());
         // First, because one that goes again was over before.
         if message.is_some() && self.prompts.front().is_some_and(|f| f.message == message) {
-            self.unsaid += u32::from(self.own_turn);
             self.own_turn_over(TurnEnd::Stopped, out);
             return self.begin(out);
         }
         if running.is_some_and(|r| self.over.contains(r)) { return; }
         if !self.is_ours(p) || !self.ready || self.replaying { return; }
-        if running.is_none() { self.unsaid += u32::from(self.own_turn); return self.own_turn_over(TurnEnd::Finished, out); }
+        if running.is_none() { return self.own_turn_over(TurnEnd::Finished, out); }
         if self.in_turn || running.is_some_and(|r| self.is_waiting(r)) { return; }
         self.turn_starts(out);
         self.runs = running.map(Into::into);
@@ -592,7 +586,6 @@ impl Acp {
         if self.in_turn { out.push(Out::Event(EventBody::TurnEnded { end: TurnEnd::CutOff, need: None })); }
         if !self.ready && let Some(e) = self.last_error.take() { out.push(notice(NoticeLevel::Error, e)); }
         (self.in_turn, self.stopping, self.ready, self.own_turn, self.waits, self.turn_end) = (false, false, false, false, None, None);
-        self.unsaid = 0;
         self.background.clear();
         self.prompts.clear();
         self.tell_ready(out);
