@@ -114,6 +114,25 @@ mod tests {
         assert_eq!(jobs.over(&agent), Some(0));
     }
 
+    /// A program can be stopped for a while, by a person or a debugger. It hasn't ended then, or the chat would be cut off.
+    #[test]
+    fn an_agent_that_is_stopped_has_not_ended() {
+        let jobs = Jobs::new(RunId::new(), None).unwrap();
+        let (agent, (mut to, _out, _err)) = start(&jobs, "read x; exit 7");
+        thread::scope(|s| {
+            let waits = s.spawn(|| agent.wait());
+            thread::sleep(Duration::from_millis(200));
+            let send = |signal| ok(unsafe { libc::kill(agent.pid.cast_signed(), signal) }).unwrap();
+            send(libc::SIGSTOP);
+            thread::sleep(Duration::from_millis(500));
+            let over = waits.is_finished();
+            send(libc::SIGCONT);
+            to.write_all(b"go\n").unwrap();
+            assert!(!over, "it was taken for ended");
+        });
+        assert_eq!(jobs.over(&agent), Some(7));
+    }
+
     #[test]
     fn says_how_it_ended() {
         let jobs = Jobs::new(RunId::new(), None).unwrap();

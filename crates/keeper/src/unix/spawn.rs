@@ -18,8 +18,9 @@ impl Agent {
     pub fn kill(&self) { unsafe { libc::kill(self.pid.cast_signed(), libc::SIGKILL) }; }
     /// Until it has ended. It stays in the system's list, so nobody else gets its number before `code`.
     pub fn wait(&self) {
-        let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::uninit();
-        while unsafe { libc::waitid(libc::P_PID, self.pid, info.as_mut_ptr(), libc::WEXITED | libc::WNOWAIT) } != 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {}
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let r = unsafe { libc::waitid(libc::P_PID, self.pid, &mut info, libc::WEXITED | libc::WNOWAIT) };
+        eprintln!("PROBE waitid gave {r}, {}, signo {} code {} status {}", io::Error::last_os_error(), info.si_signo, info.si_code, unsafe { info.si_status() });
     }
     /// Only after its end, and after that its number can be a stranger's. Ended by a signal: 128 and the signal, as a shell says it.
     pub fn code(&self) -> Option<i32> {
