@@ -171,7 +171,7 @@ impl Acp {
             images: can["promptCapabilities"]["image"] == true,
             send_now: self.is_grok, ask_limits: self.is_grok, ..Abilities::default()
         };
-        if self.is_grok { grok::enrich(&mut a.models, &self.models); }
+        if self.is_grok { grok::enrich(&mut a, &self.models); }
         if a != self.abilities { self.abilities = a.clone(); out.push(Out::Abilities(Box::new(a))); }
     }
 

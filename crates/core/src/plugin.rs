@@ -128,9 +128,17 @@ pub struct Abilities {
     #[serde(default)] pub tells_background: bool,
     /// It is paid per use with an API key, so every model costs extra. `None`: it hasn't told, or never does.
     #[serde(default)] pub by_key: Option<bool>,
+    /// How the names of the models begin that are in the user's plan, where any other model is paid on top of it. Empty: it has no such rule.
+    #[serde(default)] pub in_plan: Vec<String>,
 }
 
 impl Abilities {
+    /// Whether a model is paid on top of the user's plan. One that isn't in the list, because it is new or gone from it, goes by its name. `None`: not known.
+    pub fn costs_extra(&self, model: &str) -> Option<bool> {
+        let by_name = || (!self.in_plan.is_empty()).then(|| !self.in_plan.iter().any(|p| model.starts_with(p.as_str())));
+        self.models.iter().find(|m| m.id == model).map(|m| m.costs_extra).or_else(by_name)
+    }
+
     /// What an agent tells when it is started, with what it can't know yet as it was told before.
     pub fn after(mut self, old: &Self) -> Self {
         if self.version.is_none() { self.version.clone_from(&old.version); }
@@ -210,6 +218,17 @@ mod tests {
         assert_eq!(told(Some(false), Some("2"), false).after(&old), told(Some(false), Some("2"), false));
         // Marked for another reason than a key.
         assert_eq!(told(None, None, false).after(&told(None, None, true)), told(None, None, false));
+    }
+
+    #[test]
+    fn a_model_that_is_not_listed_costs_extra_by_its_name() {
+        let listed = |id: &str, costs_extra| Model { id: id.into(), costs_extra, ..Model::default() };
+        let mut a = Abilities { models: vec![listed("own-1", false), listed("own-dear", true)], in_plan: vec!["own".into()], ..Abilities::default() };
+        assert_eq!(["own-1", "own-dear", "own-2", "other"].map(|m| a.costs_extra(m)), [Some(false), Some(true), Some(false), Some(true)]);
+        a.models.clear();
+        assert_eq!(["own-1", "other"].map(|m| a.costs_extra(m)), [Some(false), Some(true)]);
+        a.in_plan.clear();
+        assert_eq!(a.costs_extra("other"), None);
     }
 
     // The engine keeps plug-ins of different kinds side by side.

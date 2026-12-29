@@ -499,7 +499,7 @@ impl Claude {
         self.models = list.iter().filter_map(|m| Some((text(m, "value")?.into(), text(m, "resolvedModel")?.into()))).collect();
         let mut permissions = vec![Permissions::AskFirst, Permissions::EditsOk, Permissions::PlanOnly];
         if list.iter().any(|m| m["supportsAutoMode"] == true) { permissions.insert(2, Permissions::Auto); }
-        self.abilities = Abilities { version: self.version.clone(), models: words::models(&a["models"]), permissions, resume: true, joins_turn: true, send_now: true, images: true, ask_limits: true, folders_live: false, tells_background: true, by_key: self.abilities.by_key };
+        self.abilities = Abilities { version: self.version.clone(), models: words::models(&a["models"]), permissions, resume: true, joins_turn: true, send_now: true, images: true, ask_limits: true, folders_live: false, tells_background: true, by_key: self.abilities.by_key, in_plan: vec![] };
         if self.abilities.by_key == Some(true) { self.abilities.models.iter_mut().for_each(|m| m.costs_extra = true); }
         out.push(Out::Abilities(Box::new(self.abilities.clone())));
     }

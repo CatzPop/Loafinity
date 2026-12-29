@@ -423,7 +423,7 @@ async fn run(cli: Cli) -> Result<()> {
 
 /// Before it is used: the mark in the lists comes only after that.
 fn warn_of_cost(p: &Picture, agent: &AgentId, model: &str) {
-    let costs = p.agents.iter().filter(|a| a.id == *agent).flat_map(|a| &a.abilities.models).any(|m| m.id == model && m.costs_extra);
+    let costs = p.agents.iter().filter(|a| a.id == *agent).any(|a| a.abilities.costs_extra(model) == Some(true));
     if costs { eprintln!("loaf: {} costs extra money, on top of the plan", show::clean(model)); }
 }
 

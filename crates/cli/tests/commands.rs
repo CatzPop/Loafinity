@@ -205,6 +205,7 @@ async fn models_and_what_they_cost() {
     let mut dear = e.state().picture.agents[0].clone();
     dear.id = "dear".into();
     (dear.abilities.models[0].id, dear.abilities.models[0].costs_extra) = ("big".into(), true);
+    dear.abilities.in_plan = vec!["own".into()];
     let mut key = e.state().picture.agents[0].clone();
     (key.id, key.abilities.by_key) = ("key".into(), Some(true));
     let silent = AgentLine { id: "silent".into(), abilities: Default::default(), ..dear.clone() };
@@ -218,7 +219,7 @@ async fn models_and_what_they_cost() {
     assert_eq!(e.loaf(&["models", "nobody"]).await.code, 1);
     assert_eq!(e.loaf(&["models", "--ask"]).await.code, 2);
     // Said before it is used.
-    for (agent, model, warns) in [("dear", "big", true), ("fake", "small", false), ("fake", "big", false)] {
+    for (agent, model, warns) in [("dear", "big", true), ("dear", "own-new", false), ("dear", "new", true), ("fake", "small", false), ("fake", "big", false)] {
         let r = e.loaf(&["start", agent, "--folder", FOLDER, "--model", model]).await;
         assert_eq!((r.code, r.err.contains("costs extra money")), (0, warns), "{agent} {model}: {}", r.err);
     }

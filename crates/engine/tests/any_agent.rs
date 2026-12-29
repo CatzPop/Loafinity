@@ -173,6 +173,14 @@ fn a_chat_is_marked_while_its_model_costs_extra() {
     // Also when the list is told again without it.
     w.loaf(&["models", "fake", "--ask"]);
     assert!(w.line(&chat).costs_extra);
+    // And when no model that costs extra is left in it.
+    w.script(json!({ "grok": true, "models": ["grok-fake"] }));
+    assert_eq!(w.loaf(&["models", "fake", "--ask"])["agents"][0]["abilities"]["models"].as_array().unwrap().len(), 1);
+    assert!(w.line(&chat).costs_extra);
+    for (model, extra) in [("grok-new", false), ("claude-new", true)] {
+        assert_eq!(w.loaf(&["set", &chat, "--model", model])["kind"], "ok");
+        assert_eq!(w.line(&chat).costs_extra, extra, "{model}, none listed");
+    }
     // Before anything is spent, once its models are known.
     let shop = w.dir.path().join("shop");
     let chat = w.loaf(&["start", "fake", "--model", "claude-fake", "--folder", shop.to_str().unwrap()])["chat"].as_str().unwrap().to_string();

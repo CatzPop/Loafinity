@@ -372,12 +372,7 @@ pub(crate) fn mark_costs(w: &Writer, chat: ChatId, key: Option<bool>) -> loaf_st
         (Some(key), _) => Some(key),
         // Claude has no models that cost extra by themselves, and its list says how the last chat was paid that told, not this one. (Of its key it
         // tells only when a turn begins.)
-        (None, Ok(Some(a))) if a.setup.talk != Talk::Claude => {
-            let (models, model) = (&a.abilities.models, c.line.model.as_deref());
-            // One that isn't in the list, because it is new or gone from it, goes by its name. Only Grok has models that cost extra.
-            let by_name = || model.filter(|_| models.iter().any(|m| m.costs_extra)).map(loaf_agent_acp::grok_costs_extra);
-            models.iter().find(|m| Some(m.id.as_str()) == model).map(|m| m.costs_extra).or_else(by_name)
-        }
+        (None, Ok(Some(a))) if a.setup.talk != Talk::Claude => c.line.model.as_deref().and_then(|m| a.abilities.costs_extra(m)),
         // Or it is removed, or can't be read.
         _ => None,
     };

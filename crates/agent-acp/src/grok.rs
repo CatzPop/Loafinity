@@ -1,7 +1,7 @@
 //! What only Grok Build does (seen live with 2.0.25, see `docs/agents.md`). If a piece of it changes, only that extra goes missing.
 
 use crate::words::{pretty, text};
-use loaf_core::{event::*, plugin::Model};
+use loaf_core::{event::*, plugin::Abilities};
 use serde_json::{Value, json};
 
 pub const LIMITS: &str = "_x.ai/account/usage";
@@ -20,12 +20,13 @@ pub fn is_grok(init: &Value) -> bool {
 pub fn saved_login(init: &Value) -> Option<&str> { init["_meta"]["defaultAuthMethodId"].as_str() }
 
 /// xAI bills other companies' models on top of the plan. Composer and "Auto" are listed as its own.
-pub fn costs_extra(model: &str) -> bool { !(model == "default" || model.starts_with("grok") || model.starts_with("composer")) }
+const IN_PLAN: [&str; 3] = ["default", "grok", "composer"];
 
 /// Its list says more than the standard one: a description, and the effort levels of every model.
-pub fn enrich(models: &mut [Model], list: &Value) {
-    for m in models {
-        m.costs_extra = costs_extra(&m.id);
+pub fn enrich(a: &mut Abilities, list: &Value) {
+    a.in_plan = IN_PLAN.map(Into::into).into();
+    for m in &mut a.models {
+        m.costs_extra = !IN_PLAN.iter().any(|p| m.id.starts_with(p));
         let Some(more) = list["availableModels"].as_array().and_then(|l| l.iter().find(|x| x["modelId"] == m.id.as_str())) else { continue };
         m.about = text(&more["description"]);
         m.efforts = more["_meta"]["reasoningEfforts"].as_array().into_iter().flatten().filter_map(|e| e["value"].as_str().map(Into::into)).collect();
