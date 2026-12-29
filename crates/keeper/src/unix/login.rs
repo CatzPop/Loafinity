@@ -71,7 +71,7 @@ impl Asking {
             match self.pid.try_lock() {
                 Ok(p) => break p,
                 Err(TryLockError::Poisoned(e)) => break e.into_inner(),
-                // Its start hangs. If it does start after all, `listen` ends it.
+                // Its start hangs. If it does start after all, `listen` ends it, but only while this program still runs.
                 Err(TryLockError::WouldBlock) if Instant::now() > until => return,
                 Err(TryLockError::WouldBlock) => sleep(Duration::from_millis(10)),
             }
