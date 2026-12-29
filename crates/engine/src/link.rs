@@ -86,12 +86,12 @@ async fn talk(start: &Start, from: u64, link: u64, tx: &Sender<Msg>) -> Says {
 
 fn launch(s: &Start) -> Result<(), String> {
     let program = s.program.clone()?;
-    if let Some(f) = s.file.parent() { std::fs::create_dir_all(f).map_err(|e| e.to_string())?; }
+    if let Some(f) = s.file.parent() { loaf_keeper::make_folder(f).map_err(|e| e.to_string())?; }
     // What an earlier try left behind would be taken for the end of this one (`loaf_keeper::why_not_started`).
     if let Err(e) = std::fs::remove_file(s.file.with_extension("failed")) && e.kind() != io::ErrorKind::NotFound { return Err(e.to_string()); }
-    std::fs::write(&s.file, serde_json::to_vec(&s.spec).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    loaf_keeper::write_spec(&s.file, &s.spec).map_err(|e| e.to_string())?;
     let started = program.start(&s.file).map_err(|e| { std::fs::remove_file(&s.file).ok(); format!("{}: {e}", program.path.display()) })?;
-    if !started.free { tracing::warn!(run = %s.spec.run, "Windows may end this chat together with the program that started the engine"); }
+    if !started.free { tracing::warn!(run = %s.spec.run, "the system may end this chat together with the program that started the engine"); }
     Ok(())
 }
 
@@ -116,7 +116,7 @@ mod tests {
         std::fs::write(dir.path().join("run.failed"), "the disk was full").unwrap();
         assert!(loaf_keeper::why_not_started(&file).is_some());
         // Any program that ends by itself: whether it is a keeper is not asked here.
-        let program = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32/where.exe");
+        let program = if cfg!(windows) { PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32/where.exe") } else { "/usr/bin/true".into() };
         let spec = KeeperSpec { run, chat: ChatId::new(), launch: Default::default(), log: dir.path().join("run.log"), pipe: "none".into() };
         launch(&Start { program: Ok(Program { path: program, together: None }), spec, file: file.clone(), fresh: true }).unwrap();
         assert_eq!(loaf_keeper::why_not_started(&file), None);

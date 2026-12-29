@@ -125,8 +125,9 @@ pub(crate) struct Run {
     allowed_here: (bool, bool),
     /// As the chat has them, so far as this run's log tells.
     permissions: Permissions,
-    /// Its program, and when it first began a turn and a tool.
+    /// Its program, when that began, and when it first began a turn and a tool.
     pid: u32,
+    began: Millis,
     first_turn: Option<Millis>,
     first_tool: Option<Millis>,
     /// When it last did something or was given a line, by its log: so it stays the same when the engine is started again.
@@ -162,7 +163,7 @@ impl Run {
         let start = Start { program, spec: KeeperSpec { run: spec.run, chat, launch: plugin.launch(), log, pipe }, file, fresh: saved == 0 };
         Self {
             chat, agent, talk, spec, start, plugin, link: 0, to: None, goal: None, open: false, lost: 0, at: 0, saved, shown: saved, ready: Readiness::No, was_ready: false, history_has: (HashSet::new(), false), looked_back: false, given_up: false, undelivered: vec![], passed_on: HashSet::new(), not_back: HashSet::new(), on_way: HashSet::new(), taken: HashSet::new(),
-            again: None, orders: vec![], answering: vec![], answered: vec![], resuming: vec![], closing: vec![], deleting: vec![], restarting: vec![], unanswered: vec![], fewer_unanswered: false, unread: false, had: vec![], records: vec![], extra: vec![], order: vec![], unfinished: vec![], tools: HashSet::new(), undone: None, wakes: 0, planned: 0, looked_before: false, allowed_here: (false, false), permissions, pid: 0, first_turn: None, first_tool: None, last: 0, resting: false, quitting: false, told_to_end: false, ended: false, abilities: None, stir: false, timer: false,
+            again: None, orders: vec![], answering: vec![], answered: vec![], resuming: vec![], closing: vec![], deleting: vec![], restarting: vec![], unanswered: vec![], fewer_unanswered: false, unread: false, had: vec![], records: vec![], extra: vec![], order: vec![], unfinished: vec![], tools: HashSet::new(), undone: None, wakes: 0, planned: 0, looked_before: false, allowed_here: (false, false), permissions, pid: 0, began: 0, first_turn: None, first_tool: None, last: 0, resting: false, quitting: false, told_to_end: false, ended: false, abilities: None, stir: false, timer: false,
         }
     }
 
@@ -246,7 +247,7 @@ impl Run {
     fn record(&mut self, r: Record) {
         self.at = r.pos;
         match &r.what {
-            Said::Started { pid } => { self.pid = *pid; for l in self.plugin.opening() { self.deliver(l); } }
+            Said::Started { pid } => { (self.pid, self.began) = (*pid, r.at); for l in self.plugin.opening() { self.deliver(l); } }
             Said::Out { id, line } => {
                 let new = if self.talk == Talk::Claude { allows_only_here(line, self.permissions) } else { (false, false) };
                 self.allowed_here = (self.allowed_here.0 || new.0, self.allowed_here.1 || new.1);
@@ -444,7 +445,7 @@ impl Run {
     /// A program it seems to have started for the user, that ends with it. An error: it can't be told.
     fn left_running(&self) -> std::io::Result<Option<String>> {
         // Without a turn nobody asked it for anything yet: what it started is its own.
-        loaf_keeper::left_running(self.spec.run, self.pid, self.first_turn.or_else(|| self.undone.is_none().then(now)), self.first_tool)
+        loaf_keeper::left_running(self.spec.run, (self.pid, self.began), self.first_turn.or_else(|| self.undone.is_none().then(now)), self.first_tool)
     }
     /// What is lost when it is ended now and its chat goes on with another one, in words for the user. "Always" is known only of Claude.
     fn lost_with_it(&self) -> Option<String> {
@@ -573,7 +574,7 @@ impl Heart {
         for state in [MessageState::Waiting, MessageState::Sent] { if self.store.messages(state)?.iter().any(|m| m.chat == chat) { return Ok(false); } }
         self.look_before(id)?;
         let Some(run) = self.runs.get(&id).filter(|r| r.planned < since) else { return Ok(false) };
-        // Last, because it asks Windows. One that isn't known of may be there: then the agent stays.
+        // Last, because it asks the system. One that isn't known of may be there: then the agent stays.
         match run.left_running() {
             Ok(left) => Ok(left.inspect(|p| tracing::debug!(run = %id, "not ended, {p} still runs")).is_none()),
             Err(e) => { tracing::debug!(run = %id, "not ended, its programs can't be told: {e}"); Ok(false) }
@@ -835,7 +836,7 @@ pub(crate) fn new_run(store: &Store, logs: &Path, keeper: &Result<Program, Strin
     let run = RunId::new();
     let spec = RunSpec {
         run, agent, resume: w.resume, new_session: SessionId(uuid::Uuid::new_v4().to_string()), folders: w.folders, model: w.model, effort: w.effort, permissions: w.permissions, note: None,
-        home: dirs::home_dir().ok_or_else(|| Problem::Failed { text: "Windows names no folder of the user".into() })?,
+        home: dirs::home_dir().ok_or_else(|| Problem::Failed { text: "the system names no folder of the user".into() })?,
     };
     Ok(Run::new(w.chat, (setup.id, setup.talk), spec, logs.join(format!("{run}.log")), format!("loaf-keeper-{run}"), keeper.clone(), 0).nothing_sent())
 }

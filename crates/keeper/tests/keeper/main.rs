@@ -261,14 +261,15 @@ async fn tells_of_a_program_the_agent_started() {
     let mut l = run.read().await;
     l.line("pid").await;
     let (of, agent, name) = (run.spec.run, run.agent().pid, env::current_exe().unwrap().file_name().unwrap().to_string_lossy().to_lowercase());
-    let left = |turn, tool| left_running(of, agent, turn, tool).unwrap();
+    let began = loaf_keeper::log::Reader::open(&run.spec.log, 1).unwrap().next().unwrap().unwrap().at;
+    let left = |turn, tool| left_running(of, (agent, began), turn, tool).unwrap();
     assert_eq!(left(Some(1), Some(1)), Some(name), "begun after the first tool");
     assert_eq!(left(Some(u64::MAX), None), None, "begun with the agent");
     l.send(ToKeeper::End { wait_ms: 0 }).await;
     l.until_ended().await;
     drop(l);
     assert!(run.is_gone());
-    assert!(left_running(of, agent, None, None).is_err(), "not known is not nothing");
+    assert!(left_running(of, (agent, began), None, None).is_err(), "not known is not nothing");
 }
 
 #[tokio::test(flavor = "multi_thread")]

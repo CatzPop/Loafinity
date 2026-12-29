@@ -204,10 +204,10 @@ fn pipe_of(run: RunId) -> String { format!("loaf-keeper-{run}") }
 /// Starts it and goes on until it is ready for a message, or `stop` says true. `line`: gets the one to its keeper.
 async fn ask(folder: &Path, run: RunId, program: Result<Program, String>, setup: &AgentSetup, mut stop: watch::Receiver<bool>, line: &mut Option<JoinHandle<()>>) -> Result<Told, String> {
     let cwd = folder.join("empty");
-    std::fs::create_dir_all(&cwd).map_err(|e| format!("{} can't be made: {e}", cwd.display()))?;
+    loaf_keeper::make_folder(&cwd).map_err(|e| format!("{} can't be made: {e}", cwd.display()))?;
     let spec = RunSpec {
         run, agent: setup.launch(cwd), resume: None, new_session: SessionId(uuid::Uuid::new_v4().to_string()), folders: vec![], model: None, effort: None, permissions: Permissions::default(), note: None,
-        home: dirs::home_dir().ok_or("Windows names no folder of the user")?,
+        home: dirs::home_dir().ok_or("the system names no folder of the user")?,
     };
     let mut plugin = plugin_for(setup.talk, spec);
     let log = log_of(folder, run);

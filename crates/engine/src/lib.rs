@@ -26,7 +26,7 @@
 //! - An agent that did nothing for `Options::idle` is ended, and the next message starts it again. Not when work of its may go on, or when nobody
 //!   can tell (`rest_idle` in `runs`). A message that comes while it ends waits for the next one.
 //! - A setting an agent can't take while it runs ends it between two turns, and the next message starts it again with that.
-//! - All agents together get no more than `Options::memory`, also those started before this engine: `Together` in `crates/keeper/src/job.rs`.
+//! - All agents together get no more than `Options::memory`, also those started before this engine: `Together` in `crates/keeper/src/together.rs`.
 
 mod agents;
 mod before;
@@ -59,8 +59,8 @@ impl Options {
     pub fn from_env() -> Result<Self> {
         let number = |n: &str| var(n).and_then(|s| s.to_str()?.parse::<u64>().ok());
         let seconds = |n: &str, usual| number(n).map_or(usual, Duration::from_secs);
-        let data = match var("LOAF_DATA") { Some(d) => d.into(), None => dirs::data_local_dir().context("Windows names no folder for the data of apps")?.join("Loafinity") };
-        let keeper = match var("LOAF_KEEPER") { Some(k) => k.into(), None => env::current_exe()?.with_file_name("loaf-keeper.exe") };
+        let data = match var("LOAF_DATA") { Some(d) => d.into(), None => dirs::data_local_dir().context("the system names no folder for the data of apps")?.join("Loafinity") };
+        let keeper = match var("LOAF_KEEPER") { Some(k) => k.into(), None => env::current_exe()?.with_file_name(format!("loaf-keeper{}", env::consts::EXE_SUFFIX)) };
         // The keeper works in another folder, and gets paths in this one.
         let data = std::path::absolute(data)?;
         Ok(Self { data, pipe: pipe(), keeper, idle: seconds("LOAF_IDLE", IDLE), keep_logs: seconds("LOAF_KEEP_LOGS", KEEP_LOGS), stop_within: seconds("LOAF_STOP_WITHIN", STOP_WITHIN), memory: number("LOAF_MEMORY").map_or_else(loaf_keeper::usual_memory, |mb| mb.saturating_mul(1 << 20)), version: version() })
@@ -73,6 +73,8 @@ fn pipe() -> String { var("LOAF_PIPE").and_then(|p| p.into_string().ok()).unwrap
 
 /// The same as `default_pipe` in `crates/cli/src/client.rs`; a test compares them.
 fn default_pipe() -> String {
+    // Elsewhere each user has a folder of its own for these names, and what the environment calls the user can differ between a terminal and a service.
+    if !cfg!(windows) { return "loafinity-engine".into(); }
     let user = env::var("USERNAME").unwrap_or_default().to_lowercase();
     let user: String = user.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_string() } else { format!("_{:x}", c as u32) }).collect();
     format!("loafinity-engine-{user}")

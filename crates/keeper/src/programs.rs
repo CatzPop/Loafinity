@@ -11,10 +11,10 @@ pub(crate) const SEARCH: &str = "--ant-search-server";
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Proc { pub pid: u32, pub parent: u32, pub started: Millis, pub name: String, pub helper: bool }
 
-/// The name of a program that the agent of this run seems to have started for the user, and that still runs. `first_turn` and `first_tool`: when this run
+/// The name of a program that the agent of this run (its number, and when its `Started` was written) seems to have started for the user, and that still runs. `first_turn` and `first_tool`: when this run
 /// began with them. An error when it can't be told, as with a keeper from before the job had a name.
-pub fn left_running(run: RunId, agent: u32, first_turn: Option<Millis>, first_tool: Option<Millis>) -> io::Result<Option<String>> {
-    Ok(not_its_own(&of_agent(run, agent)?, agent, first_turn, first_tool))
+pub fn left_running(run: RunId, (agent, began): (u32, Millis), first_turn: Option<Millis>, first_tool: Option<Millis>) -> io::Result<Option<String>> {
+    Ok(not_its_own(&of_agent(run, agent, began)?, agent, first_turn, first_tool))
 }
 
 /// Its own are the agent, console windows, its search, and its tool servers: what it started before the first turn, with what those started before the first

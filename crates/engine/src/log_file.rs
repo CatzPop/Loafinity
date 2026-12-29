@@ -15,7 +15,13 @@ impl LogFile {
     }
 }
 
-fn add_to(path: &PathBuf) -> io::Result<File> { File::options().create(true).append(true).open(path) }
+/// A new one is for this user only.
+fn add_to(path: &PathBuf) -> io::Result<File> {
+    let mut o = File::options();
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    o.create(true).append(true).open(path)
+}
 
 impl Write for LogFile {
     /// Called with whole lines.

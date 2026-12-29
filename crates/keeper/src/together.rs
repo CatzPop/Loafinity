@@ -5,7 +5,7 @@ use std::{fs, path::Path};
 
 /// What all agents of an engine share, also after it was started again (but see [`Together::job`]): the job goes on as long as one of its keepers does.
 ///
-/// Mac and Linux have no such job. There each agent runs below normal priority, and the memory has no limit yet (board step 2.5).
+/// Mac and Linux have no such job. There each agent runs below normal priority, and the memory has no limit yet (board step 2.9).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Together { pub name: String, /** In bytes, all of them together. The newest keeper's counts. */ pub memory: u64, /** Its process, and when that began: the system gives out the number again. */ pub engine: String }
 

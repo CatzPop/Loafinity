@@ -34,6 +34,6 @@ mod spawn;
 
 pub use job::hold_all_for_a_test;
 pub use programs::left_running;
-pub use run::run;
-pub use start::{Program, Started, place, start, why_not_started, write_spec};
+pub use run::{find, run};
+pub use start::{Program, Started, make_folder, place, start, why_not_started, write_spec};
 pub use together::{Together, usual_memory};

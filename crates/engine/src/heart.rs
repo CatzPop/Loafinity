@@ -8,7 +8,7 @@ use loaf_core::{Millis, command::*, event::*, ids::*};
 use loaf_pipe::Listener;
 use loaf_store::{After, SavedAgent, Store, Writer};
 use loaf_keeper::Program;
-use std::{collections::{HashMap, HashSet}, env, path::{Path, PathBuf}, time::{Duration, SystemTime, UNIX_EPOCH}};
+use std::{collections::{HashMap, HashSet}, env, path::PathBuf, time::{Duration, SystemTime, UNIX_EPOCH}};
 use tokio::sync::{mpsc::{Sender, channel}, watch};
 
 /// So many messages are taken together at most.
@@ -415,21 +415,9 @@ pub(crate) fn mark_chats(w: &Writer, agent: &AgentId) -> loaf_store::Result<Vec<
 
 fn look_for(agents: &[SavedAgent]) -> HashMap<AgentId, bool> {
     agents.iter().map(|a| {
-        let own = a.setup.env.0.iter().find(|(k, _)| k.eq_ignore_ascii_case("path")).map(|(_, v)| v.into());
-        (a.setup.id.clone(), is_there(&a.setup.program, own.or_else(|| env::var_os("PATH"))))
+        let own = a.setup.env.0.iter().find(|(k, _)| if cfg!(windows) { k.eq_ignore_ascii_case("path") } else { *k == "PATH" }).map(|(_, v)| v.into());
+        (a.setup.id.clone(), loaf_keeper::find(&a.setup.program, own.or_else(|| env::var_os("PATH"))).is_some())
     }).collect()
-}
-
-/// By the rules of `find` in `crates/keeper/src/run.rs`, which starts it.
-fn is_there(program: &Path, path: Option<std::ffi::OsString>) -> bool {
-    const ENDINGS: [&str; 4] = ["exe", "com", "cmd", "bat"];
-    let folders = match program.components().count() {
-        1 if !program.has_root() => path.map(|p| env::split_paths(&p).filter(|f| f.is_absolute()).collect()).unwrap_or_default(),
-        _ if program.is_absolute() => vec![PathBuf::new()],
-        _ => vec![],
-    };
-    let whole = program.extension().is_some_and(|e| ENDINGS.iter().any(|k| e.eq_ignore_ascii_case(k)));
-    folders.iter().map(|f| f.join(program)).any(|p| if whole { p.is_file() } else { ENDINGS.iter().any(|e| { let mut p = p.clone().into_os_string(); p.push("."); p.push(e); Path::new(&p).is_file() }) })
 }
 
 #[cfg(test)]

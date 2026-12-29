@@ -64,7 +64,7 @@ pub(crate) fn with_mode(o: &mut OpenOptions, mode: u32) -> &mut OpenOptions {
 }
 
 /// Those it makes are closed to other users.
-pub(crate) fn make_folder(path: &Path) -> io::Result<()> {
+pub fn make_folder(path: &Path) -> io::Result<()> {
     let mut b = DirBuilder::new();
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);

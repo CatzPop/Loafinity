@@ -246,7 +246,7 @@ async fn knows_the_agents_search_also_after_an_update() {
     fs::rename(&newer, &program).unwrap();
     l.deliver("a", "go").await;
     l.line("pid").await;
-    assert_eq!(left_running(run.spec.run, run.agent().pid, Some(1), Some(1)).unwrap(), None, "it counts as started for the user");
+    assert_eq!(left_running(run.spec.run, (run.agent().pid, 1), Some(1), Some(1)).unwrap(), None, "it counts as started for the user");
 }
 
 /// Whoever started the engine may have switched Ctrl+C off, as a shell does for what runs in the background.
