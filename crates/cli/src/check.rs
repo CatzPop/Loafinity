@@ -21,7 +21,8 @@ pub struct Options { pub agent: AgentId, pub folder: Option<PathBuf>, pub model:
 /// A cheap one of the agents we know, so that a check never uses up a plan.
 fn cheap(agent: &AgentId) -> Option<(&'static str, &'static str)> { match agent.0.as_str() { "claude" => Some(("haiku", "low")), "grok" => Some(("grok-4.7", "low")), _ => None } }
 
-/// The agent did something else than this app expects. Any other trouble, such as a limit or a lost engine, says nothing about it.
+/// The agent did something else than this app expects. Any other trouble, such as a limit or a lost engine, says nothing about it. Nor does an agent
+/// that doesn't start: the engine doesn't tell whether only a sign-in is missing.
 #[derive(Debug)]
 struct Unfit(String);
 impl std::fmt::Display for Unfit { fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(&self.0) } }
@@ -127,12 +128,17 @@ impl Check<'_> {
 
     /// Reads on until one of the events from `from` on is such a one. `false`: none came in time.
     async fn look(&mut self, from: usize, within: Duration, is: impl Fn(&EventBody) -> bool) -> Result<bool> {
-        let end = Instant::now() + within;
+        let mut end = Instant::now() + within;
         loop {
             if self.seen[from..].iter().any(&is) { return Ok(true); }
             let Ok(m) = timeout_at(end, self.c.next()).await else { return Ok(false) };
             match m? {
-                None => self.c.again().await?,
+                None => {
+                    // The time without an engine doesn't count, and what was written meanwhile comes only as finished text.
+                    let lost = Instant::now();
+                    self.c.again().await?;
+                    (end, self.live) = (end + lost.elapsed(), true);
+                }
                 Some(FromEngine::Event { event }) if Some(event.chat) == self.chat && event.seq > self.last => { (self.last, self.c.have_pos) = (event.seq, Some(event.pos)); self.seen.push(event.body); }
                 Some(FromEngine::Live { chat, live: Live::Text { .. } }) if Some(chat) == self.chat => self.live = true,
                 Some(_) => {}
@@ -149,7 +155,7 @@ impl Check<'_> {
             if let Some(ask) = open(&self.seen[from..], &answered) {
                 let AskWhat::Approval { options, .. } = &ask.what else { bail!("it asks something it wasn't told to ask: {}", ask.title) };
                 ensure!(is_ours(&ask.details), "it wants to do something it wasn't told to do: {}", ask.title);
-                let yes = options.iter().find(|o| o.what == ChoiceKind::AllowOnce).ok_or_else(|| anyhow!("it offers no simple yes"))?;
+                let yes = options.iter().find(|o| o.what == ChoiceKind::AllowOnce).ok_or_else(|| Unfit("it offers no simple yes".into()))?;
                 self.c.ask(Command::Answer { chat, ask: ask.id.clone(), answer: Answer::Choice { id: yes.id.clone(), reason: None } }).await?;
                 answered.insert(ask.id);
                 continue;
@@ -167,7 +173,8 @@ impl Check<'_> {
 /// Whether that is the command of this check and nothing else. An agent that gives more with it shows it as JSON.
 fn is_ours(details: &str) -> bool {
     let ours = format!("echo {WORD} > {FILE}");
-    details.trim() == ours || serde_json::from_str::<Value>(details).is_ok_and(|v| v["command"] == ours.as_str() && v.as_object().is_some_and(|o| o.keys().all(|k| matches!(k.as_str(), "command" | "description" | "timeout"))))
+    let rest = details.trim().strip_prefix(&ours);
+    rest.is_some_and(|r| r.is_empty() || r.strip_prefix("\ntimeout: ").is_some_and(|n| n.parse::<u64>().is_ok())) || serde_json::from_str::<Value>(details).is_ok_and(|v| v["command"] == ours.as_str() && v.as_object().is_some_and(|o| o.keys().all(|k| matches!(k.as_str(), "command" | "description" | "timeout"))))
 }
 
 /// What kind of line it is, without what is in it.
@@ -182,7 +189,7 @@ mod tests {
     #[test]
     fn only_the_command_of_the_check_gets_a_yes() {
         let ours = "echo pineapple > loaf-check.txt";
-        assert!(super::is_ours(ours) && super::is_ours(&format!(r#"{{ "command": "{ours}", "timeout": 5 }}"#)));
-        for other in [format!("{ours} && rm -r x"), format!("cd x; {ours}"), format!("{ours}\ncwd: C:\\other"), format!(r#"{{ "command": "{ours}", "dangerouslyDisableSandbox": true }}"#)] { assert!(!super::is_ours(&other), "{other}"); }
+        assert!(super::is_ours(ours) && super::is_ours(&format!(r#"{{ "command": "{ours}", "timeout": 5 }}"#)) && super::is_ours(&format!("{ours}\ntimeout: 5000")));
+        for other in [format!("{ours}\ntimeout: 5; rm x"), format!("{ours}\ntimeout: 5\ncwd: other"), format!("{ours} && rm -r x"), format!("cd x; {ours}"), format!("{ours}\ncwd: C:\\other"), format!(r#"{{ "command": "{ours}", "dangerouslyDisableSandbox": true }}"#)] { assert!(!super::is_ours(&other), "{other}"); }
     }
 }
