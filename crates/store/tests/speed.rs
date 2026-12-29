@@ -28,18 +28,22 @@ fn worked() -> Duration {
     }
 }
 
-/// The shortest of at least four times, in time on the processor: on a busy PC the clock on the wall says nothing. Even so it is slower there, so it
+/// The shortest of at least four tries, in time on the processor: on a busy PC the clock on the wall says nothing. Even so it is slower there, so it
 /// goes on until one is short enough; what is really too slow never is, and after a minute that is said.
-fn shortest(what: &str, limit: Duration, mut f: impl FnMut()) -> Duration {
-    let (began, mut best, mut tries) = (Instant::now(), Duration::MAX, 0);
-    while tries < 4 || best >= limit {
-        assert!(tries < 4 || began.elapsed() < Duration::from_secs(60), "{what} took {best:?}, the shortest of {tries}");
+///
+/// Waiting (for the disk, a lock, another thread) takes no processor, so one call must also once be over within ten times the limit on the wall.
+fn shortest(what: &str, limit: Duration, mut f: impl FnMut()) {
+    // Windows counts in steps of 16 ms, so one call alone could look shorter than it is.
+    const CALLS: u32 = 8;
+    let (began, mut best, mut real, mut tries) = (Instant::now(), Duration::MAX, Duration::MAX, 0);
+    while tries < 4 || best >= limit || real >= limit * 10 {
+        assert!(tries < 4 || began.elapsed() < Duration::from_secs(60), "{what} took {best:?} on the processor and {real:?} in all, the shortest of {tries}");
         let from = worked();
-        f();
-        best = best.min(worked() - from);
+        for _ in 0..CALLS { let from = Instant::now(); f(); real = real.min(from.elapsed()); }
+        best = best.min((worked() - from) / CALLS);
         tries += 1;
     }
-    best
+    println!("{best:>12.1?} on the processor, {real:.1?} in all: {what}");
 }
 
 const WORDS: [&str; 40] = ["the", "file", "and", "test", "error", "in", "to", "of", "a", "build", "function", "change", "line", "window", "engine", "chat", "message", "position", "saved", "read", "write", "agent", "tokens", "because", "should", "when", "it", "is", "not", "with", "for", "database", "search", "plan", "review", "commit", "branch", "Café", "path_name", "result"];
@@ -70,10 +74,9 @@ fn a_search_through_100_000_messages() {
         ("the file and test error build function change line window engine chat", None, 50), ("cafe path_name", one, 50),
     ] {
         let mut found = vec![];
-        let best = shortest(what, Duration::from_millis(200), || found = s.search(what, chat, 50).unwrap());
+        shortest(what, Duration::from_millis(200), || found = s.search(what, chat, 50).unwrap());
         assert_eq!(found.len(), hits, "{what}");
         assert!(chat.is_none_or(|c| found.iter().all(|h| h.chat == c)));
-        println!("{best:>12.1?}  {what}{}", if chat.is_some() { "  (in one chat)" } else { "" });
     }
 }
 
@@ -102,6 +105,5 @@ fn the_uses_of_one_tool_in_a_chat_of_100_000_events() {
     }
     assert_eq!(found, 1);
     println!("the whole history: {:?}", from.elapsed());
-    let best = shortest("it", Duration::from_millis(500), || assert_eq!(s.uses_of(c, "CronCreate").unwrap().len(), 1));
-    println!("the uses of one tool: {best:?}");
+    shortest("the uses of one tool", Duration::from_millis(500), || assert_eq!(s.uses_of(c, "CronCreate").unwrap().len(), 1));
 }
