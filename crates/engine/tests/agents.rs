@@ -170,8 +170,7 @@ async fn claude_and_grok_are_there_and_one_that_was_removed_stays_away() {
 async fn one_that_is_being_asked_when_the_engine_ends_is_ended_too() {
     for quits in [true, false] {
         let mut w = World::new(Talk::Acp, json!({}));
-        // Reads all it is given, and says nothing before its end.
-        let program = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32/sort.exe");
+        let program = system::deaf();
         let (_r, mut to) = loaf_pipe::connect(w.pipe(), SOON).await.unwrap();
         to.send(&ToEngine::Hello { protocol: PROTOCOL, screen: "test".into(), have_pos: None, watch: vec![] }).await.unwrap();
         let agent = AgentSetup { id: "deaf".into(), name: "Deaf".into(), talk: Talk::Acp, program, args: vec![], env: Env::default() };
@@ -188,7 +187,7 @@ async fn one_that_is_being_asked_when_the_engine_ends_is_ended_too() {
             continue;
         }
         w.kill_engine();
-        assert!(std::fs::exists(format!(r"\\.\pipe\loaf-keeper-{run}")).unwrap_or(true), "it ended with the engine, so this proves nothing");
+        assert!(system::keeper_is_there(&run), "it ended with the engine, so this proves nothing");
         w.start_engine();
         wait_for("it is ended", || left(&w) == 0);
         assert!(!ids(&w).contains(&"deaf".into()));

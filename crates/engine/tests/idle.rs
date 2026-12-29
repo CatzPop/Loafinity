@@ -16,7 +16,7 @@ fn begin(talk: Talk, script: Value) -> World {
 /// The keeper ends last, after all its agent started. So without it nothing of the chat is in memory.
 fn nothing_runs(w: &World, chat: &str) -> bool {
     let run = w.history(chat).iter().rev().find_map(|e| match &e.body { EventBody::RunStarted { run, .. } => Some(run.to_string()), _ => None }).unwrap();
-    matches!(std::fs::File::options().read(true).write(true).open(format!(r"\\.\pipe\loaf-keeper-{run}")), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+    !system::keeper_is_there(&run)
 }
 fn rests(w: &World, chat: &str) { wait_for("the idle agent is ended", || !w.line(chat).running && nothing_runs(w, chat)); }
 fn tasks(list: Value) -> Value { json!({ "raw": { "type": "system", "subtype": "background_tasks_changed", "tasks": list } }) }
@@ -110,11 +110,22 @@ fn one_that_was_allowed_something_for_now_is_left_alone() {
 #[test]
 fn a_program_it_started_keeps_it() {
     let mut w = World::asleep(Talk::Claude, json!({ "turns": [{ "when": "serve", "do": [{ "tool": { "name": "Bash", "input": {}, "output": "ok", "while_running": [{ "wait_for": "serves" }] } }] }] }));
+    #[cfg(windows)]
     let file = |name: &str, text: &str| { let f = w.dir.path().join(name); std::fs::write(&f, text.replace('\n', "\r\n")).unwrap(); f };
     let mut setup = w.setup();
+    #[cfg(windows)]
     let agent = file("agent.cmd", &format!("@echo off\nstart \"\" /b cmd /c \"\"%~dp0helper.cmd\"\" <nul >nul 2>nul\n\"{}\" %*\n", setup.program.display()));
+    #[cfg(windows)]
     file("helper.cmd", "@echo off\n:wait\nping -n 2 127.0.0.1 >nul\nif not exist \"%~dp0agent\\serve\" goto wait\nstart \"\" /b cmd /c \"\"%~dp0server.cmd\"\"\n");
+    #[cfg(windows)]
     file("server.cmd", "@echo off\necho.>\"%~dp0agent\\serves\"\n:wait\nping -n 2 127.0.0.1 >nul\nif not exist \"%~dp0agent\\enough\" goto wait\n");
+    #[cfg(unix)]
+    let agent = {
+        let file = |name: &str, text: &str| { let f = w.dir.path().join(name); system::script(&f, text); f };
+        file("helper", "while [ ! -e \"$here/agent/serve\" ]; do sleep 1; done\n\"$here/server\" &\n");
+        file("server", ": > \"$here/agent/serves\"\nwhile [ ! -e \"$here/agent/enough\" ]; do sleep 1; done\n");
+        file("agent.sh", &format!("\"$here/helper\" </dev/null >/dev/null 2>&1 &\n\"{}\" \"$@\"\n", setup.program.display()))
+    };
     setup.program = agent;
     w.store().write(|w| w.save_agent(&setup)).unwrap();
     w.env.push(("LOAF_IDLE".into(), "1".into()));

@@ -26,8 +26,9 @@ async fn no_agent_starts_in_a_folder_before_it_is_trusted() {
     assert_eq!(w.loaf(&["trust", &at])["kind"], "ok");
     s.ask(Command::List).await.unwrap();
     assert!(s.told.iter().any(|m| matches!(m, FromEngine::Project { project } if project.trusted && project.folder == folder)), "{:?}", s.told);
+    let other = if cfg!(all(unix, not(target_os = "macos"))) { format!("{at}/./") } else { at.to_uppercase() };
     // Asked once: another spelling is the same folder, and the next engine knows it too.
-    let chat = w.loaf(&["start", "fake", "hello", "--folder", &at.to_uppercase()])["chat"].as_str().unwrap().to_string();
+    let chat = w.loaf(&["start", "fake", "hello", "--folder", &other])["chat"].as_str().unwrap().to_string();
     w.at_rest(&chat);
     w.loaf(&["close", &chat]);
     w.kill_engine();
@@ -94,7 +95,9 @@ async fn one_of_the_public_list_is_picked_added_and_runs() {
     let mut list: serde_json::Value = serde_json::from_str(include_str!("public-agents.json")).unwrap();
     let at = |p: &str| w.dir.path().join(p).display().to_string();
     let args = json!(["--dialect", "acp", "--dir", at("agent"), "--script", at("script.json")]);
-    list["agents"].as_array_mut().unwrap().push(json!({ "id": "made-up", "name": "Made Up", "version": "1", "description": "Fake", "distribution": { "binary": { "windows-x86_64": { "archive": "https://example.com/x.zip", "cmd": "./bin\\loaf-fake-agent.exe", "args": args } } } }));
+    let here = format!("{}-{}", if cfg!(target_os = "macos") { "darwin" } else { std::env::consts::OS }, std::env::consts::ARCH);
+    let file = format!("loaf-fake-agent{}", std::env::consts::EXE_SUFFIX);
+    list["agents"].as_array_mut().unwrap().push(json!({ "id": "made-up", "name": "Made Up", "version": "1", "description": "Fake", "distribution": { "binary": { here: { "archive": "https://example.com/x.zip", "cmd": format!("./bin\\{file}"), "args": args } } } }));
     // As if the user had installed it.
     let programs = program("loaf-fake-agent").parent().unwrap().to_path_buf();
     let path = std::env::join_paths(std::iter::once(programs).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap()))).unwrap();
@@ -108,7 +111,7 @@ async fn one_of_the_public_list_is_picked_added_and_runs() {
     let one = agents.into_iter().find(|a| a.id == "made-up").unwrap();
     assert_eq!((started(&w), w.loaf(&["agents"])["agents"].as_array().unwrap().len()), (0, 3), "looking at the list starts and adds nothing");
     let setup = one.setup.unwrap();
-    assert_eq!(setup.program.to_str(), Some("loaf-fake-agent.exe"));
+    assert_eq!(setup.program.to_str(), Some(file.as_str()));
     assert_eq!(s.ask(Command::AddAgent { agent: setup, change: false }).await, Ok(Reply::AgentAdded { agent: "made-up".into(), note: None }), "{}", w.log());
     let shop = w.dir.path().join("shop");
     let chat = w.loaf(&["start", "made-up", "hello", "--folder", shop.to_str().unwrap()])["chat"].as_str().unwrap().to_string();

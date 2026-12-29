@@ -1,7 +1,7 @@
 //! The real engine and somebody who talks to it. No window, no agent.
 
 use loaf_core::{command::*, ids::*};
-use std::{os::windows::process::CommandExt, path::Path, process::{Child, Command as Program, Stdio}, time::Duration};
+use std::{path::Path, process::{Child, Command as Program, Stdio}, time::Duration};
 
 /// Only a failure waits this long: a busy PC can be slow.
 const SOON: Duration = Duration::from_secs(120);
@@ -9,7 +9,11 @@ const SOON: Duration = Duration::from_secs(120);
 struct Engine(Child);
 impl Drop for Engine { fn drop(&mut self) { self.0.kill().ok(); self.0.wait().ok(); } }
 fn engine(data: &Path, pipe: &str) -> Engine {
-    Engine(Program::new(env!("CARGO_BIN_EXE_loaf-engine")).env("LOAF_DATA", data).env("LOAF_PIPE", pipe).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).creation_flags(0x0800_0000).spawn().unwrap())
+    let mut p = Program::new(env!("CARGO_BIN_EXE_loaf-engine"));
+    p.env("LOAF_DATA", data).env("LOAF_PIPE", pipe).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut p, 0x0800_0000); // no window
+    Engine(p.spawn().unwrap())
 }
 async fn hello(pipe: &str) -> (loaf_pipe::Reader, loaf_pipe::Writer) {
     let (mut r, mut w) = loaf_pipe::connect(pipe, SOON).await.unwrap();

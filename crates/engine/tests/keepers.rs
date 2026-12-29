@@ -4,9 +4,11 @@ mod world;
 
 use loaf_core::{command::{self, *}, event::*, ids::*, keeper::{self, *}, plugin::Env};
 use serde_json::json;
-use std::{os::windows::io::FromRawHandle, time::Duration};
-use windows_sys::Win32::System::JobObjects::CreateJobObjectW;
+use std::{time::Duration};
 use world::*;
+
+/// A folder that isn't there.
+const MORE: &str = if cfg!(windows) { "C:/more" } else { "/no/more" };
 
 async fn next<T: serde::de::DeserializeOwned>(r: &mut loaf_pipe::Reader) -> T { tokio::time::timeout(SOON, r.next()).await.expect("nothing comes").unwrap().expect("hung up") }
 
@@ -29,11 +31,12 @@ fn says(pos: u64, line: serde_json::Value) -> FromKeeper { record(pos, Said::In 
 /// Claude is ready after three records.
 async fn begins(to: &mut loaf_pipe::Writer, run: RunId, chat: ChatId) { begins_with(to, run, chat, 3).await }
 /// `last`: how far the log goes already. The rest comes from the test.
-async fn begins_with(to: &mut loaf_pipe::Writer, run: RunId, chat: ChatId, last: u64) {
+async fn begins_with(to: &mut loaf_pipe::Writer, run: RunId, chat: ChatId, last: u64) { begins_as(to, run, chat, last, NOBODY).await }
+async fn begins_as(to: &mut loaf_pipe::Writer, run: RunId, chat: ChatId, last: u64, pid: u32) {
     let init = json!({ "type": "control_request", "request_id": "init", "request": { "subtype": "initialize" } }).to_string();
     let ready = json!({ "type": "control_response", "response": { "subtype": "success", "request_id": "init", "response": { "models": [] } } });
     to.send(&FromKeeper::Hello { protocol: keeper::PROTOCOL, run, chat, last, running: true }).await.unwrap();
-    for m in [record(1, Said::Started { pid: 1 }), record(2, Said::Out { id: "init".into(), line: init }), says(3, ready)] { to.send(&m).await.unwrap(); }
+    for m in [record(1, Said::Started { pid }), record(2, Said::Out { id: "init".into(), line: init }), says(3, ready)] { to.send(&m).await.unwrap(); }
 }
 
 /// Records 4 to 7: the first message and its whole turn.
@@ -192,7 +195,7 @@ async fn screens_do_not_wait_until_the_agents_are_looked_for() {
     let mut w = World::asleep(Talk::Acp, json!({}));
     let mut setup = w.setup();
     // As slow as a drive that has to wake up.
-    let mut path: Vec<_> = (0..20_000).map(|n| std::path::PathBuf::from(format!("C:/no such folder/{n}"))).collect();
+    let mut path: Vec<_> = (0..if cfg!(windows) { 20_000 } else { 300_000 }).map(|n| std::path::PathBuf::from(format!("{}/no such folder/{n}", if cfg!(windows) { "C:" } else { "" }))).collect();
     path.push(setup.program.parent().unwrap().into());
     setup.program = setup.program.file_stem().unwrap().into();
     setup.env = Env([("PATH".into(), std::env::join_paths(path).unwrap().into_string().unwrap())].into());
@@ -231,7 +234,7 @@ async fn an_agent_that_could_not_sign_in_takes_no_message_while_it_ends() {
     let (mut r, mut to, _) = engine(&mut l).await;
     to.send(&FromKeeper::Hello { protocol: keeper::PROTOCOL, run, chat, last: 3, running: true }).await.unwrap();
     let init = json!({ "jsonrpc": "2.0", "id": "open-start", "method": "initialize", "params": {} }).to_string();
-    for m in [record(1, Said::Started { pid: 1 }), record(2, Said::Out { id: "open-start".into(), line: init }), says(3, json!({ "jsonrpc": "2.0", "id": "open-start", "error": { "code": -32000, "message": "sign in" } }))] { to.send(&m).await.unwrap(); }
+    for m in [record(1, Said::Started { pid: NOBODY }), record(2, Said::Out { id: "open-start".into(), line: init }), says(3, json!({ "jsonrpc": "2.0", "id": "open-start", "error": { "code": -32000, "message": "sign in" } }))] { to.send(&m).await.unwrap(); }
     assert!(matches!(next(&mut r).await, ToKeeper::End { .. }));
     let chat = chat.to_string();
     // Accepted, it would wait for good.
@@ -315,7 +318,7 @@ async fn an_answer_behind_two_stops_of_which_one_did_not_arrive() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_agent_that_has_read_a_message_is_not_idle_until_it_drops_it() {
     let mut w = World::asleep(Talk::Claude, json!({}));
-    w.trust("C:/more");
+    w.trust(MORE);
     let (chat, run, first) = w.half_started(&w.setup(), "one", false);
     let mut l = loaf_pipe::Listener::bind(&format!("loaf-keeper-{run}")).unwrap();
     w.start_engine();
@@ -332,7 +335,7 @@ async fn an_agent_that_has_read_a_message_is_not_idle_until_it_drops_it() {
     let name = chat.to_string();
     let is = |state| w.history(&name).iter().any(|e| matches!(e.body, EventBody::MessageMoved { message, state: s } if s == state && message.to_string() == second));
     wait_for("it is read", || is(MessageState::TakenUp));
-    let no = s.ask(Command::Set { chat, setting: Setting::Folders(vec!["C:/more".into()]) }).await;
+    let no = s.ask(Command::Set { chat, setting: Setting::Folders(vec![MORE.into()]) }).await;
     assert!(matches!(&no, Err(Problem::Failed { text }) if text.contains("is working")), "its agent is ended, and the message is lost: {no:?}");
     let Ok(Reply::Accepted { message: third }) = s.ask(send("three", When::After)).await else { panic!() };
     assert!(tokio::time::timeout(Duration::from_millis(500), r.next::<ToKeeper>()).await.is_err(), "the third one goes into the turn of the second");
@@ -434,7 +437,7 @@ fn after_an_end_in_the_middle_of_something_the_user_decides() {
             w.add_events(chat, 1, vec![added(MessageId::new(), "three")])
         }).unwrap();
         let ready = json!({ "type": "control_response", "response": { "subtype": "success", "request_id": "init", "response": { "models": [] } } });
-        let begin = [record(1, Said::Started { pid: 1 }), record(2, Said::Out { id: "init".into(), line: json!({ "type": "control_request", "request_id": "init", "request": { "subtype": "initialize" } }).to_string() }), says(3, ready)];
+        let begin = [record(1, Said::Started { pid: NOBODY }), record(2, Said::Out { id: "init".into(), line: json!({ "type": "control_request", "request_id": "init", "request": { "subtype": "initialize" } }).to_string() }), says(3, ready)];
         let line = |m| { let FromKeeper::Record { record } = m else { panic!("{m:?}") }; serde_json::to_string(&record).unwrap() + "\n" };
         let mut log: String = begin.into_iter().chain(one_turn(first)).map(line).collect();
         if how == "read" {
@@ -541,7 +544,7 @@ async fn a_resume_of_an_agent_that_could_not_sign_in_starts_the_next_one() {
     assert_eq!(answered(&mut screen).await.0, list);
     let init = json!({ "jsonrpc": "2.0", "id": "open-start", "method": "initialize", "params": {} }).to_string();
     let no = json!({ "jsonrpc": "2.0", "id": "open-start", "error": { "code": -32000, "message": "sign in" } });
-    play(&mut to, [FromKeeper::Hello { protocol: keeper::PROTOCOL, run, chat, last: 3, running: true }, record(1, Said::Started { pid: 1 }), record(2, Said::Out { id: "open-start".into(), line: init }), says(3, no)]).await;
+    play(&mut to, [FromKeeper::Hello { protocol: keeper::PROTOCOL, run, chat, last: 3, running: true }, record(1, Said::Started { pid: NOBODY }), record(2, Said::Out { id: "open-start".into(), line: init }), says(3, no)]).await;
     assert!(matches!(next(&mut r).await, ToKeeper::End { .. }));
     let list = tell(&mut say, Command::List).await;
     assert_eq!(answered(&mut screen).await.0, list, "it is answered though the agent is being ended");
@@ -555,24 +558,26 @@ async fn a_resume_of_an_agent_that_could_not_sign_in_starts_the_next_one() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn who_watches_a_chat_that_could_not_be_deleted_does_not_wait_for_good() {
-    use std::os::windows::fs::OpenOptionsExt;
     let mut w = World::asleep(Talk::Claude, json!({}));
     let (chat, run, _) = w.half_started(&w.setup(), "one", false);
     let mut l = loaf_pipe::Listener::bind(&format!("loaf-keeper-{run}")).unwrap();
     // Another program has the log open, and lets nobody delete it.
     std::fs::create_dir_all(w.runs()).unwrap();
-    let _held = std::fs::File::options().write(true).create(true).truncate(true).share_mode(1).open(w.runs().join(format!("{run}.log"))).unwrap();
+    let held = system::hold(&w.runs().join(format!("{run}.log")));
     w.start_engine();
     let (mut r, mut to, _) = engine(&mut l).await;
     let (mut screen, mut say) = connect(&w, vec![]).await;
     let delete = tell(&mut say, Command::Delete { chat }).await;
     assert!(matches!(next(&mut r).await, ToKeeper::End { .. }));
-    play(&mut to, [FromKeeper::Hello { protocol: keeper::PROTOCOL, run, chat, last: 2, running: false }, record(1, Said::Started { pid: 1 }), record(2, Said::Ended { code: Some(0), asked: true })]).await;
+    play(&mut to, [FromKeeper::Hello { protocol: keeper::PROTOCOL, run, chat, last: 2, running: false }, record(1, Said::Started { pid: NOBODY }), record(2, Said::Ended { code: Some(0), asked: true })]).await;
     let (id, result) = answered(&mut screen).await;
     assert!(id == delete && result.is_err(), "{result:?}");
     let name = chat.to_string();
     let watch = tokio::task::spawn_blocking(move || { let all = w.at_rest(&name); (w, all) });
-    assert_eq!(still_waits(&tokio::time::timeout(SOON, watch).await.expect("it waits for good").unwrap().1), 1);
+    let (_w, all) = tokio::time::timeout(SOON, watch).await.expect("it waits for good").unwrap();
+    assert_eq!(still_waits(&all), 1);
+    // Before the world goes, which removes it.
+    drop(held);
 }
 
 /// The engine died between saving it as sent and handing it over, and the agent has ended meanwhile.
@@ -621,7 +626,7 @@ async fn a_message_that_may_go_out_again_is_not_at_rest_and_not_stopped() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_setting_that_ends_the_agent_waits_until_the_log_is_read() {
     let mut w = World::asleep(Talk::Claude, json!({}));
-    w.trust("C:/more");
+    w.trust(MORE);
     let (chat, run, first) = w.half_started(&w.setup(), "one", true);
     let mut l = loaf_pipe::Listener::bind(&format!("loaf-keeper-{run}")).unwrap();
     w.start_engine();
@@ -631,7 +636,7 @@ async fn a_setting_that_ends_the_agent_waits_until_the_log_is_read() {
     let name = chat.to_string();
     wait_for("the turn is read", || is_answered(&w, &name));
     let (mut screen, mut say) = connect(&w, vec![]).await;
-    let set = tell(&mut say, Command::Set { chat, setting: Setting::Folders(vec!["C:/more".into()]) }).await;
+    let set = tell(&mut say, Command::Set { chat, setting: Setting::Folders(vec![MORE.into()]) }).await;
     assert!(tokio::time::timeout(Duration::from_millis(500), r.next::<ToKeeper>()).await.is_err(), "it is ended before all is known");
     let always = json!({ "type": "control_response", "response": { "subtype": "success", "request_id": "q1", "response": { "behavior": "allow", "updatedPermissions": [{ "type": "addRules", "destination": "session" }] } } });
     play(&mut to, [record(8, Said::Out { id: "answer:q1".into(), line: always.to_string() })]).await;
@@ -640,7 +645,7 @@ async fn a_setting_that_ends_the_agent_waits_until_the_log_is_read() {
     assert_eq!(answered(&mut screen).await, (set, Ok(Reply::Ok)));
     // There is no job here to look into for programs.
     assert_eq!(count(&w.history(&name), |e| matches!(e, EventBody::Notice { text, .. } if text.contains("only for this session") && text.contains("may end too"))), 1);
-    assert_eq!(w.line(&name).folders, [std::path::PathBuf::from("C:/more")]);
+    assert_eq!(w.line(&name).folders, [std::path::PathBuf::from(MORE)]);
 }
 
 /// It had no turn, so its end alone doesn't say that it did what it was started for.
@@ -660,11 +665,10 @@ async fn a_message_while_an_agent_ends_that_only_opened_its_chat_again_starts_th
     }).unwrap();
     drop(store);
     let mut l = loaf_pipe::Listener::bind(&format!("loaf-keeper-{run}")).unwrap();
-    let name: Vec<u16> = format!("loaf-agent-{run}\0").encode_utf16().collect();
-    let _job = unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(CreateJobObjectW(std::ptr::null(), name.as_ptr())) };
+    let agent = system::PlayedAgent::new(run);
     w.start_engine();
     let (mut r, mut to, _) = engine(&mut l).await;
-    begins(&mut to, run, chat).await;
+    begins_as(&mut to, run, chat, 3, agent.pid()).await;
     assert!(matches!(next(&mut r).await, ToKeeper::End { .. }));
     let name = chat.to_string();
     assert_eq!(w.loaf(&["send", &name, "two"])["kind"], "accepted");
@@ -684,18 +688,17 @@ async fn what_comes_while_an_idle_agent_ends_goes_to_the_next_one() {
         w.env.push(("LOAF_IDLE".into(), "1".into()));
         let (chat, run, first) = w.half_started(&w.setup(), "one", false);
         let mut l = loaf_pipe::Listener::bind(&format!("loaf-keeper-{run}")).unwrap();
-        // A keeper has one, and the engine looks whether a program is left in it.
-        let name: Vec<u16> = format!("loaf-agent-{run}\0").encode_utf16().collect();
-        let job = unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(CreateJobObjectW(std::ptr::null(), name.as_ptr())) };
+        // The engine looks whether a program of it is left.
+        let agent = system::PlayedAgent::new(run);
         w.start_engine();
         let (mut r, mut to, _) = engine(&mut l).await;
-        begins(&mut to, run, chat).await;
+        begins_as(&mut to, run, chat, 3, agent.pid()).await;
         let (id, line) = deliver(&mut r).await;
         let moved = |state: &str| json!({ "type": "command_lifecycle", "command_uuid": first, "state": state });
         let init = json!({ "type": "system", "subtype": "init", "session_id": "s1", "claude_code_version": "1.0" });
         play(&mut to, [record(4, Said::Out { id, line }), says(5, moved("started")), says(6, init), says(7, json!({ "type": "result", "subtype": "success" })), says(8, moved("completed"))]).await;
         assert!(matches!(next(&mut r).await, ToKeeper::End { .. }));
-        drop(job);
+        drop(agent);
         let (mut screen, mut say) = connect(&w, vec![]).await;
         let asked = tell(&mut say, if resume { Command::Resume { chat } } else { Command::Send { chat, text: "two".into(), attachments: vec![], when: When::Soon } }).await;
         if !resume { assert!(matches!(answered(&mut screen).await, (id, Ok(Reply::Accepted { .. })) if id == asked)); }
