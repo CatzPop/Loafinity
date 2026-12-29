@@ -4,9 +4,9 @@
 //! The shell is started as a terminal does it, so it reads the user's own files, and those can do anything: write a greeting, wait for somebody, end the
 //! shell. Unless it answers with one PATH and nothing else, there is no answer.
 
-use crate::{procs::end_tree, spawn::{keep_files_from_new_programs, ok, spawn, usual_signals}};
+use crate::{procs::end_tree, spawn::{has_ended, keep_files_from_new_programs, ok, spawn, usual_signals}};
 use std::{
-    env, ffi::{CStr, OsStr}, io::{self, Read}, mem::{MaybeUninit, zeroed}, os::{fd::AsRawFd, unix::{ffi::OsStrExt, process::CommandExt}}, path::{Path, PathBuf},
+    env, ffi::{CStr, OsStr}, io::{self, Read}, mem::MaybeUninit, os::{fd::AsRawFd, unix::{ffi::OsStrExt, process::CommandExt}}, path::{Path, PathBuf},
     process::{Child, ChildStdout, Command, ExitStatus, Stdio}, sync::{Mutex, MutexGuard, TryLockError, atomic::{AtomicBool, Ordering::SeqCst}}, thread::sleep, time::{Duration, Instant},
 };
 
@@ -115,7 +115,7 @@ impl Asking {
     fn end_of(&self, child: &mut Child, within: Duration) -> io::Result<Option<ExitStatus>> {
         let until = Instant::now() + within;
         // An error: there is no such child, and then `wait` doesn't wait either.
-        while matches!(has_ended(child.id().cast_signed()), Ok(false)) {
+        while matches!(has_ended(child.id(), libc::WNOHANG), Ok(false)) {
             if Instant::now() > until { return Ok(None); }
             sleep(Duration::from_millis(10));
         }
@@ -131,7 +131,7 @@ impl Asking {
         let (mut said, mut next) = (vec![], [0; 4096]);
         loop {
             // Asked first, so what it said last is still read.
-            let over = has_ended(pid)?;
+            let over = has_ended(pid.cast_unsigned(), libc::WNOHANG)?;
             loop {
                 match from.read(&mut next) {
                     Ok(0) => break,
@@ -151,16 +151,6 @@ impl Asking {
 }
 
 fn stopped() -> io::Error { io::Error::other("nobody needs its answer any more") }
-
-/// It stays in the system's list.
-fn has_ended(pid: i32) -> io::Result<bool> {
-    // SAFETY: only numbers and pointers, and nothing follows those.
-    let mut info: libc::siginfo_t = unsafe { zeroed() };
-    match ok(unsafe { libc::waitid(libc::P_PID, pid.cast_unsigned(), &mut info, libc::WEXITED | libc::WNOWAIT | libc::WNOHANG) }) {
-        Err(e) if e.kind() == io::ErrorKind::Interrupted => Ok(false),
-        r => r.map(|_| info.si_signo != 0),
-    }
-}
 
 /// With nothing before, behind or in it.
 fn only_a_path(said: Vec<u8>) -> Option<String> {

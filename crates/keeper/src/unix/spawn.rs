@@ -18,13 +18,24 @@ impl Agent {
     pub fn kill(&self) { unsafe { libc::kill(self.pid.cast_signed(), libc::SIGKILL) }; }
     /// Until it has ended. It stays in the system's list, so nobody else gets its number before `code`.
     pub fn wait(&self) {
-        let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::uninit();
-        while unsafe { libc::waitid(libc::P_PID, self.pid, info.as_mut_ptr(), libc::WEXITED | libc::WNOWAIT) } != 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {}
+        // An error: there is no such child, and then `code` doesn't wait either.
+        while matches!(has_ended(self.pid, 0), Ok(false)) { sleep(Duration::from_millis(20)); }
     }
     /// Only after its end, and after that its number can be a stranger's. Ended by a signal: 128 and the signal, as a shell says it.
     pub fn code(&self) -> Option<i32> {
         let s = self.child.lock().unwrap_or_else(|e| e.into_inner()).wait().ok()?;
         s.code().or_else(|| s.signal().map(|s| 128 + s))
+    }
+}
+
+/// Whether this child has ended. It stays in the system's list. Waits for that, unless `how` is `WNOHANG`; `false` can come all the same.
+pub(crate) fn has_ended(pid: u32, how: i32) -> io::Result<bool> {
+    // SAFETY: only numbers and pointers, and nothing follows those.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    match ok(unsafe { libc::waitid(libc::P_PID, pid, &mut info, libc::WEXITED | libc::WNOWAIT | how) }) {
+        Err(e) if e.kind() == io::ErrorKind::Interrupted => Ok(false),
+        // A Mac also tells of one that is only stopped.
+        r => r.map(|_| info.si_signo != 0 && !matches!(info.si_code, libc::CLD_STOPPED | libc::CLD_CONTINUED | libc::CLD_TRAPPED)),
     }
 }
 
