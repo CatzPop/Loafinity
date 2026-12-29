@@ -280,7 +280,7 @@ fn agents_tokens_and_limits() {
     let setup = AgentSetup { id: "fake".into(), name: "Fake".into(), talk: Talk::Acp, program: "fake.exe".into(), args: vec!["--acp".into()], env };
     let abilities = Abilities { resume: true, version: Some("1".into()), ..Default::default() };
     s.write(|w| { w.save_agent(&setup)?; w.set_abilities(&setup.id, &abilities)?; w.set_tested(&setup.id, true) }).unwrap();
-    // Starting it another way keeps what is known about it.
+    // Another name keeps what is known about it.
     let setup = AgentSetup { name: "Faker".into(), ..setup };
     s.write(|w| w.save_agent(&setup)).unwrap();
 
@@ -290,6 +290,9 @@ fn agents_tokens_and_limits() {
     s.write(|w| { w.add_events(a, 20, vec![used(10), used(5), limit(50.0, "week"), limit(3.0, "five_hour")])?; w.add_events(a, 10, vec![limit(40.0, "week")])?; w.add_events(b, 1, vec![used(100)]) }).unwrap();
     let limits = vec![Limit { window: "five_hour".into(), used_percent: 3.0, resets_at: Some(99) }, Limit { window: "week".into(), used_percent: 50.0, resets_at: Some(99) }];
     assert_eq!(s.agents().unwrap(), [SavedAgent { setup: setup.clone(), tested: true, abilities, limits: limits.clone() }]);
+    // Another start command is another program: nobody has tried that.
+    s.write(|w| w.save_agent(&AgentSetup { args: vec![], ..setup.clone() })).unwrap();
+    assert!(!s.agents().unwrap()[0].tested);
 
     let sum = |i, o| Tokens { input: Some(i), output: Some(o), ..Default::default() };
     let by = vec![AgentUsage { agent: "fake".into(), tokens: sum(15, 2), limits: limits.clone() }, AgentUsage { agent: "other".into(), tokens: sum(100, 1), limits: vec![] }];

@@ -16,6 +16,7 @@ workspace = true
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
+dirs.workspace = true
 loaf-agent-acp.workspace = true
 loaf-agent-claude.workspace = true
 loaf-core.workspace = true

@@ -98,6 +98,8 @@ pub enum Command {
     PublicAgents,
     /// Its chats stay. Refused while one of them runs.
     RemoveAgent { agent: AgentId },
+    /// Whether somebody has tried this agent with a real chat, and it worked.
+    SetTested { agent: AgentId, tested: bool },
     /// The user lets agents work in this folder. Asked once per project: without it no agent is started there.
     TrustFolder { folder: PathBuf },
     /// End the engine. Running chats go on, unless `stop_chats`.

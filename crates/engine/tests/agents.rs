@@ -193,3 +193,28 @@ async fn one_that_is_being_asked_when_the_engine_ends_is_ended_too() {
         assert!(!ids(&w).contains(&"deaf".into()));
     }
 }
+
+/// `loaf check`: a whole small chat, and only then the agent counts as tried.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_check_tells_whether_an_agent_works() {
+    let command = "echo pineapple > loaf-check.txt";
+    let turn = |ask: bool| json!({ "when": "Run exactly", "do": [{ "tool": { "name": "Bash", "input": { "command": command }, "output": "", "ask": ask } }, { "text": "Done." }] });
+    let script = |talk, ask| json!({ "grok": talk == Talk::Acp, "limits": { "week": 5.0 }, "turns": [turn(ask), { "when": "Count from", "do": [{ "text": "one" }, { "hang": "quiet" }] }, { "when": "Which word", "do": [{ "text": "Pineapple." }] }] });
+    for talk in [Talk::Acp, Talk::Claude] {
+        let w = World::new(talk, script(talk, true));
+        let at = w.dir.path().join("check");
+        let check = || w.loaf(&["check", "fake", "--folder", at.to_str().unwrap()]);
+        let tested = || agents(&w).into_iter().find(|a| a.id.0 == "fake").unwrap().tested;
+        let r = check();
+        assert_eq!(r["kind"], "checked", "{talk:?}: {r}");
+        let steps = r["steps"].to_string();
+        assert!(["asks before", "tokens", "can be stopped", "still knows"].iter().all(|s| steps.contains(s)) && steps.contains("tells the limits") && !steps.contains("doesn't know yet"), "{talk:?}: {steps}");
+        assert!(tested() && w.loaf(&["list"])["chats"].as_array().unwrap().is_empty());
+        // One that asks nobody any more. Its chat stays, to be looked at.
+        w.script(script(talk, false));
+        let r = check();
+        assert!(r["text"].as_str().is_some_and(|t| t.contains("without asking")) && !tested(), "{talk:?}: {r}");
+        let chats = w.loaf(&["list"])["chats"].clone();
+        assert_eq!((chats.as_array().unwrap().len(), &chats[0]["state"]), (1, &json!("closed")));
+    }
+}

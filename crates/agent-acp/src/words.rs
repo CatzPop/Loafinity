@@ -38,6 +38,8 @@ impl Tool {
             self.has_kind = true;
             self.kind = match k { "read" => ToolKind::Read, "edit" | "delete" | "move" => ToolKind::Edit, "search" => ToolKind::Search, "execute" => ToolKind::Command, "fetch" => ToolKind::Web, _ => ToolKind::Other };
         }
+        // Grok calls its helpers "other".
+        if own["name"] == "spawn_subagent" { (self.kind, self.has_kind) = (ToolKind::Agent, true); }
         // Once shown it stays as it was first told in full: later pieces repeat it with less.
         if !u["rawInput"].is_null() && !self.shown { self.input = u["rawInput"].clone(); }
         let diffs: Vec<_> = list(&u["content"]).filter(|c| c["type"] == "diff").map(|c| FileChange { path: text(&c["path"]), diff: Some(diff(c["oldText"].as_str(), c["newText"].as_str().unwrap_or_default())) }).collect();

@@ -85,9 +85,11 @@ impl<'a> Writer<'a> {
     // Agents
 
     /// Adds an agent, or changes how it is started.
+    /// Another start command is another program, and nobody has tried that.
     pub fn save_agent(&self, setup: &AgentSetup) -> Result<()> {
-        self.run("INSERT INTO agents (id, setup, abilities) VALUES (?, ?, ?) ON CONFLICT DO UPDATE SET setup = excluded.setup",
-            params![setup.id.0, serde_json::to_string(setup)?, serde_json::to_string(&Abilities::default())?])?;
+        let same = matches!(self.agent(&setup.id), Ok(Some(a)) if AgentSetup { name: setup.name.clone(), ..a.setup.clone() } == *setup);
+        self.run("INSERT INTO agents (id, setup, abilities) VALUES (?1, ?2, ?3) ON CONFLICT DO UPDATE SET setup = excluded.setup, tested = tested AND ?4",
+            params![setup.id.0, serde_json::to_string(setup)?, serde_json::to_string(&Abilities::default())?, same])?;
         Ok(())
     }
     pub fn set_abilities(&self, agent: &AgentId, abilities: &Abilities) -> Result<()> { self.change("agent", "UPDATE agents SET abilities = ? WHERE id = ?", params![serde_json::to_string(abilities)?, agent.0]) }

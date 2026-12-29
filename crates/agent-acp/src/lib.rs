@@ -13,16 +13,18 @@
 //!   id of its own, so the keeper passes it on.
 //! - Text outside a turn is saved when the next thing happens that isn't more of it. Until then it is only `Live`, so a screen that comes
 //!   later needs the unfinished block from the engine, as in a turn.
-//! - `AskLimits` that fails gives a notice in the chat each time.
-//! - A question of a helper with a session of its own comes without a `tool`: we hear nothing more of that tool.
+//! - `AskLimits` that fails gives a notice in the chat each time. Grok is also asked by the plug-in itself, when it is ready and after each turn; that says
+//!   nothing when it fails.
+//! - Grok begins a turn by itself when its work in the background is over. No message of ours belongs to it, and one sent meanwhile waits.
+//! - Grok asks about the tools of a helper in our session, so those are shown; of its other tools nothing. A helper of a helper asks in its own: that
+//!   question comes without a `tool`.
 //! - What the agent can do is known when the first `Out::Abilities` comes; `history()` says `None` before that.
 //! - Permissions an agent can only take at its start, and folders, are refused in a running chat: start the agent again.
 //!
 //! Left out, because the common events have no place for it yet: the agent's plan (its to-do list, `plan`), and the money in `usage_update`.
 //!
-//! Never seen live: Grok's own questions, its finished plan and the forms of its MCP servers (`grok`; shapes and words are from its public
-//! source, commit 2bdd1d6), how Grok takes our offer to answer forms (`elicitation`), a refused "send now", and helpers with a session of
-//! their own.
+//! Never seen live: Grok's finished plan and the forms of its MCP servers (`grok`; shapes and words are from its public source, commit 2bdd1d6),
+//! how Grok takes our offer to answer forms (`elicitation`), a refused "send now", and a stop during a turn Grok began by itself.
 //!
 //! **Version 2 of ACP** (a preview, looked at on 2026-12-26) has the message key we miss: `session/prompt` takes an `idempotencyKey`, and
 //! an agent that knows it doesn't run the message again. Our message id belongs in it, in `Acp::prompt`, the one place that writes a prompt.

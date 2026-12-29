@@ -47,9 +47,22 @@ pub fn limits(answer: &Value) -> Option<Vec<Limit>> {
 pub fn is_noise(method: &str, update: &str) -> bool {
     let Some(m) = method.strip_prefix("_x.ai/") else { return false };
     match m {
-        "session_notification" | "session/update" => matches!(update, "model_changed" | "response_started" | "reasoning_completed" | "response_completed" | "session_summary_generated" | "interaction_resolved" | "turn_completed" | "turn_usage" | "background_tasks"),
-        _ => m.starts_with("mcp/") || matches!(m, "settings/update" | "announcements/update" | "models/update" | "mcp_initialized" | "queue/changed" | "sessions/changed" | "session/prompt_complete"),
+        "session_notification" | "session/update" => matches!(update, "model_changed" | "response_started" | "reasoning_completed" | "response_completed" | "session_summary_generated" | "interaction_resolved" | "turn_completed" | "turn_usage" | "background_tasks" | "last_turn_summary" | "subagent_spawned" | "subagent_finished"),
+        _ => m.starts_with("mcp/") || matches!(m, "settings/update" | "announcements/update" | "models/update" | "mcp_initialized" | "queue/changed" | "sessions/changed" | "session/prompt_complete" | "task_backgrounded" | "task_completed"),
     }
+}
+
+/// Work that goes on by itself: its id, and what it is and whether a helper does it, or `None` when it is over. A helper Grok waits for is told in the
+/// same way; it is over before the turn is.
+pub fn background(u: &Value) -> Option<(String, Option<(String, bool)>)> {
+    let called = |keys: &[&str]| keys.iter().find_map(|k| u[*k].as_str().filter(|s| !s.trim().is_empty())).unwrap_or("work in the background").to_string();
+    Some(match u["sessionUpdate"].as_str()? {
+        "task_backgrounded" => (u["task_id"].as_str()?.into(), Some((called(&["description", "command"]), false))),
+        "task_completed" => (u["task_snapshot"]["task_id"].as_str()?.into(), None),
+        "subagent_spawned" => (u["subagent_id"].as_str()?.into(), Some((called(&["description"]), true))),
+        "subagent_finished" => (u["subagent_id"].as_str()?.into(), None),
+        _ => return None,
+    })
 }
 
 /// Its own question or finished plan, as something to ask the user.

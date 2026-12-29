@@ -152,7 +152,7 @@ impl State {
             }
             C::Agents => Reply::Agents { agents: self.picture.agents.clone() },
             C::PublicAgents => Reply::PublicAgents { agents: self.public.clone() },
-            C::TrustFolder { .. } | C::Unwatch { .. } | C::AskAgent { .. } | C::AddAgent { .. } | C::RemoveAgent { .. } | C::Quit { .. } => Reply::Ok,
+            C::TrustFolder { .. } | C::Unwatch { .. } | C::AskAgent { .. } | C::AddAgent { .. } | C::RemoveAgent { .. } | C::SetTested { .. } | C::Quit { .. } => Reply::Ok,
         })
     }
 }

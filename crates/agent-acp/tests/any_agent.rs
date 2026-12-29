@@ -329,3 +329,70 @@ fn an_approval_keeps_what_was_told_before() {
     // It may have changed since, so both are shown.
     assert_eq!(details(&mut c, json!({ "path": "b.rs" })), "a.rs\n@@ -1,1 +1,1 @@\n-one\n+two\n{\n  \"path\": \"b.rs\"\n}");
 }
+
+fn note(method: &str, u: Value) -> Value { json!({ "method": format!("_x.ai/{method}"), "params": { "sessionId": "s1", "update": u } }) }
+fn works_on(what: Value) -> Value { json!({ "method": "_x.ai/queue/changed", "params": { "sessionId": "s1", "entries": [], "runningPromptId": what } }) }
+fn states(outs: &[Out]) -> Vec<String> {
+    events(outs).iter().map(|e| match e { EventBody::TurnEnded { need: Some(Need::Waiting(w)), .. } => format!("waits for {w}"), e => kinds(&[e]).remove(0) }).collect()
+}
+
+/// As Grok 2.0.25 did it: the turn ends, the work goes on, and when that is over Grok begins a turn by itself.
+#[test]
+fn grok_goes_on_by_itself_after_work_in_the_background() {
+    let mut c = grok(spec(), grok_modes("default"));
+    let (m, first) = message();
+    c.tell(&first);
+    let request = c.last()["id"].clone();
+    c.say(works_on(json!(m)));
+    assert_eq!(c.say(note("task_backgrounded", json!({ "sessionUpdate": "task_backgrounded", "task_id": "w1", "command": "make", "description": "A build" }))), []);
+    let ended = c.say(json!({ "id": request, "result": { "stopReason": "end_turn" } }));
+    assert_eq!(states(&ended), ["waits for A build", "answered"]);
+    assert_eq!(states(&c.say(note("task_completed", json!({ "sessionUpdate": "task_completed", "task_snapshot": { "task_id": "w1" } })))), ["turn_ended:finished"]);
+    assert_eq!(c.say(works_on(json!(m))), [], "a late word about a message that is answered");
+    assert_eq!(states(&c.say(works_on(json!("remote-turn-1")))), ["turn_started"]);
+    assert!(matches!(c.p.compose(&message().1), Err(Refused::NotNow(_))));
+    c.update(chunk("It is built."));
+    let end = |stop: &str| note("session_notification", json!({ "sessionUpdate": "turn_completed", "prompt_id": "task-completed-w1", "stop_reason": stop, "usage": { "inputTokens": 7, "outputTokens": 2 } }));
+    let ended = c.say(end("end_turn"));
+    assert_eq!(states(&ended), ["text", "tokens_used", "turn_ended:finished"]);
+    assert!(ended.contains(&Out::Ready(Readiness::ForTurn)));
+    assert_eq!(c.say(works_on(Value::Null)), []);
+    // The user can stop one, and a message that breaks in ends it.
+    c.say(works_on(json!("remote-turn-2")));
+    c.tell(&ToAgent::Stop { command: CommandId::new() });
+    assert_eq!(states(&c.say(works_on(Value::Null))), ["turn_ended:stopped"]);
+    c.say(works_on(json!("remote-turn-3")));
+    let (m, ToAgent::Message { message, text, images, paths, .. }) = message() else { panic!() };
+    c.tell(&ToAgent::Message { message, text, images, paths, now: true });
+    assert_eq!(states(&c.say(works_on(json!(m)))), ["turn_ended:stopped", "turn_started", "taken_up"]);
+}
+
+#[test]
+fn a_helpers_tool_that_was_asked_about_ends_too() {
+    let mut c = grok(spec(), grok_modes("default"));
+    c.tell(&message().1);
+    let helper = |u: Value| json!({ "method": "session/update", "params": { "sessionId": "s2", "update": u } });
+    let done = |id: &str| helper(json!({ "sessionUpdate": "tool_call_update", "toolCallId": id, "status": "completed" }));
+    c.say(note("session_notification", json!({ "sessionUpdate": "subagent_spawned", "subagent_id": "h1", "description": "A helper" })));
+    c.say(permission(1, "s1", json!({ "toolCallId": "x", "title": "Run it", "kind": "execute", "rawInput": { "command": "ls" } })));
+    assert_eq!(kinds(&events(&c.say(done("x")))), ["tool_ended"]);
+    assert_eq!(c.say(done("never shown")), []);
+    // A helper that is stopped with the turn may never be told as over, and must not keep the chat waiting.
+    c.tell(&ToAgent::Stop { command: CommandId::new() });
+    let request = c.log.iter().rev().find_map(|s| if let loaf_core::keeper::Said::Out { line, .. } = s { serde_json::from_str::<Value>(line).ok().filter(|v| v["method"] == "session/prompt") } else { None }).unwrap()["id"].clone();
+    assert_eq!(states(&c.say(json!({ "id": request, "result": { "stopReason": "cancelled" } }))), ["turn_ended:stopped", "answered"]);
+}
+
+#[test]
+fn grok_is_asked_for_its_limits_without_the_user() {
+    let mut c = grok(spec(), grok_modes("default"));
+    let answer = |c: &mut Chat, r: Value| { assert_eq!(c.last()["method"], "_x.ai/account/usage"); let id = c.last()["id"].clone(); kinds(&events(&c.say(json!({ "id": id, "result": r })))) };
+    let used = |n: f64| json!({ "period": "weekly", "usedPercent": n, "resetsAtMs": 5 });
+    assert_eq!(answer(&mut c, used(1.0)), ["limits_seen"]);
+    for (r, told) in [(used(1.0), vec![]), (Value::Null, vec![]), (used(2.0), vec!["limits_seen"])] {
+        c.tell(&message().1);
+        let request = c.last()["id"].clone();
+        c.say(json!({ "id": request, "result": { "stopReason": "end_turn" } }));
+        assert_eq!(answer(&mut c, r), told);
+    }
+}

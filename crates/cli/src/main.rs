@@ -5,6 +5,7 @@
 //!
 //! Ends with 0 = done, 1 = the engine said no, 2 = a mistake in the command, 3 = no engine.
 
+mod check;
 mod client;
 mod find;
 mod show;
@@ -205,6 +206,18 @@ enum What {
         #[arg(long, requires = "agent")]
         ask: bool,
     },
+    /// Try an agent with a small real chat: does it still work as this app expects? Takes about a minute and costs a few tokens
+    Check {
+        agent: String,
+        /// Usual: a cheap one for Claude and Grok, and the agent's own choice for others
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        effort: Option<String>,
+        /// Where it works. Agents run things that a folder sets up, so not somebody else's (usual: an empty one of this app)
+        #[arg(long)]
+        folder: Option<PathBuf>,
+    },
     /// Add or remove an agent, or look for one in the public list
     #[command(subcommand)]
     Agent(AgentWhat),
@@ -306,6 +319,7 @@ async fn run(cli: Cli) -> Result<()> {
             let chat = find::chat(&c.picture, &chat)?;
             return watch::run(&mut c, chat, watch::Options { after, only_new: new, until_rest, json: as_json }).await;
         }
+        What::Check { agent, model, effort, folder } => return check::run(&mut c, check::Options { agent: agent.into(), folder, model, effort, json: as_json }).await,
         What::Areas => {
             let p = &c.picture;
             return print(&if as_json { json!({ "kind": "areas", "projects": p.projects, "areas": p.areas }).to_string() + "\n" } else { show::areas(p) });

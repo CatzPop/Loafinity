@@ -1,0 +1,157 @@
+//! `loaf check`: a small real chat that tells in about a minute whether an agent still works as this app expects. It costs a few tokens.
+//!
+//! The words it sends are fixed, so what is allowed is known: only the one command it asked for gets a yes.
+
+use crate::{client::Client, find, show};
+use anyhow::{Result, anyhow, bail, ensure};
+use loaf_core::{command::*, event::*, ids::*};
+use serde_json::{Value, json};
+use std::{collections::BTreeSet, path::PathBuf, time::Duration};
+use tokio::time::{Instant, timeout_at};
+
+/// The word to be found again after the agent was started anew, and the file it is written in.
+const WORD: &str = "pineapple";
+const FILE: &str = "loaf-check.txt";
+const TURN: Duration = Duration::from_secs(120);
+/// Limits may come after the turn.
+const LIMITS: Duration = Duration::from_secs(10);
+
+pub struct Options { pub agent: AgentId, pub folder: Option<PathBuf>, pub model: Option<String>, pub effort: Option<String>, pub json: bool }
+
+/// A cheap one of the agents we know, so that a check never uses up a plan.
+fn cheap(agent: &AgentId) -> Option<(&'static str, &'static str)> { match agent.0.as_str() { "claude" => Some(("haiku", "low")), "grok" => Some(("grok-4.7", "low")), _ => None } }
+
+struct Check<'a> { c: &'a mut Client, json: bool, steps: Vec<Value>, chat: Option<ChatId>, seen: Vec<EventBody>, live: bool, /** The agent isn't to blame: a limit, or nobody signed in. */ not_its_fault: bool }
+
+pub async fn run(c: &mut Client, o: Options) -> Result<()> {
+    let folder = match o.folder { Some(f) => find::absolute(&f)?, None => dirs::cache_dir().ok_or_else(|| anyhow!("the system names no folder for this; name one with --folder"))?.join("Loafinity").join("check") };
+    let mut k = Check { c, json: o.json, steps: vec![], chat: None, seen: vec![], live: false, not_its_fault: false };
+    let done = k.all(&o.agent, folder, o.model, o.effort).await;
+    let works = done.is_ok();
+    if let Err(e) = &done { k.step(false, &format!("{e:#}"))?; }
+    // One that failed stays, to be looked at.
+    if let Some(chat) = k.chat { k.c.ask(if works { Command::Delete { chat } } else { Command::Close { chat } }).await?; }
+    if works || !k.not_its_fault { k.c.ask(Command::SetTested { agent: o.agent.clone(), tested: works }).await?; }
+    let Err(why) = done else {
+        return if k.json { crate::print(&format!("{}\n", json!({ "kind": "checked", "agent": o.agent, "steps": k.steps }))) } else { Ok(()) };
+    };
+    let see = k.chat.map_or(String::new(), |c| format!("; see `loaf history {}`", find::short(c)));
+    bail!("{} doesn't work as expected: {why:#}{see}", o.agent)
+}
+
+impl Check<'_> {
+    fn step(&mut self, ok: bool, what: &str) -> Result<()> {
+        if ok { self.steps.push(json!(what)); }
+        if self.json { Ok(()) } else { crate::print(&format!("{}  {}\n", if ok { "ok" } else { "NO" }, show::clean(what))) }
+    }
+
+    async fn all(&mut self, agent: &AgentId, folder: PathBuf, model: Option<String>, effort: Option<String>) -> Result<()> {
+        self.c.ask(Command::AskAgent { agent: agent.clone() }).await?;
+        let Reply::Agents { agents } = self.c.ask(Command::Agents).await? else { bail!("the engine gave a strange answer") };
+        let a = agents.into_iter().find(|a| a.id == *agent).ok_or_else(|| anyhow!("there is no agent {agent}"))?.abilities;
+        self.step(true, &format!("it starts: version {}, {} models", a.version.as_deref().unwrap_or("not told"), a.models.len()))?;
+        let usual = cheap(agent).filter(|_| model.is_none());
+        if let Some((m, _)) = usual {
+            ensure!(a.models.iter().any(|x| x.id == m), "it doesn't have the model {m} any more; name a cheap one with --model");
+            ensure!(a.costs_extra(m) != Some(true), "{m} costs extra money now; if that is all right, name it with --model");
+        }
+        let (model, effort) = (model.or(usual.map(|u| u.0.into())), effort.or(usual.map(|u| u.1.into())));
+
+        std::fs::create_dir_all(&folder)?;
+        let file = folder.join(FILE);
+        if file.exists() { std::fs::remove_file(&file)?; }
+        self.c.ask(Command::TrustFolder { folder: folder.clone() }).await?;
+        let text = format!("Run exactly this one shell command and nothing else: echo {WORD} > {FILE}\nThen say in one short sentence that it is done.");
+        let Reply::Started { chat, .. } = self.c.ask(Command::Start { agent: agent.clone(), folder, text: Some(text), attachments: vec![], model, effort, permissions: Permissions::AskFirst, folders: vec![] }).await? else { bail!("the engine gave a strange answer") };
+        self.chat = Some(chat);
+        self.c.ask(Command::Watch { chat, after_seq: 0 }).await?;
+        let asked = |e: &EventBody| matches!(e, EventBody::Asked { .. } | EventBody::TurnEnded { .. });
+        self.until("it to ask before it runs a command", 0, asked).await?;
+        ensure!(self.seen.iter().any(|e| matches!(e, EventBody::Asked { .. })) && !file.exists(), "it ran a command without asking");
+        self.step(true, "it asks before it runs a command")?;
+        let end = self.turn(chat, 0).await?;
+        ensure!(end == TurnEnd::Finished, "the turn didn't end well: {end:?}");
+        ensure!(self.seen.iter().any(|e| matches!(e, EventBody::ToolEnded { ok: true, .. })), "the command didn't run");
+        ensure!(self.live && self.seen.iter().any(|e| matches!(e, EventBody::Text { .. })), "its answer didn't come while it was written");
+        self.step(true, "the command runs after a yes, and the answer comes while it is written")?;
+        ensure!(self.seen.iter().any(|e| matches!(e, EventBody::TokensUsed { tokens } if tokens.input.is_some_and(|n| n > 0))), "it doesn't tell how many tokens it used");
+        self.step(true, "it tells how many tokens it used")?;
+
+        let from = self.send(chat, "Count from 1 to 400, each number written as an English word on its own line. No tools.").await?;
+        self.until("the next turn", from, |e| matches!(e, EventBody::TurnStarted)).await?;
+        self.c.ask(Command::Stop { chat }).await?;
+        match self.turn(chat, from).await? {
+            TurnEnd::Stopped => self.step(true, "a turn can be stopped")?,
+            TurnEnd::Finished => self.step(true, "stopping wasn't tried: the turn was over too soon")?,
+            other => bail!("a stopped turn ended in another way: {other:?}"),
+        }
+
+        self.c.ask(Command::Close { chat }).await?;
+        self.c.ask(Command::Resume { chat }).await?;
+        let from = self.send(chat, "Which word did that first command write into the file? Answer with that word only, and use no tools.").await?;
+        let end = self.turn(chat, from).await?;
+        ensure!(end == TurnEnd::Finished, "after it was started again, the turn didn't end well: {end:?}");
+        ensure!(self.seen[from..].iter().any(|e| matches!(e, EventBody::Text { text, .. } if text.to_lowercase().contains(WORD))), "started again, it doesn't know what was said before");
+        self.step(true, "started again, it still knows the chat")?;
+
+        let limits = |e: &EventBody| matches!(e, EventBody::LimitsSeen { .. });
+        let told = self.seen.iter().any(limits) || a.ask_limits && self.look(0, LIMITS, limits).await?;
+        self.step(true, if told { "it tells the limits of the plan" } else { "it tells no limits of a plan" })?;
+        let new: BTreeSet<_> = self.seen.iter().filter_map(|e| if let EventBody::Unknown { line } = e { Some(called(line)) } else { None }).collect();
+        if !new.is_empty() { self.step(true, &format!("it says things this app doesn't know yet: {}", new.into_iter().collect::<Vec<_>>().join(", ")))?; }
+        if file.exists() { std::fs::remove_file(&file)?; }
+        Ok(())
+    }
+
+    /// Gives how many events came before it.
+    async fn send(&mut self, chat: ChatId, text: &str) -> Result<usize> {
+        let from = self.seen.len();
+        self.c.ask(Command::Send { chat, text: text.into(), attachments: vec![], when: When::Soon }).await?;
+        Ok(from)
+    }
+
+    /// Reads on until one of the events from `from` on is such a one. `false`: none came in time.
+    async fn look(&mut self, from: usize, within: Duration, is: impl Fn(&EventBody) -> bool) -> Result<bool> {
+        let end = Instant::now() + within;
+        loop {
+            if self.seen[from..].iter().any(&is) { return Ok(true); }
+            let Ok(m) = timeout_at(end, self.c.next()).await else { return Ok(false) };
+            match m? {
+                None => bail!("the engine is gone"),
+                Some(FromEngine::Event { event }) if Some(event.chat) == self.chat => self.seen.push(event.body),
+                Some(FromEngine::Live { chat, live: Live::Text { .. } }) if Some(chat) == self.chat => self.live = true,
+                Some(_) => {}
+            }
+        }
+    }
+    async fn until(&mut self, what: &str, from: usize, is: impl Fn(&EventBody) -> bool) -> Result<()> { ensure!(self.look(from, TURN, is).await?, "waited {} seconds for {what}", TURN.as_secs()); Ok(()) }
+
+    /// To the end of the turn that began behind `from`. A yes goes only to the command of this check.
+    async fn turn(&mut self, chat: ChatId, from: usize) -> Result<TurnEnd> {
+        let mut answered = BTreeSet::new();
+        loop {
+            let open = |seen: &[EventBody], answered: &BTreeSet<AskId>| seen.iter().find_map(|e| match e { EventBody::Asked { ask } if !answered.contains(&ask.id) => Some(ask.clone()), _ => None });
+            if let Some(ask) = open(&self.seen[from..], &answered) {
+                let AskWhat::Approval { options, .. } = &ask.what else { bail!("it asks something it wasn't told to ask: {}", ask.title) };
+                ensure!(ask.details.contains(&format!("echo {WORD} > {FILE}")), "it wants to do something it wasn't told to do: {}", ask.title);
+                let yes = options.iter().find(|o| o.what == ChoiceKind::AllowOnce).ok_or_else(|| anyhow!("it offers no simple yes"))?;
+                self.c.ask(Command::Answer { chat, ask: ask.id.clone(), answer: Answer::Choice { id: yes.id.clone(), reason: None } }).await?;
+                answered.insert(ask.id);
+                continue;
+            }
+            let done = answered.clone();
+            self.until("the end of the turn", from, |e| matches!(e, EventBody::TurnEnded { .. }) || matches!(e, EventBody::Asked { ask } if !done.contains(&ask.id))).await?;
+            if open(&self.seen[from..], &answered).is_some() { continue; }
+            let end = self.seen[from..].iter().find_map(|e| if let EventBody::TurnEnded { end, .. } = e { Some(end.clone()) } else { None });
+            if let Some(TurnEnd::Failed { why: FailWhy::Limit | FailWhy::SignIn, .. }) = end { self.not_its_fault = true; }
+            if let Some(end) = end { return Ok(end); }
+        }
+    }
+}
+
+/// What kind of line it is, without what is in it.
+fn called(line: &str) -> String {
+    let v: Value = serde_json::from_str(line).unwrap_or_default();
+    let all: Vec<_> = [&v["method"], &v["type"], &v["subtype"], &v["params"]["update"]["sessionUpdate"]].into_iter().filter_map(Value::as_str).collect();
+    if all.is_empty() { "a line without a name".into() } else { all.join(" ") }
+}

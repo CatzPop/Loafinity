@@ -4,14 +4,14 @@ Research of 2026-12-26 for the core design. How sure each fact is:
 - **[seen]** seen on this PC. **[catz]** what Catz Code's working code relies on today; not tried again for this file.
 - **[source]** read in the agent's own source code. **[docs]** only from its official docs.
 
-Live tests so far, all 2026-12-26 with the user's OK: four tiny Claude chats on Haiku and four tiny
-Grok chats on Grok 4.7.
+Live tests so far, with the user's OK: on 2026-12-26 four tiny Claude chats on Haiku and four tiny Grok chats on Grok 4.7; on 2026-12-29 about
+fifteen of each through the engine and `loaf` (Claude Code 2.1.358, Grok Build 2.0.25). Whether an agent still fits: `loaf check claude`.
 
 ## Side by side
 | | Claude Code | Grok Build | OpenCode | Codex |
 |---|---|---|---|---|
 | Connection | own, JSON lines | ACP v1 | ACP v1 | own (app-server); an ACP adapter exists |
-| On this PC | 2.1.354 [seen] | 2.0.25 [seen] | not installed [seen] | program not found, a login file is there [seen] |
+| On this PC | 2.1.358 [seen] | 2.0.25 [seen] | not installed [seen] | program not found, a login file is there [seen] |
 | Approval choices | allow, allow with a remembered rule, deny with a reason | once, always, reject | once, always, reject | once, for the session, with a rule, more |
 | Message during a turn | read in the same turn, held, or interrupts: our choice | waits in Grok's line; `sendNow` ends the turn first | refused with an error | can be added to the running turn |
 | Resume by id | yes | yes | yes | yes |
@@ -39,6 +39,17 @@ Grok chats on Grok 4.7.
   names the Claude chat that started this one, so a normal start may not have it. The times of the `queue-operation` lines do tell the runs apart.
 - **The same message sent again with the same `uuid` was run again.** Claude doesn't stop doubles. But the engine can: look for the
   `uuid` in the history before sending again.
+
+**Seen live, 2.1.358, through the engine**
+- Questions (two at once, one with several answers), "send now", and changing model, effort and permissions in a running chat.
+- "Always allow all edits": Claude tells of its new way of working, and the chat keeps it after a resume. A rule for a command goes in the project's
+  `.claude/settings.local.json`.
+- Work in the background: told when it begins and ends, and Claude begins a turn by itself after it. Helpers, and helpers of helpers: all their
+  approvals come to us.
+- A message sent during a tool and then a stop: Claude keeps the message and gives it a turn of its own.
+- Planned with `CronCreate`: **still there after `--resume`**, though the tool says it dies with Claude.
+- Its MCP servers start with the program, before the first turn.
+- **Ended by force while a command ran**: the command ended too, and after a resume Claude knew it was cut off and didn't run it again.
 
 **From docs and Catz Code**
 - **The types of all lines** are public: `sdk.d.ts` in the npm package `@anthropic-ai/claude-agent-sdk` (0.3.358 was read). [docs]
@@ -91,6 +102,15 @@ Started with `grok --no-auto-update agent --no-leader stdio`. Has a Windows vers
   a message arrived. **The same id sent again was run again**, as with Claude.
 - It read the project's instruction file and started the MCP servers set up on this PC, though we passed none.
 
+**Seen live, 2.0.25, through the engine**
+- Its own questions (`_x.ai/ask_user_question`), and changing model and effort in a running chat. It has no "edits ok".
+- **"Always" is forgotten** when the chat is opened again, both for edits and for commands.
+- **Work in the background**: `task_backgrounded` and `task_completed`, for helpers `subagent_spawned` and `subagent_finished`. After it Grok **begins a
+  turn by itself**: `queue/changed` names it with an id that isn't ours, and `turn_completed` ends it, tokens included.
+- A helper has a session of its own. Grok asks for its tools in ours, but tells how they ended only in the helper's.
+- It named no tool for planning turns, so nothing is lost when an idle Grok is ended.
+- **Ended by force while a command ran**: as with Claude.
+
 **Only from docs or source**
 - Auto and always-approve can be set per chat with `_meta`. [docs] The live chat listed only the modes Agent, Plan and Ask. [seen]
 - The public source (2026-09-29) is of another build than the installed one; it was wrong about sign-in and limits. Don't build on it.
@@ -117,8 +137,7 @@ The user has no access. The program is not on the path, and `~/.codex/auth.json`
 5. **An open approval doesn't survive the agent's own death.** It must then show as gone, not as still waiting.
 
 ## Still to see for ourselves
-- Grok and Claude: a crash while a command is running, not only while an approval waits.
-- Grok: auto and always-approve over ACP; a question to the user; images.
+- Grok: auto and always-approve over ACP; images; its finished plan.
 - OpenCode, or another ACP agent, added with only a name and a start command.
 
 ## Sources

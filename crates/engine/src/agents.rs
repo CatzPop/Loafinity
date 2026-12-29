@@ -168,6 +168,12 @@ impl Heart {
         });
     }
 
+    pub(crate) fn set_tested(&mut self, id: CommandId, agent: &AgentId, tested: bool) -> Result<Reply, Problem> {
+        self.done(id, |w| w.set_tested(agent, tested))?;
+        self.agent_changed(agent);
+        Ok(Reply::Ok)
+    }
+
     /// Also one that can't be read. Without it, nobody would know how to read the log of a running chat after a restart.
     pub(crate) fn remove_agent(&mut self, id: CommandId, agent: &AgentId) -> Result<Reply, Problem> {
         if self.runs_a_chat(agent)? { return Err(failed("a chat with this agent is running; close the chat first")); }

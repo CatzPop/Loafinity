@@ -22,8 +22,8 @@ const AFTER_NOT_SAVED: Duration = Duration::from_secs(5);
 /// Where Claude keeps its history, when it isn't the usual place.
 const CLAUDE_FOLDER: &str = "CLAUDE_CONFIG_DIR";
 const DAY: Millis = 24 * 60 * 60 * 1000;
-/// Claude's tool that plans turns for later. By its docs the next agent of a chat takes up what an earlier one planned; the tool's own words say it is gone.
-/// Until that is tried, nothing depends on the one or the other but how long an agent stays.
+/// Claude's tool that plans turns for later. The next agent of a chat takes up what an earlier one planned (seen with 2.1.358, though the tool's own words say
+/// it is gone). But nothing comes while no agent runs.
 const PLANS: &str = "CronCreate";
 /// Until when such a turn may still come.
 fn planned_until(input: &Value, at: Millis) -> Millis {
@@ -123,6 +123,8 @@ pub(crate) struct Run {
     looked_before: bool,
     /// The user allowed it something that the next run wouldn't know. A way of working is one only until Claude tells of it: then the chat keeps it.
     allowed_here: (bool, bool),
+    /// Of the open questions of an ACP agent: the answers that allow something for good. Grok forgets it with its end (seen with 2.0.25), of others nobody knows.
+    for_good: HashSet<(AskId, String)>,
     /// As the chat has them, so far as this run's log tells.
     permissions: Permissions,
     /// Its program, when that began, and when it first began a turn and a tool.
@@ -163,7 +165,7 @@ impl Run {
         let start = Start { program, spec: KeeperSpec { run: spec.run, chat, launch: plugin.launch(), log, pipe }, file, fresh: saved == 0 };
         Self {
             chat, agent, talk, spec, start, plugin, link: 0, to: None, goal: None, open: false, lost: 0, at: 0, saved, shown: saved, ready: Readiness::No, was_ready: false, history_has: (HashSet::new(), false), looked_back: false, given_up: false, undelivered: vec![], passed_on: HashSet::new(), not_back: HashSet::new(), on_way: HashSet::new(), taken: HashSet::new(),
-            again: None, orders: vec![], answering: vec![], answered: vec![], resuming: vec![], closing: vec![], deleting: vec![], restarting: vec![], unanswered: vec![], fewer_unanswered: false, unread: false, had: vec![], records: vec![], extra: vec![], order: vec![], unfinished: vec![], tools: HashSet::new(), undone: None, wakes: 0, planned: 0, looked_before: false, allowed_here: (false, false), permissions, pid: 0, began: 0, first_turn: None, first_tool: None, last: 0, resting: false, quitting: false, told_to_end: false, ended: false, abilities: None, stir: false, timer: false,
+            again: None, orders: vec![], answering: vec![], answered: vec![], resuming: vec![], closing: vec![], deleting: vec![], restarting: vec![], unanswered: vec![], fewer_unanswered: false, unread: false, had: vec![], records: vec![], extra: vec![], order: vec![], unfinished: vec![], tools: HashSet::new(), undone: None, wakes: 0, planned: 0, looked_before: false, allowed_here: (false, false), for_good: HashSet::new(), permissions, pid: 0, began: 0, first_turn: None, first_tool: None, last: 0, resting: false, quitting: false, told_to_end: false, ended: false, abilities: None, stir: false, timer: false,
         }
     }
 
@@ -335,6 +337,8 @@ impl Run {
             _ => {}
         }
         match e {
+            EventBody::Asked { ask } if self.talk == Talk::Acp => if let AskWhat::Approval { options, .. } = &ask.what { self.for_good.extend(options.iter().filter(|o| o.what == ChoiceKind::AllowAlways).map(|o| (ask.id.clone(), o.id.clone()))); },
+            EventBody::AskAnswered { ask, answer: Answer::Choice { id, .. } } if self.for_good.contains(&(ask.clone(), id.clone())) => self.allowed_here.0 = true,
             EventBody::TurnStarted => { self.first_turn.get_or_insert(at); self.undone = Some(true); }
             EventBody::SettingChanged { setting: Setting::Permissions(p) } => (self.permissions, self.allowed_here.1) = (*p, false),
             EventBody::TurnEnded { end, need } => self.undone = Some(*end == TurnEnd::CutOff || matches!(need, Some(Need::Waiting(_)))),
@@ -447,14 +451,14 @@ impl Run {
         // Without a turn nobody asked it for anything yet: what it started is its own.
         loaf_keeper::left_running(self.spec.run, (self.pid, self.began), self.first_turn.or_else(|| self.undone.is_none().then(now)), self.first_tool)
     }
-    /// What is lost when it is ended now and its chat goes on with another one, in words for the user. "Always" is known only of Claude.
+    /// What is lost when it is ended now and its chat goes on with another one, in words for the user.
     fn lost_with_it(&self) -> Option<String> {
         let lost: Vec<_> = [
             match self.left_running() {
                 Ok(p) => p.map(|p| format!("a program it started ({p}) ends too")),
                 Err(e) => { tracing::debug!(run = %self.spec.run, "its programs can't be told: {e}"); Some("a program it started may end too".into()) }
             },
-            (self.allowed_here != (false, false)).then(|| "it asks again for what you allowed only for this session".into()),
+            (self.allowed_here != (false, false)).then(|| if self.talk == Talk::Acp { "it may ask again for what you allowed for good" } else { "it asks again for what you allowed only for this session" }.into()),
             (self.wakes >= now()).then(|| "if it was to wake up by itself soon, it doesn't".into()),
             (self.planned >= now()).then(|| "what it planned for later doesn't come while no agent runs".into()),
         ].into_iter().flatten().collect();
@@ -922,6 +926,22 @@ mod tests {
             let line = line.to_string();
             r.record(Record { pos, at: 1, what: if out { Said::Out { id: format!("answer:{pos}").as_str().into(), line } } else { Said::In { line, cut: false } } });
             assert_eq!(r.allowed_here, (false, only_here), "after record {pos}");
+        }
+    }
+
+    /// Grok asked again after its chat was opened anew, so it isn't ended just for being idle, and the user is told when it has to be.
+    #[test]
+    fn what_an_acp_agent_may_do_for_good_ends_with_it() {
+        let agent = Launch { program: "agent".into(), args: vec![], env: Default::default(), cwd: "C:/work".into() };
+        let spec = RunSpec { run: RunId::new(), agent, resume: None, new_session: SessionId("s".into()), folders: vec![], model: None, effort: None, permissions: Permissions::default(), note: None, home: "C:/home".into() };
+        let choice = |id: &str, what| Choice { id: id.into(), what, label: id.into() };
+        let options = vec![choice("once", ChoiceKind::AllowOnce), choice("always", ChoiceKind::AllowAlways)];
+        let ask = Ask { id: "q".into(), tool: None, title: "t".into(), details: String::new(), what: AskWhat::Approval { options, deny_with_reason: false } };
+        for (talk, id, lost) in [(Talk::Acp, "once", false), (Talk::Acp, "always", true), (Talk::Claude, "always", false)] {
+            let mut r = Run::new(ChatId::new(), ("a".into(), talk), spec.clone(), "x.log".into(), "p".into(), Err("none".into()), 0);
+            r.happened(1, &EventBody::Asked { ask: ask.clone() });
+            r.happened(2, &EventBody::AskAnswered { ask: ask.id.clone(), answer: Answer::Choice { id: id.into(), reason: None } });
+            assert_eq!(r.allowed_here.0, lost, "{talk:?} {id}");
         }
     }
 

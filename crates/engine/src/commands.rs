@@ -68,6 +68,7 @@ impl Heart {
             Command::PublicAgents => return self.public_agents(screen, id),
             Command::TrustFolder { folder } => self.trust(id, &folder),
             Command::RemoveAgent { agent } => self.remove_agent(id, &agent),
+            Command::SetTested { agent, tested } => self.set_tested(id, &agent, tested),
             Command::Agents if self.looks_for_the_first_time() => return self.agents_later(screen, id),
             Command::Watch { chat, after_seq } => match self.chat(chat) {
                 Ok(_) => {
