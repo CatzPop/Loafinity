@@ -161,7 +161,8 @@ the engine waits for it only where it looks for a program). What that doesn't co
 - The PATH stays as it is when the shell also writes something else, like a greeting, needs more than 8 seconds, or doesn't know `-ilc` (`tcsh`).
 - What a tool like `direnv` or `mise` sets only when the shell shows its prompt is missing.
 - It is asked once, also when that failed: a PATH that is changed later, or a shell that was only slow that time, counts after the next start of the engine.
-- An engine that is killed within those 8 seconds leaves a shell that hangs behind. One that ends by itself takes it along.
+- An engine that is killed within those 8 seconds leaves a shell that hangs behind. One that ends by itself takes it along,
+  and starts no agent that waited for the shell: the next engine does. Only a shell that can't be ended, as on a network drive that is gone, stays until it can.
 
 ## Build choices
 - Rust; one workspace, small crates: `core` (events, commands, what a plug-in must offer), `pipe` (named pipes only this

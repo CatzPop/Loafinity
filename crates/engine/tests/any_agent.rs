@@ -304,3 +304,32 @@ fn a_shell_that_hangs_ends_with_the_engine() {
     wait_for("the shell is gone", || unsafe { libc::kill(asked, 0) } != 0);
     assert!(!w.log().contains("no answer within"), "it ended by itself before the engine did, so this proves nothing");
 }
+
+/// The engine ends while a chat waits for the shell. Started without its answer, the agent wouldn't be found.
+#[cfg(unix)]
+#[test]
+fn a_chat_that_waits_for_the_shell_is_started_by_the_next_engine() {
+    let quits_in_time = || {
+        let mut w = World::asleep(Talk::Acp, json!({}));
+        let (bin, shell, asked) = (w.dir.path().join("bin"), w.dir.path().join("shell"), w.dir.path().join("asked"));
+        std::fs::create_dir(&bin).unwrap();
+        system::script(&bin.join("made-up-agent"), &format!("exec '{}' \"$@\"", program("loaf-fake-agent").display()));
+        let setup = AgentSetup { program: "made-up-agent".into(), ..w.setup() };
+        w.store().write(|w| w.save_agent(&setup)).unwrap();
+        w.env = vec![("PATH".into(), "/usr/bin:/bin".into()), ("SHELL".into(), shell.to_str().unwrap().into())];
+        system::script(&shell, &format!("echo asked > '{}'\nsleep 600", asked.display()));
+        w.start_engine();
+        wait_for("the shell is asked", || asked.exists());
+        let chat = w.start("hello");
+        assert_eq!(w.loaf(&["quit"])["kind"], "ok");
+        assert!(w.wait_engine());
+        // The PC was so busy that the shell's time was over first, and then the agent is rightly not found.
+        if w.log().contains("no answer within") { return false; }
+        system::script(&shell, &format!("PATH='{}':$PATH; export PATH\neval \"$2\"", bin.display()));
+        w.start_engine();
+        assert_eq!(text(&w.at_rest(&chat)), "You said: hello", "{}", w.log());
+        w.loaf(&["close", &chat]);
+        true
+    };
+    assert!((0..5).any(|_| quits_in_time()), "the engine never quit in time");
+}

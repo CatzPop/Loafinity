@@ -126,8 +126,8 @@ pub fn run(o: Options) -> Result<()> {
     if let Err(e) = &keeper { tracing::error!("{e}"); }
     // On this thread, not on one of the runtime's: the database makes it wait.
     let end = runtime.block_on(heart::run(store, o, keeper, listener));
-    loaf_keeper::stop_login_path();
-    end?;
+    search::stop();
+    // Also after an error: a runtime that is only dropped waits for good for a file or a shell that doesn't answer.
     runtime.shutdown_timeout(Duration::from_secs(1));
-    Ok(())
+    Ok(end?)
 }
