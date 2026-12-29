@@ -288,3 +288,19 @@ fn an_agent_only_the_users_shell_knows_is_found_and_runs() {
         w.kill_engine();
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn a_shell_that_hangs_ends_with_the_engine() {
+    let mut w = World::asleep(Talk::Acp, json!({}));
+    let (shell, pid) = (w.dir.path().join("shell"), w.dir.path().join("pid"));
+    system::script(&shell, &format!("echo $$ > '{}'\nsleep 600", pid.display()));
+    w.env = vec![("SHELL".into(), shell.to_str().unwrap().into())];
+    w.start_engine();
+    let mut asked = 0;
+    wait_for("the shell is asked", || { asked = std::fs::read_to_string(&pid).ok().and_then(|p| p.trim().parse().ok()).unwrap_or(0); asked > 0 });
+    assert_eq!(w.loaf(&["quit"])["kind"], "ok");
+    assert!(w.wait_engine());
+    wait_for("the shell is gone", || unsafe { libc::kill(asked, 0) } != 0);
+    assert!(!w.log().contains("no answer within"), "it ended by itself before the engine did, so this proves nothing");
+}

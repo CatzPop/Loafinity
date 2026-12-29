@@ -7,11 +7,14 @@
 use crate::{procs::end_tree, spawn::{keep_files_from_new_programs, ok, spawn, usual_signals}};
 use std::{
     env, ffi::{CStr, OsStr}, io::{self, Read}, mem::{MaybeUninit, zeroed}, os::{fd::AsRawFd, unix::{ffi::OsStrExt, process::CommandExt}}, path::{Path, PathBuf},
-    process::{ChildStdout, Command, Stdio}, thread::sleep, time::{Duration, Instant},
+    process::{ChildStdout, Command, Stdio}, sync::{Mutex, MutexGuard}, thread::sleep, time::{Duration, Instant},
 };
 
 /// The PC can be busy, as right after the login. But `loaf` is told after 10 seconds that the agents are still being looked for.
 const WITHIN: Duration = Duration::from_secs(8);
+/// Any shell can run this. `sh` writes the PATH, because not every shell writes its own the same way; and it is started through `env`, because it isn't in
+/// the same place everywhere. The marks show whether something else was written, also without a line end.
+const TELL: &str = r#"/usr/bin/env sh -c 'printf "<loaf:%s>\n" "$PATH"'"#;
 /// No PATH is that long.
 const MOST: usize = 128 << 10;
 
@@ -43,11 +46,20 @@ fn join(ours: Option<&OsStr>, theirs: &str) -> io::Result<Option<String>> {
     env::join_paths(all).map_err(io::Error::other)?.into_string().map(Some).map_err(|_| io::Error::other("the PATH is no text"))
 }
 
+/// The shell that is being asked; 0: none.
+static ASKED: Mutex<i32> = Mutex::new(0);
+fn asked() -> MutexGuard<'static, i32> { ASKED.lock().unwrap_or_else(|e| e.into_inner()) }
+
+/// Before this program ends: one that hangs would stay for good, because nobody else ends it.
+pub fn stop_login_path() {
+    let pid = asked();
+    if *pid > 0 { end_tree(*pid); }
+}
+
 fn ask(shell: &Path, home: Option<&Path>, within: Duration) -> io::Result<String> {
     let mut c = Command::new(shell);
-    // As a person's (`-i`) too: `.zshrc` is read only then, and most installers write there. `printenv` and not `$PATH`, which not every shell writes the
-    // same way; and through `env`, because it isn't in the same place everywhere.
-    c.args(["-ilc", "/usr/bin/env printenv PATH"]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    // As a person's (`-i`) too: `.zshrc` is read only then, and most installers write there.
+    c.args(["-ilc", TELL]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
     if let Some(h) = home { c.env("HOME", h).current_dir(h); }
     // SAFETY: between `fork` and `exec`, so only what needs no memory and no lock.
     unsafe { c.pre_exec(|| {
@@ -59,10 +71,15 @@ fn ask(shell: &Path, home: Option<&Path>, within: Duration) -> io::Result<String
     }) };
     let mut child = spawn(&mut c)?;
     let pid = child.id().cast_signed();
+    *asked() = pid;
     let said = child.stdout.take().ok_or_else(|| io::Error::other("it has no output")).and_then(|out| listen(out, pid, within));
     // Also what its files started and left behind, as if the terminal was closed. It is still in the system's list, so its number is no stranger's.
     end_tree(pid);
-    let status = child.wait()?;
+    let status = {
+        let mut asked = asked();
+        *asked = 0;
+        child.wait()?
+    };
     let said = said?;
     if !status.success() { return Err(io::Error::other(format!("it ended with an error ({status})"))); }
     only_a_path(said).ok_or_else(|| io::Error::other("it says something else than its PATH"))
@@ -102,11 +119,11 @@ fn has_ended(pid: i32) -> io::Result<bool> {
     }
 }
 
-/// A greeting without a line end would stick to the first folder, and one before or behind it makes more than one line.
+/// With nothing before, behind or in it.
 fn only_a_path(said: Vec<u8>) -> Option<String> {
     let text = String::from_utf8(said).ok()?;
-    let path = text.strip_suffix('\n')?;
-    (path.starts_with('/') && !path.contains(char::is_control)).then(|| path.into())
+    let path = text.strip_prefix("<loaf:")?.strip_suffix(">\n")?;
+    (!path.contains(char::is_control)).then(|| path.into())
 }
 
 #[cfg(test)]
@@ -132,6 +149,7 @@ mod tests {
         assert_eq!(says(set).unwrap(), "/made/up:/usr/bin:/bin");
         assert_eq!(says(&format!("{set}; echo a complaint >&2")).unwrap(), "/made/up:/usr/bin:/bin");
         assert_eq!(says(&format!("{set}; read line; [ $? = 0 ] || PATH=/nobody:$PATH")).unwrap(), "/nobody:/made/up:/usr/bin:/bin", "it waits for somebody");
+        assert_eq!(says("PATH=:bin:/usr/bin:/bin; export PATH").unwrap(), ":bin:/usr/bin:/bin");
         for (first, why) in [
             (format!("{set}; echo Good morning"), "something else"),
             (format!("{set}; printf Hello"), "something else"),

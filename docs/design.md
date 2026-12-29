@@ -160,7 +160,8 @@ An app from the Dock or a menu gets a short PATH, so the engine asks the user's 
 the engine waits for it only where it looks for a program). What that doesn't cover, and `engine.log` then says why:
 - The PATH stays as it is when the shell also writes something else, like a greeting, needs more than 8 seconds, or doesn't know `-ilc` (`tcsh`).
 - What a tool like `direnv` or `mise` sets only when the shell shows its prompt is missing.
-- A PATH that is changed later is seen after the next start of the engine.
+- It is asked once, also when that failed: a PATH that is changed later, or a shell that was only slow that time, counts after the next start of the engine.
+- An engine that is killed within those 8 seconds leaves a shell that hangs behind. One that ends by itself takes it along.
 
 ## Build choices
 - Rust; one workspace, small crates: `core` (events, commands, what a plug-in must offer), `pipe` (named pipes only this

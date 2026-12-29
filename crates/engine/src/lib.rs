@@ -125,7 +125,9 @@ pub fn run(o: Options) -> Result<()> {
     let keeper = loaf_keeper::place(&o.data.join("keeper"), &o.keeper).map(|path| Program { path, together: Some(Together::new(&o.data, o.memory)) }).map_err(|e| format!("the program that holds agents can't be used ({}): {e}", o.keeper.display()));
     if let Err(e) = &keeper { tracing::error!("{e}"); }
     // On this thread, not on one of the runtime's: the database makes it wait.
-    runtime.block_on(heart::run(store, o, keeper, listener))?;
+    let end = runtime.block_on(heart::run(store, o, keeper, listener));
+    loaf_keeper::stop_login_path();
+    end?;
     runtime.shutdown_timeout(Duration::from_secs(1));
     Ok(())
 }
