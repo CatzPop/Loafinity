@@ -185,10 +185,9 @@ fn same_program(a: &AgentSetup, b: &AgentSetup) -> bool { a.talk == b.talk && a.
 /// What an agent tells before the user has signed in, with what only an open chat shows as it was known before.
 fn without_sign_in(new: Abilities, old: Abilities) -> Abilities {
     if new == Abilities::default() { return old; }
-    Abilities {
-        models: if new.models.is_empty() { old.models } else { new.models }, permissions: if new.permissions.is_empty() { old.permissions } else { new.permissions },
-        in_plan: if new.in_plan.is_empty() { old.in_plan } else { new.in_plan }, by_key: new.by_key.or(old.by_key), version: new.version.or(old.version), ..new
-    }
+    if old == Abilities::default() { return new; }
+    // Grok tells of one way of working by itself, so its list isn't empty and still isn't all.
+    Abilities { models: old.models, permissions: old.permissions, in_plan: if new.in_plan.is_empty() { old.in_plan } else { new.in_plan }, by_key: new.by_key.or(old.by_key), version: new.version.or(old.version), ..new }
 }
 
 fn too_late(setup: &AgentSetup) -> String {
@@ -356,6 +355,16 @@ mod tests {
         h.remove_agent(CommandId::new(), &"x".into()).unwrap();
         h.agent_asked(CommandId::new(), setup("x"), (true, true), told());
         assert!(!there(&h));
+    }
+
+    #[test]
+    fn what_an_agent_tells_before_a_sign_in_counts_but_not_for_what_only_an_open_chat_shows() {
+        let old = Abilities { version: Some("1".into()), models: vec![Model { id: "m".into(), ..Model::default() }], permissions: vec![Permissions::AskFirst, Permissions::Auto], in_plan: vec!["m".into()], by_key: Some(true), ..Abilities::default() };
+        let told = Abilities { version: Some("2".into()), permissions: vec![Permissions::Auto], resume: true, images: true, ..Abilities::default() };
+        // Nothing was known, as of one that is in the list from the start.
+        assert_eq!(without_sign_in(told.clone(), Abilities::default()), told);
+        assert_eq!(without_sign_in(Abilities::default(), old.clone()), old);
+        assert_eq!(without_sign_in(told, old.clone()), Abilities { version: Some("2".into()), resume: true, images: true, ..old });
     }
 
     #[test]

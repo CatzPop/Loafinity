@@ -96,10 +96,20 @@ fn a_changed_one_that_wants_a_sign_in_keeps_what_is_known_of_it() {
     add(&w, "Mine", "acp", &[]);
     w.script(json!({ "signed_out": true, "version": "7.8.9" }));
     assert!(add(&w, "Mine", "acp", &["--change", "--env", "A=b"])["note"].is_string());
-    // One of which nothing was known: what it tells without a sign-in counts.
-    assert!(add(&w, "Fake", "acp", &["--change"])["note"].is_string());
-    assert!(agents(&w).into_iter().find(|a| a.id.0 == "fake").unwrap().abilities.resume);
     assert_eq!((models(), agents(&w).into_iter().find(|a| a.id.0 == "mine").unwrap().abilities.version.as_deref()), (2, Some("7.8.9")));
+}
+
+/// Grok tells of one way of working by itself, and of the others only in an open chat.
+#[test]
+fn a_changed_grok_that_wants_a_sign_in_keeps_its_ways_of_working() {
+    let w = World::new(Talk::Acp, json!({ "grok": true, "models": ["grok-fake", "claude-fake"] }));
+    let known = || { let a = agents(&w).into_iter().find(|a| a.id.0 == "mine").unwrap().abilities; (a.models, a.permissions, a.in_plan) };
+    add(&w, "Mine", "acp", &[]);
+    let before = known();
+    assert!(before.0.len() == 2 && before.1.len() > 1, "{before:?}");
+    w.script(json!({ "grok": true, "signed_out": true }));
+    assert!(add(&w, "Mine", "acp", &["--change", "--env", "A=b"])["note"].is_string());
+    assert_eq!(known(), before);
 }
 
 #[tokio::test(flavor = "multi_thread")]
