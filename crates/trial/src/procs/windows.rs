@@ -1,6 +1,6 @@
 //! Everything the trial asks of Windows: ending and freezing the programs it started itself.
 
-use std::{mem::zeroed, os::windows::io::AsRawHandle, ptr::null_mut, time::Duration};
+use std::{mem::zeroed, os::windows::{io::AsRawHandle, process::CommandExt}, path::Path, process::Command, ptr::null_mut, time::Duration};
 use loaf_core::Millis;
 use windows_sys::Win32::{Foundation::{CloseHandle, ERROR_PIPE_BUSY, FILETIME, HANDLE, WAIT_TIMEOUT}, System::{Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS}, Pipes::GetNamedPipeServerProcessId, Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SUSPEND_RESUME, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject}}};
 
@@ -10,13 +10,24 @@ unsafe extern "system" {
     fn NtResumeProcess(process: HANDLE) -> i32;
 }
 
+/// No window comes up.
+pub fn hide(p: &mut Command) -> &mut Command { p.creation_flags(0x0800_0000) }
+
 /// A program of this trial. Frozen, it goes on when this is dropped.
-pub struct Proc { pub pid: u32, handle: HANDLE, /** In milliseconds since 1970. */ began: Millis, frozen: bool }
+pub struct Proc { pid: u32, handle: HANDLE, /** In milliseconds since 1970. */ began: Millis, frozen: bool }
 
 impl Proc {
+    /// Who holds the agent of this log.
+    pub fn keeper(log: &Path) -> Option<Self> { Self::behind(&format!("loaf-keeper-{}", log.file_stem()?.to_str()?), "loaf-keeper-") }
+    /// `pid`: what the log says, and when it said so. `None`: it is gone.
+    pub fn agent(_: &Path, pid: u32, at: Millis) -> Option<Self> { Self::open(pid, "trial-agent", at) }
+    /// An agent that is still there after its keeper was ended. The keeper's number isn't given out again while this is open, so every child of it is
+    /// meant, also one it had only just made. `there`: as in `open`.
+    pub fn left(&self, there: Millis) -> Option<Self> { self.child("trial-agent", there) }
+
     /// `None`: it is gone. Windows gives out the number of a program that ended again, maybe to the same program of a run beside this one. So its
     /// name is looked at, and that it began before `there`, when it was seen to be there.
-    pub fn open(pid: u32, name: &str, there: Millis) -> Option<Self> {
+    fn open(pid: u32, name: &str, there: Millis) -> Option<Self> {
         unsafe {
             let handle = OpenProcess(PROCESS_TERMINATE | PROCESS_SUSPEND_RESUME | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, 0, pid);
             if handle.is_null() { return None; }
@@ -38,7 +49,7 @@ impl Proc {
     }
     /// A program this one started that is still there. `there`: as in `open`. One without a parent keeps the number of its parent for good, and this one
     /// may have got that number since. So a program that is older isn't meant.
-    pub fn child(&self, name: &str, there: Millis) -> Option<Self> {
+    fn child(&self, name: &str, there: Millis) -> Option<Self> {
         let mut found = None;
         unsafe {
             let all = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
@@ -54,7 +65,7 @@ impl Proc {
         found
     }
     /// Who listens on this pipe.
-    pub fn behind(pipe: &str, name: &str) -> Option<Self> {
+    fn behind(pipe: &str, name: &str) -> Option<Self> {
         let mut tries = 0;
         let pipe = loop {
             match std::fs::File::options().read(true).write(true).open(format!(r"\\.\pipe\{pipe}")) {

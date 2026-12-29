@@ -1,6 +1,7 @@
 name: Test
 
 # Started by hand: gh workflow run test.yml -f crates="loaf-core loaf-agent-acp" -f systems="linux mac"
+# The crash trial alone: gh workflow run test.yml -f crates="" -f trial=500 -f systems="linux mac"
 on:
   workflow_dispatch:
     inputs:
@@ -10,6 +11,9 @@ on:
       systems:
         description: Any of windows, mac, linux
         default: windows mac linux
+      trial:
+        description: So many runs of the crash trial on each system, in four parts side by side
+        default: "0"
 
 permissions:
   contents: read
@@ -21,10 +25,12 @@ jobs:
     timeout-minutes: 5
     outputs:
       list: ${{ steps.pick.outputs.list }}
+      parts: ${{ steps.pick.outputs.parts }}
     steps:
       - id: pick
         env:
           SYSTEMS: ${{ inputs.systems }}
+          RUNS: ${{ inputs.trial }}
         run: |
           list=$(jq -cn --arg s "$SYSTEMS" '
             {windows: "windows-latest", mac: "macos-latest", linux: "ubuntu-latest"} as $os
@@ -32,9 +38,13 @@ jobs:
             | if length == 0 then error("no system named") else . end
             | map({system: ., os: ($os[.] // error("unknown system: " + .))})')
           echo "list=$list" >> "$GITHUB_OUTPUT"
+          parts=$(jq -cn --argjson all "$list" --argjson runs "$RUNS" '
+            (($runs + 3) / 4 | floor) as $n | [$all[] + (range(4) | {from: (. * $n), runs: $n})]')
+          echo "parts=$parts" >> "$GITHUB_OUTPUT"
 
   test:
     needs: systems
+    if: inputs.crates != ''
     strategy:
       fail-fast: false
       matrix:
@@ -74,3 +84,40 @@ jobs:
         run: |
           read -ra names <<< "$CRATES"
           cargo clippy --locked --all-targets "${names[@]/#/--package=}" -- -D warnings
+
+  trial:
+    needs: systems
+    if: inputs.trial != '0'
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.systems.outputs.parts) }}
+    name: trial ${{ matrix.system }} from ${{ matrix.from }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup update stable --no-self-update && rustup default stable && rustc --version
+      - uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: trial-${{ matrix.system }}-${{ hashFiles('Cargo.lock') }}-${{ github.run_id }}
+          restore-keys: trial-${{ matrix.system }}-
+      - run: cargo build --locked -p loaf-trial --bins --examples
+      - name: Runs
+        run: |
+          mkdir "$RUNNER_TEMP/runs"
+          export TMPDIR="$RUNNER_TEMP/runs" TMP="$RUNNER_TEMP/runs" TEMP="$RUNNER_TEMP/runs"
+          target/debug/loaf-trial --from ${{ matrix.from }} --runs ${{ matrix.runs }} --jobs 8
+      # A failed run leaves its folder: made-up chats of the fake agent.
+      - uses: actions/upload-artifact@v5
+        if: failure()
+        with:
+          name: failed-${{ matrix.system }}-${{ matrix.from }}
+          path: ${{ runner.temp }}/runs
+          include-hidden-files: true

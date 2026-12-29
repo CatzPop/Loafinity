@@ -11,6 +11,8 @@
 //! store skips what is behind `read_pos`).
 
 mod check;
+#[cfg_attr(windows, path = "procs/windows.rs")]
+#[cfg_attr(unix, path = "procs/unix.rs")]
 pub mod procs;
 pub mod world;
 
@@ -179,11 +181,10 @@ fn end(w: &mut World, victim: Victim, held: Option<&Proc>, d: &mut Done) -> Resu
     if let Some(k) = other.filter(|_| keeper) {
         // Nobody would ever end an agent without a keeper.
         k.wait();
-        // Its number isn't given out again while `k` is open, so every child of it is meant, also one it had only just made.
         let there = now();
         let until = Instant::now() + Duration::from_secs(5);
-        while let Some(agent) = k.child("trial-agent", there) {
-            if Instant::now() > until { agent.kill(); anyhow::bail!("an agent outlived its keeper"); }
+        while let Some(left) = k.left(there) {
+            if Instant::now() > until { left.kill(); anyhow::bail!("an agent outlived its keeper"); }
             std::thread::sleep(Duration::from_millis(5));
         }
     }

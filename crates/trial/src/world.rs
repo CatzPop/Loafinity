@@ -1,13 +1,13 @@
 //! One engine with one chat, and what can be seen of them from outside.
 
-use crate::{Agent, procs::Proc};
+use crate::{Agent, procs::{self, Proc}};
 use anyhow::{Context, Result, bail, ensure};
 use loaf_core::{command::*, event::*, ids::*, keeper::{Record, Said}, plugin::Env};
 use loaf_fake_agent::tally::{self, What};
 use loaf_keeper::log::Reader;
 use loaf_store::Store;
 use serde_json::{Value, json};
-use std::{fs::File, io::{BufRead, BufReader, Write}, os::windows::process::CommandExt, path::{Path, PathBuf}, process::{Child, Command as Program, Stdio}, sync::{Arc, Mutex}, time::{Duration, Instant}};
+use std::{fs::File, io::{BufRead, BufReader, Write}, path::{Path, PathBuf}, process::{Child, Command as Program, Stdio}, sync::{Arc, Mutex}, time::{Duration, Instant}};
 
 pub struct World { pub dir: tempfile::TempDir, /** Its folder stays, for whoever looks into a failure. */ pub keep: bool, pub agent: Agent, programs: PathBuf, pipe: String, engine: Option<Child>, pub chat: String, watch: Option<Child>, pub seen: Arc<Mutex<Vec<Event>>> }
 
@@ -40,7 +40,7 @@ impl World {
         let args = ["--dialect", dialect, "--dir", &at("agent"), "--script", &at("script.json")].map(String::from).to_vec();
         // Else the engine looks for Claude's history in the real folder of the user.
         let env = Env([("CLAUDE_CONFIG_DIR".into(), at("agent/home/.claude"))].into());
-        let setup = AgentSetup { id: "fake".into(), name: "Fake".into(), talk, program: programs.join("trial-agent.exe"), args, env };
+        let setup = AgentSetup { id: "fake".into(), name: "Fake".into(), talk, program: program(programs, "trial-agent"), args, env };
         Store::open(dir.path().join("data/history.db"))?.write(|w| { w.save_agent(&setup)?; let p = w.project_for(&dir.path().join("shop"))?; w.trust(p.id, true) })?;
         let mut w = Self { dir, keep: false, agent, programs: programs.into(), pipe: format!("loaf-trial-{}", CommandId::new()), engine: None, chat: String::new(), watch: None, seen: Arc::default() };
         w.start_engine()?;
@@ -51,12 +51,16 @@ impl World {
     }
 
     fn program(&self, name: &str) -> Program {
-        let mut p = Program::new(self.programs.join(name));
-        p.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).creation_flags(0x0800_0000);
+        let mut p = Program::new(program(&self.programs, name));
+        procs::hide(p.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()));
         p
     }
     pub fn start_engine(&mut self) -> Result<()> {
-        if self.engine.is_none() { self.engine = Some(self.program("trial-engine.exe").env("LOAF_DATA", self.dir.path().join("data")).env("LOAF_PIPE", &self.pipe).env("LOAF_KEEPER", self.programs.join("trial-keeper.exe")).spawn()?); }
+        if self.engine.is_some() { return Ok(()); }
+        let e = self.program("trial-engine").env("LOAF_DATA", self.dir.path().join("data")).env("LOAF_PIPE", &self.pipe).env("LOAF_KEEPER", program(&self.programs, "trial-keeper"))
+            // Or on Mac and Linux it asks the shell of whoever runs this for its PATH.
+            .env("SHELL", "/usr/bin/false").spawn()?;
+        self.engine = Some(e);
         Ok(())
     }
     pub fn kill_engine(&mut self) -> Result<()> {
@@ -66,7 +70,7 @@ impl World {
         e.wait()?;
         Ok(())
     }
-    fn loaf_program(&self, args: &[&str]) -> Program { let mut p = self.program("trial-loaf.exe"); p.args(["--json", "--wait", "60", "--pipe", &self.pipe]).args(args).stdout(Stdio::piped()); p }
+    fn loaf_program(&self, args: &[&str]) -> Program { let mut p = self.program("trial-loaf"); p.args(["--json", "--wait", "60", "--pipe", &self.pipe]).args(args).stdout(Stdio::piped()); p }
     pub fn spawn(&self, args: &[&str]) -> Result<Child> { Ok(self.loaf_program(args).spawn()?) }
     /// The text comes in as input: it may be longer than Windows takes in a command.
     pub fn send(&self, text: &str, how: &[&str]) -> Result<Value> {
@@ -126,7 +130,7 @@ impl World {
     fn logs(&self) -> Vec<PathBuf> { std::fs::read_dir(self.dir.path().join("data/runs")).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "log")).collect() }
     // The keeper and the agent of the newest run. Ids of runs count up with the time.
     fn newest(&self) -> Option<PathBuf> { self.logs().into_iter().max() }
-    pub fn keeper(&self) -> Option<Proc> { keeper_of(&self.newest()?) }
+    pub fn keeper(&self) -> Option<Proc> { Proc::keeper(&self.newest()?) }
     pub fn agent_program(&self) -> Option<Proc> { agent_of(&self.newest()?) }
     /// Whether the newest agent had ended, as far as its keeper wrote.
     pub fn over(&self) -> bool { self.newest().and_then(|p| records(&p).ok()).is_some_and(|r| matches!(r.last(), Some(Record { what: Said::Ended { .. } | Said::CouldNotStart { .. }, .. }))) }
@@ -168,7 +172,7 @@ impl Drop for World {
         if let Some(mut e) = self.engine.take() { e.kill().ok(); e.wait().ok(); }
         // Also after a failure no agent stays behind. A keeper stays a while after its agent, and its program is in the folder.
         for log in self.logs() {
-            let (keeper, agent) = (keeper_of(&log), agent_of(&log));
+            let (keeper, agent) = (Proc::keeper(&log), agent_of(&log));
             for p in keeper.iter().chain(&agent) { p.kill(); }
             for p in keeper.iter().chain(&agent) { p.wait(); }
         }
@@ -179,9 +183,9 @@ impl Drop for World {
     }
 }
 
-fn keeper_of(log: &Path) -> Option<Proc> { Proc::behind(&format!("loaf-keeper-{}", log.file_stem()?.to_str()?), "loaf-keeper-") }
+fn program(folder: &Path, name: &str) -> PathBuf { folder.join(format!("{name}{}", std::env::consts::EXE_SUFFIX)) }
 fn agent_of(log: &Path) -> Option<Proc> {
-    match Reader::open(log, 1).ok()?.next().ok()?? { Record { what: Said::Started { pid }, at, .. } => Proc::open(pid, "trial-agent", at), _ => None }
+    match Reader::open(log, 1).ok()?.next().ok()?? { Record { what: Said::Started { pid }, at, .. } => Proc::agent(log, pid, at), _ => None }
 }
 /// All of a keeper's log.
 pub fn records(log: &Path) -> Result<Vec<Record>> {

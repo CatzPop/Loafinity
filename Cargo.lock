@@ -571,6 +571,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "libc",
  "loaf-agent-acp",
  "loaf-agent-claude",
  "loaf-core",
