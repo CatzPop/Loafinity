@@ -7,7 +7,9 @@ use serde_json::json;
 use stand_in::*;
 use std::path::PathBuf;
 
-const FOLDER: &str = if cfg!(windows) { r"C:\made-up\shop" } else { "/made-up/shop" };
+/// A whole path, as this system writes it.
+macro_rules! at { ($name:literal) => { if cfg!(windows) { concat!(r"C:\made-up\", $name) } else { concat!("/made-up/", $name) } } }
+const FOLDER: &str = at!("shop");
 
 fn approval(id: &str) -> Ask {
     let options = [("yes", ChoiceKind::AllowOnce, "Yes"), ("rule", ChoiceKind::AllowAlways, "Always"), ("no", ChoiceKind::DenyOnce, "No")].map(|(id, what, label)| Choice { id: id.into(), what, label: label.into() }).to_vec();
@@ -17,8 +19,8 @@ fn approval(id: &str) -> Ask {
 #[tokio::test(flavor = "multi_thread")]
 async fn start() {
     let e = Engine::start();
-    let did = e.does(&["start", "fake", "hello there", "--folder", FOLDER, "--model", "small", "--effort", "low", "--permissions", "edits-ok", "--add-folder", r"C:\made-up\other", "--path", r"C:\made-up\a b.txt"]).await;
-    assert_eq!(did, Command::Start { agent: "fake".into(), folder: FOLDER.into(), text: Some("hello there".into()), attachments: vec![Attachment::Path { path: r"C:\made-up\a b.txt".into() }], model: Some("small".into()), effort: Some("low".into()), permissions: Permissions::EditsOk, folders: vec![r"C:\made-up\other".into()] });
+    let did = e.does(&["start", "fake", "hello there", "--folder", FOLDER, "--model", "small", "--effort", "low", "--permissions", "edits-ok", "--add-folder", at!("other"), "--path", at!("a b.txt")]).await;
+    assert_eq!(did, Command::Start { agent: "fake".into(), folder: FOLDER.into(), text: Some("hello there".into()), attachments: vec![Attachment::Path { path: at!("a b.txt").into() }], model: Some("small".into()), effort: Some("low".into()), permissions: Permissions::EditsOk, folders: vec![at!("other").into()] });
     // Without anything: an empty chat in the folder it was started from, as a whole path.
     let Command::Start { folder, text: None, permissions: Permissions::AskFirst, .. } = e.does(&["start", "fake"]).await else { panic!() };
     assert_eq!(folder, std::env::current_dir().unwrap());
@@ -133,20 +135,20 @@ async fn set() {
     let e = Engine::start();
     let chat = e.chat(FOLDER);
     let id = chat.to_string();
-    e.does(&["set", &id, "--model", "small", "--effort", "low", "--permissions", "plan-only", "--add-folder", r"C:\made-up\a", "--add-folder", r"C:\made-up\b"]).await;
+    e.does(&["set", &id, "--model", "small", "--effort", "low", "--permissions", "plan-only", "--add-folder", at!("a"), "--add-folder", at!("b")]).await;
     let folders = |f: &[&str]| Setting::Folders(f.iter().map(PathBuf::from).collect());
     let set = |setting| Command::Set { chat, setting };
-    assert_eq!(e.state().done, [set(Setting::Model("small".into())), set(Setting::Effort("low".into())), set(Setting::Permissions(Permissions::PlanOnly)), set(folders(&[r"C:\made-up\a", r"C:\made-up\b"]))]);
+    assert_eq!(e.state().done, [set(Setting::Model("small".into())), set(Setting::Effort("low".into())), set(Setting::Permissions(Permissions::PlanOnly)), set(folders(&[at!("a"), at!("b")]))]);
     // The engine wants the whole list; the user names only what changes.
-    assert_eq!(e.does(&["set", &id, "--remove-folder", r"c:\MADE-UP\a\", "--add-folder", r"C:\made-up\c"]).await, set(folders(&[r"C:\made-up\b", r"C:\made-up\c"])));
-    assert_eq!(e.loaf(&["set", &id, "--remove-folder", r"C:\made-up\never"]).await.code, 2);
+    assert_eq!(e.does(&["set", &id, "--remove-folder", if cfg!(windows) { r"c:\MADE-UP\a\" } else { "/made-up//a/" }, "--add-folder", at!("c")]).await, set(folders(&[at!("b"), at!("c")])));
+    assert_eq!(e.loaf(&["set", &id, "--remove-folder", at!("never")]).await.code, 2);
     assert_eq!(e.loaf(&["set", &id]).await.code, 2);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn areas() {
     let e = Engine::start();
-    let (chat, other) = (e.chat(FOLDER), e.chat(r"C:\made-up\garden"));
+    let (chat, other) = (e.chat(FOLDER), e.chat(at!("garden")));
     let (project, garden) = { let mut s = e.state(); (s.line(chat).project, s.line(other).project) };
     let area = |name: &str, p: ProjectId| e.state().picture.areas.iter().find(|a| a.name == name && a.project == p).unwrap().id;
     assert_eq!(e.does(&["area", "add", "Till", "--project", FOLDER]).await, Command::AddArea { project, name: "Till".into(), parent: None });
@@ -267,7 +269,7 @@ async fn usage_agents_trust_quit() {
     assert_eq!(e.loaf(&["agents"]).await.out, "fake  Fake\n  small  Small  effort: low\n");
     let add = |id: &str, name: &str, talk, program: &str, args: &[&str], env: &[(&str, &str)]| Command::AddAgent { agent: AgentSetup { id: id.into(), name: name.into(), talk, program: program.into(), args: args.iter().map(|a| a.to_string()).collect(), env: Env(env.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()) } };
     assert_eq!(e.does(&["agent", "add", "Open Code", "opencode", "acp", "--port", "1"]).await, add("open-code", "Open Code", Talk::Acp, "opencode", &["acp", "--port", "1"], &[]));
-    assert_eq!(e.does(&["agent", "add", "--talk", "claude", "--env", "KEY=a=b", "--change", "Fake", r"C:\made-up\fake.exe"]).await, add("fake", "Fake", Talk::Claude, r"C:\made-up\fake.exe", &[], &[("KEY", "a=b")]));
+    assert_eq!(e.does(&["agent", "add", "--talk", "claude", "--env", "KEY=a=b", "--change", "Fake", at!("fake.exe")]).await, add("fake", "Fake", Talk::Claude, at!("fake.exe"), &[], &[("KEY", "a=b")]));
     for wrong in [&["agent", "add", "Fake", "x"][..], &["agent", "add", "New"], &["agent", "add", "!", "x"], &["agent", "add", "--env", "KEY", "New", "x"]] { assert_eq!(e.loaf(wrong).await.code, 2, "{wrong:?}"); }
     assert_eq!(e.does(&["agent", "remove", "fake"]).await, Command::RemoveAgent { agent: "fake".into() });
     assert_eq!(e.does(&["trust", FOLDER]).await, Command::TrustFolder { folder: FOLDER.into() });

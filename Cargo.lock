@@ -485,6 +485,7 @@ dependencies = [
  "anyhow",
  "clap",
  "dirs",
+ "libc",
  "loaf-agent-acp",
  "loaf-agent-claude",
  "loaf-core",

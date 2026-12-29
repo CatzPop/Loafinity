@@ -6,9 +6,9 @@ mod world;
 use loaf_core::{command::*, event::*, ids::*, keeper::{self, FromKeeper, Record, Said, ToKeeper}, plugin::Env, status::ChatState};
 use loaf_fake_agent::tally::What;
 use serde_json::{Value, json};
+#[cfg(windows)]
 use loaf_keeper::Together;
 use std::{path::PathBuf, time::Duration};
-use windows_sys::Win32::{Foundation::CloseHandle, System::{JobObjects::*, Threading::{BELOW_NORMAL_PRIORITY_CLASS, GetPriorityClass, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION}}};
 use world::*;
 
 const BOTH: [Talk; 2] = [Talk::Claude, Talk::Acp];
@@ -33,14 +33,15 @@ fn a_newer_engine_takes_over_while_chats_run_in_old_keepers() {
 
         // The app was replaced, its keeper too. (What stands behind a program changes nothing in it.)
         let newer = w.dir.path().join("newer-keeper.exe");
-        let mut bytes = std::fs::read(program("loaf-keeper")).unwrap();
-        bytes.extend(b"newer");
-        std::fs::write(&newer, bytes).unwrap();
+        // Copied, because on Mac and Linux a file must be allowed to run.
+        std::fs::copy(program("loaf-keeper"), &newer).unwrap();
+        std::io::Write::write_all(&mut std::fs::File::options().append(true).open(&newer).unwrap(), b"newer").unwrap();
         w.env.clear();
         let mut before = w.replace_engine(&newer);
         assert!(before.wait().unwrap().success(), "{}", w.log());
         wait_for("the new one answers", || w.loaf(&["list"])["kind"] == "chats");
-        assert_eq!(copies(&w).len(), 2, "the old keeper still runs");
+        // Elsewhere it runs on without its file.
+        assert_eq!(copies(&w).len(), if cfg!(windows) { 2 } else { 1 }, "the old keeper still runs");
         assert_eq!(w.line(&chat).state, ChatState::Working);
 
         w.go("go");
@@ -65,9 +66,11 @@ fn agents(w: &World) -> Vec<u32> {
     }).collect()
 }
 
+#[cfg(windows)]
 #[test]
 fn agents_from_before_and_after_a_restart_share_one_limit() {
-    if again_outside_of_cargo("agents_from_before_and_after_a_restart_share_one_limit") { return; }
+    use windows_sys::Win32::{Foundation::CloseHandle, System::{JobObjects::*, Threading::{BELOW_NORMAL_PRIORITY_CLASS, GetPriorityClass, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION}}};
+    if system::again_outside_of_cargo("agents_from_before_and_after_a_restart_share_one_limit") { return; }
     for talk in BOTH {
         let mut w = World::asleep(talk, json!({}));
         w.env.push(("LOAF_MEMORY".into(), "4000".into()));
@@ -100,6 +103,18 @@ fn agents_from_before_and_after_a_restart_share_one_limit() {
         }
         for c in [&first, &second] { assert_eq!(w.loaf(&["close", c]), ok()); }
     }
+}
+
+/// There is no common limit here yet.
+#[cfg(unix)]
+#[test]
+fn what_the_user_does_goes_before_every_agent() {
+    let w = World::new(Talk::Claude, json!({}));
+    let chat = w.start("hello");
+    w.at_rest(&chat);
+    let nice = |pid: u32| { let out = std::process::Command::new("ps").args(["-o", "nice=", "-p", &pid.to_string()]).output().unwrap(); String::from_utf8(out.stdout).unwrap().trim().parse::<i32>().unwrap() };
+    assert_eq!(nice(agents(&w)[0]), (nice(std::process::id()) + 5).min(if cfg!(target_os = "linux") { 19 } else { 20 }));
+    w.loaf(&["close", &chat]);
 }
 
 #[test]
@@ -211,7 +226,7 @@ async fn an_engine_that_starts_while_all_chats_are_being_stopped_waits_for_that(
         if newer { w.env.push(("LOAF_VERSION".into(), "0.0.9".into())); }
         let mut l = loaf_pipe::Listener::bind(&format!("loaf-keeper-{run}")).unwrap();
         w.start_engine();
-        let mut k = keeper(&mut l, chat, run, vec![Said::Started { pid: 1 }]).await;
+        let mut k = keeper(&mut l, chat, run, vec![Said::Started { pid: NOBODY }]).await;
         let mut s = Screen::new(&w, vec![]).await;
         let all = tokio::spawn(async move { s.ask(Command::Quit { stop_chats: true }).await });
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -233,7 +248,7 @@ async fn a_plain_quit_does_not_wait_for_the_chats_and_whoever_does_is_told() {
     let (chat, run, _) = w.half_started(&w.setup(), "hello", false);
     let mut l = loaf_pipe::Listener::bind(&format!("loaf-keeper-{run}")).unwrap();
     w.start_engine();
-    let _k = keeper(&mut l, chat, run, vec![Said::Started { pid: 1 }]).await;
+    let _k = keeper(&mut l, chat, run, vec![Said::Started { pid: NOBODY }]).await;
     let (mut s, mut other) = (Screen::new(&w, vec![]).await, Screen::new(&w, vec![]).await);
     let (all, plain) = tokio::join!(s.ask(Command::Quit { stop_chats: true }), async { tokio::time::sleep(Duration::from_secs(1)).await; other.ask(Command::Quit { stop_chats: false }).await });
     assert_eq!(plain, Ok(Reply::Ok));
@@ -250,7 +265,7 @@ async fn what_is_asked_of_chats_that_are_being_stopped_is_done_with_their_end() 
         let (chat, run, message) = w.half_started(&setup, text, true);
         let line = |v: Value| v.to_string();
         // Ready, and it has its message.
-        let mut said = vec![Said::Started { pid: 1 }, Said::Out { id: "init".into(), line: line(json!({ "type": "control_request", "request_id": "init", "request": { "subtype": "initialize" } })) },
+        let mut said = vec![Said::Started { pid: NOBODY }, Said::Out { id: "init".into(), line: line(json!({ "type": "control_request", "request_id": "init", "request": { "subtype": "initialize" } })) },
             Said::In { line: line(json!({ "type": "control_response", "response": { "subtype": "success", "request_id": "init", "response": { "models": [] } } })), cut: false },
             Said::Out { id: format!("message:{message}").as_str().into(), line: line(json!({ "type": "user", "uuid": message })) }];
         if text == "answer" { said.push(Said::In { line: line(json!({ "type": "control_request", "request_id": "q1", "request": { "subtype": "can_use_tool", "tool_name": "Bash", "input": { "command": "echo hi" }, "tool_use_id": "t1" } })), cut: false }); }
@@ -291,8 +306,7 @@ async fn an_agent_that_is_only_asked_what_it_can_do_is_stopped_with_the_chats() 
         std::fs::create_dir_all(&folder).unwrap();
         // Nothing of ours, and no reason to wait.
         std::fs::write(folder.join("desktop.ini"), "").unwrap();
-        // Reads all it is given, and says nothing before its end.
-        let program = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32/sort.exe");
+        let program = system::deaf();
         let agent = AgentSetup { id: "deaf".into(), name: "Deaf".into(), talk: Talk::Acp, program, args: vec![], env: Env::default() };
         let (mut s, mut other) = (Screen::new(&w, vec![]).await, Screen::new(&w, vec![]).await);
         let added = tokio::spawn(async move { s.ask(Command::AddAgent { agent }).await });

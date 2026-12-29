@@ -5,7 +5,7 @@ mod world;
 use loaf_core::{command::*, event::*, status::ChatState};
 use loaf_fake_agent::tally::What;
 use serde_json::json;
-use std::{os::windows::process::CommandExt, process::{Command as Program, Stdio}, time::Duration};
+use std::{process::{Command as Program, Stdio}, time::Duration};
 use world::*;
 
 const BOTH: [Talk; 2] = [Talk::Claude, Talk::Acp];
@@ -132,9 +132,11 @@ async fn a_screen_that_does_not_read_holds_up_nobody() {
 
 #[test]
 fn loaf_finds_the_engine_without_being_told_where() {
+    // On Mac and Linux the name is the same for every engine of this user, so it would meet the real one.
+    if !cfg!(windows) && std::env::var_os("CI").is_none() { eprintln!("not tested: only on GitHub, where no engine is in use"); return; }
     let dir = tempfile::tempdir().unwrap();
     let user = format!("Zoë O'Till-{}", std::process::id());
-    let run = |p: std::path::PathBuf| { let mut p = Program::new(p); p.env("USERNAME", &user).env_remove("LOAF_PIPE").stdin(Stdio::null()).stderr(Stdio::null()).creation_flags(0x0800_0000); p };
+    let run = |p: std::path::PathBuf| { let mut p = Program::new(p); p.env("USERNAME", &user).env_remove("LOAF_PIPE").stdin(Stdio::null()).stderr(Stdio::null()); system::hide(&mut p); p };
     let mut engine = run(env!("CARGO_BIN_EXE_loaf-engine").into()).env("LOAF_DATA", dir.path()).env("LOAF_KEEPER", program("loaf-keeper")).stdout(Stdio::null()).spawn().unwrap();
     let out = run(program("loaf")).args(["--json", "--wait", "20", "list"]).output().unwrap();
     engine.kill().unwrap();

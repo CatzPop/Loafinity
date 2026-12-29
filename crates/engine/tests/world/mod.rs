@@ -3,49 +3,26 @@
 
 use loaf_core::{command::*, event::*, ids::*, plugin::{Env, RunSpec}};
 use serde_json::Value;
-use std::{io::{BufRead, BufReader}, os::windows::{io::AsRawHandle, process::CommandExt}, path::{Path, PathBuf}, process::{Child, ChildStdout, Command as Program, Stdio}, time::{Duration, Instant}};
-use windows_sys::Win32::{Foundation::{CloseHandle, ERROR_PIPE_BUSY}, System::{Pipes::GetNamedPipeServerProcessId, Threading::{OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject}}};
+use std::{io::{BufRead, BufReader}, path::{Path, PathBuf}, process::{Child, ChildStdout, Command as Program, Stdio}, time::{Duration, Instant}};
 
-const NO_WINDOW: u32 = 0x0800_0000;
+// What each system does its own way, under the same names.
+#[cfg_attr(windows, path = "windows.rs")]
+#[cfg_attr(unix, path = "unix.rs")]
+pub mod system;
+
+/// The number of no program. A keeper that a test plays says that its agent has it.
+pub const NOBODY: u32 = i32::MAX as u32;
+/// For what comes at once on a quiet PC. Only a failure waits this long, and on a PC at 100% one start of a program can take half a minute.
+pub const SOON: Duration = Duration::from_secs(120);
 
 /// Built by `cargo test -p loaf-engine`; with `--test` cargo leaves them out, or as they were.
 pub fn program(name: &str) -> PathBuf {
-    let p = Path::new(env!("CARGO_BIN_EXE_loaf-engine")).with_file_name("examples").join(format!("{name}.exe"));
+    let p = Path::new(env!("CARGO_BIN_EXE_loaf-engine")).with_file_name("examples").join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
     assert!(p.is_file(), "{} isn't there: run `cargo build -p loaf-engine --examples`", p.display());
     p
 }
 
 pub fn is_outside() -> bool { std::env::args().any(|a| a == "outside") }
-/// Runs one test again as a child of the desktop, where an engine and its keepers are in no job, as for a user. `false`: this is that run. The same as in
-/// `crates/keeper/tests/keeper.rs`.
-pub fn again_outside_of_cargo(test: &str) -> bool {
-    use windows_sys::Win32::{Foundation::WAIT_OBJECT_0, System::Threading::*, UI::WindowsAndMessaging::{GetShellWindow, GetWindowThreadProcessId}};
-    if is_outside() { return false; }
-    let line = format!("\"{}\" --exact {test} --skip outside", std::env::current_exe().unwrap().display());
-    let mut line: Vec<u16> = line.encode_utf16().chain([0]).collect();
-    unsafe {
-        let mut pid = 0;
-        GetWindowThreadProcessId(GetShellWindow(), &mut pid);
-        let desktop = OpenProcess(PROCESS_CREATE_PROCESS, 0, pid);
-        assert!(!desktop.is_null(), "this test needs a desktop");
-        let mut size = 0;
-        InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &mut size);
-        let mut list = vec![0usize; size.div_ceil(size_of::<usize>())];
-        let mut start: STARTUPINFOEXW = std::mem::zeroed();
-        start.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
-        start.lpAttributeList = list.as_mut_ptr().cast();
-        assert!(InitializeProcThreadAttributeList(start.lpAttributeList, 1, 0, &mut size) != 0);
-        assert!(UpdateProcThreadAttribute(start.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_PARENT_PROCESS as usize, (&raw const desktop).cast(), size_of_val(&desktop), std::ptr::null_mut(), std::ptr::null()) != 0);
-        let mut p: PROCESS_INFORMATION = std::mem::zeroed();
-        let done = CreateProcessW(std::ptr::null(), line.as_mut_ptr(), std::ptr::null(), std::ptr::null(), 0, NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT, std::ptr::null(), std::ptr::null(), &start.StartupInfo, &mut p);
-        assert!(done != 0, "{}", std::io::Error::last_os_error());
-        let mut code = 1;
-        if WaitForSingleObject(p.hProcess, 300_000) == WAIT_OBJECT_0 { GetExitCodeProcess(p.hProcess, &mut code); } else { TerminateProcess(p.hProcess, 1); }
-        for h in [p.hThread, p.hProcess, desktop] { CloseHandle(h); }
-        assert_eq!(code, 0, "it failed outside of cargo; to see why, start {} {test} from a terminal", std::env::current_exe().unwrap().display());
-    }
-    true
-}
 
 pub struct World { pub dir: tempfile::TempDir, /** Added to the environment of an engine that is started. */ pub env: Vec<(String, String)>, pipe: String, engine: Option<Child> }
 
@@ -96,8 +73,8 @@ impl World {
 
     pub fn start_engine(&mut self) { self.start_engine_with(&program("loaf-keeper")); }
     pub fn start_engine_with(&mut self, keeper: &Path) {
-        let e = Program::new(env!("CARGO_BIN_EXE_loaf-engine")).env("LOAF_DATA", self.dir.path().join("data")).env("LOAF_PIPE", &self.pipe).env("LOAF_KEEPER", keeper).envs(self.env.iter().map(|(k, v)| (k, v)))
-            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).creation_flags(NO_WINDOW).spawn().unwrap();
+        let e = system::hide(Program::new(env!("CARGO_BIN_EXE_loaf-engine")).env("LOAF_DATA", self.dir.path().join("data")).env("LOAF_PIPE", &self.pipe).env("LOAF_KEEPER", keeper).envs(self.env.iter().map(|(k, v)| (k, v)))
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())).spawn().unwrap();
         self.engine = Some(e);
     }
     /// Starts another beside the one that runs, and gives that one back.
@@ -108,14 +85,14 @@ impl World {
     pub fn wait_engine(&mut self) -> bool { self.engine.take().unwrap().wait().unwrap().success() }
     /// What `loaf` tells people while it does this, when it gives up early.
     pub fn loaf_says(&self, args: &[&str]) -> String {
-        let out = Program::new(program("loaf")).args(["--wait", "2", "--pipe", &self.pipe]).args(args).stdin(Stdio::null()).creation_flags(NO_WINDOW).output().unwrap();
+        let out = system::hide(Program::new(program("loaf")).args(["--wait", "2", "--pipe", &self.pipe]).args(args).stdin(Stdio::null())).output().unwrap();
         String::from_utf8(out.stderr).unwrap()
     }
     pub fn kill_engine(&mut self) { let mut e = self.engine.take().unwrap(); e.kill().unwrap(); e.wait().unwrap(); }
 
     fn program(&self, args: &[&str]) -> Program {
         let mut p = Program::new(program("loaf"));
-        p.args(["--json", "--wait", "30", "--pipe", &self.pipe]).args(args).stdin(Stdio::null()).stderr(Stdio::null()).creation_flags(NO_WINDOW);
+        system::hide(p.args(["--json", "--wait", "120", "--pipe", &self.pipe]).args(args).stdin(Stdio::null()).stderr(Stdio::null()));
         p
     }
     /// What `loaf` prints: one answer.
@@ -154,7 +131,7 @@ impl Drop for World {
         if let Some(mut e) = self.engine.take() { e.kill().ok(); e.wait().ok(); }
         // A keeper stays a few seconds after its agent, and its program lies in the folder.
         for log in std::fs::read_dir(self.runs()).into_iter().flatten().flatten().map(|f| f.path()).filter(|p| p.extension().is_some_and(|e| e == "log")) {
-            if let Some(run) = log.file_stem().and_then(|s| s.to_str()) { end_keeper(run); }
+            if let Some(run) = log.file_stem().and_then(|s| s.to_str()) { system::end_keeper(run); }
         }
         for _ in 0..100 { if std::fs::remove_dir_all(self.dir.path()).is_ok() { return; } std::thread::sleep(Duration::from_millis(20)); }
     }
@@ -195,29 +172,7 @@ pub fn wait_for(what: &str, mut f: impl FnMut() -> bool) {
 }
 
 /// By force, and its agent with it.
-pub fn kill_keeper(run: &str) { assert!(end_keeper(run), "there is no keeper"); }
-/// Until it is gone. `false`: it wasn't there, or this test plays it itself.
-fn end_keeper(run: &str) -> bool {
-    let mut tries = 0;
-    let pipe = loop {
-        match std::fs::File::options().read(true).write(true).open(format!(r"\\.\pipe\loaf-keeper-{run}")) {
-            Ok(p) => break p,
-            // Somebody else is just being let in: it is there.
-            Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY.cast_signed()) && tries < 1000 => { tries += 1; std::thread::sleep(Duration::from_millis(1)); }
-            Err(_) => return false,
-        }
-    };
-    let mut pid = 0;
-    unsafe {
-        if GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut pid) == 0 || pid == std::process::id() { return false; }
-        let h = OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, 0, pid);
-        if h.is_null() { return false; }
-        let ended = TerminateProcess(h, 1) != 0;
-        WaitForSingleObject(h, 5000);
-        CloseHandle(h);
-        ended
-    }
-}
+pub fn kill_keeper(run: &str) { assert!(system::end_keeper(run), "there is no keeper"); }
 
 /// A screen that stays connected, and keeps what it was told.
 pub struct Screen { pub r: loaf_pipe::Reader, w: loaf_pipe::Writer, pub told: Vec<FromEngine> }
