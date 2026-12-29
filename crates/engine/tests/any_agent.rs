@@ -165,9 +165,14 @@ fn a_chat_is_marked_while_its_model_costs_extra() {
             wait_for("the mark fits the model", || { let l = w.line(&chat); l.model.as_deref() == Some(model) && l.costs_extra == extra });
         }
     }
-    // A model that isn't in its list doesn't keep the mark of the one before.
-    for model in ["claude-fake", "grok-new"] { assert_eq!(w.loaf(&["set", &chat, "--model", model])["kind"], "ok"); }
-    assert!(!w.line(&chat).costs_extra);
+    // Models that aren't in its list go by their names, not by the mark of the one before.
+    for (model, extra) in [("claude-new", true), ("claude-fake", true), ("grok-new", false), ("claude-new", true)] {
+        assert_eq!(w.loaf(&["set", &chat, "--model", model])["kind"], "ok");
+        assert_eq!(w.line(&chat).costs_extra, extra, "{model}");
+    }
+    // Also when the list is told again without it.
+    w.loaf(&["models", "fake", "--ask"]);
+    assert!(w.line(&chat).costs_extra);
     // Before anything is spent, once its models are known.
     let shop = w.dir.path().join("shop");
     let chat = w.loaf(&["start", "fake", "--model", "claude-fake", "--folder", shop.to_str().unwrap()])["chat"].as_str().unwrap().to_string();

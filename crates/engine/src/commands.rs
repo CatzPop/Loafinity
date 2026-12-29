@@ -134,7 +134,7 @@ impl Heart {
             w.add_chat(&NewChat { id: chat, project: project.id, agent, at })?;
             if let Some(r) = &run { w.add_run(chat, &r.spec, &r.start.spec.log, &r.start.spec.pipe, at)?; }
             let events = w.add_events(chat, at, events)?;
-            mark_costs(w, chat, key, &events)?;
+            mark_costs(w, chat, key)?;
             w.command_done(id, at, &Ok(reply.clone()))?;
             Ok(events)
         })?;
@@ -331,7 +331,7 @@ impl Heart {
 
     /// Saves events of a command that is done with that.
     fn add(&mut self, id: CommandId, chat: ChatId, events: Vec<EventBody>) -> Result<(), Problem> {
-        let events = self.done(id, |w| { let e = w.add_events(chat, now(), events)?; mark_costs(w, chat, None, &e)?; Ok(e) })?;
+        let events = self.done(id, |w| { let e = w.add_events(chat, now(), events)?; mark_costs(w, chat, None)?; Ok(e) })?;
         self.saved(chat, events);
         Ok(())
     }

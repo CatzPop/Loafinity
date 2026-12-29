@@ -234,7 +234,7 @@ impl Heart {
                     events.extend(w.add_events(chat, at, what.into_iter().collect())?);
                 }
                 if closed { events.extend(w.add_events(chat, at, vec![EventBody::Closed])?); }
-                mark_costs(w, chat, key, &events)?;
+                mark_costs(w, chat, key)?;
                 if abilities.is_some() { marked = mark_chats(w, &agent)?; }
                 for (c, result) in &answers { w.command_done(*c, at, result)?; }
                 if ended { for c in &resuming { w.command_done(*c, at, &resumed)?; } }
@@ -365,18 +365,18 @@ impl Heart {
     }
 }
 
-/// Marks a chat that costs extra money. `key`: whether its own agent told just now that it is paid with an API key. `new`: what was just added to the
-/// chat. `true`: the mark is another one now.
-pub(crate) fn mark_costs(w: &Writer, chat: ChatId, key: Option<bool>, new: &[Event]) -> loaf_store::Result<bool> {
+/// Marks a chat that costs extra money. `key`: whether its own agent told just now that it is paid with an API key. `true`: the mark is another one now.
+pub(crate) fn mark_costs(w: &Writer, chat: ChatId, key: Option<bool>) -> loaf_store::Result<bool> {
     let Some(c) = w.chat(chat)? else { return Ok(false) };
     let extra = match (key, w.agent(&c.line.agent)) {
         (Some(key), _) => Some(key),
         // Claude has no models that cost extra by themselves, and its list says how the last chat was paid that told, not this one. (Of its key it
         // tells only when a turn begins.)
         (None, Ok(Some(a))) if a.setup.talk != Talk::Claude => {
-            // One that isn't in the list doesn't take over the mark of the model before it. But a model that is gone from the list keeps its own.
-            let unlisted = || (!a.abilities.models.is_empty() && new.iter().any(|e| matches!(e.body, EventBody::SettingChanged { setting: Setting::Model(_) }))).then_some(false);
-            a.abilities.models.iter().find(|m| Some(&m.id) == c.line.model.as_ref()).map(|m| m.costs_extra).or_else(unlisted)
+            let (models, model) = (&a.abilities.models, c.line.model.as_deref());
+            // One that isn't in the list, because it is new or gone from it, goes by its name. Only Grok has models that cost extra.
+            let by_name = || model.filter(|_| models.iter().any(|m| m.costs_extra)).map(loaf_agent_acp::grok_costs_extra);
+            models.iter().find(|m| Some(m.id.as_str()) == model).map(|m| m.costs_extra).or_else(by_name)
         }
         // Or it is removed, or can't be read.
         _ => None,
@@ -396,7 +396,7 @@ pub(crate) fn mark_chats(w: &Writer, agent: &AgentId) -> loaf_store::Result<Vec<
         Err(e) => return Err(e),
     };
     let mut marked = vec![];
-    for c in chats.into_iter().filter(|c| c.agent == *agent) { if mark_costs(w, c.id, None, &[])? { marked.push(c.id); } }
+    for c in chats.into_iter().filter(|c| c.agent == *agent) { if mark_costs(w, c.id, None)? { marked.push(c.id); } }
     Ok(marked)
 }
 
@@ -439,12 +439,12 @@ mod tests {
         // `list`: how the agent's models are marked.
         let mut after = |list: bool, key: Option<bool>| {
             let models = vec![Model { id: "small".into(), costs_extra: list, ..Model::default() }];
-            store.write(|w| { w.set_abilities(&agent, &Abilities { models, ..Abilities::default() })?; w.add_events(chat, 1, vec![EventBody::TurnStarted])?; mark_costs(w, chat, key, &[])?; mark_chats(w, &agent) }).unwrap();
+            store.write(|w| { w.set_abilities(&agent, &Abilities { models, ..Abilities::default() })?; w.add_events(chat, 1, vec![EventBody::TurnStarted])?; mark_costs(w, chat, key)?; mark_chats(w, &agent) }).unwrap();
             store.chat(chat).unwrap().unwrap().line.costs_extra
         };
         for (list, key, extra) in [(false, None, false), (true, None, false), (true, Some(true), true), (false, None, true), (true, Some(false), false), (false, Some(true), true)] { assert_eq!(after(list, key), extra, "{list} {key:?}"); }
         // An agent that is gone says nothing.
-        store.write(|w| { w.remove_agent(&agent)?; mark_costs(w, chat, None, &[]) }).unwrap();
+        store.write(|w| { w.remove_agent(&agent)?; mark_costs(w, chat, None) }).unwrap();
         assert!(store.chat(chat).unwrap().unwrap().line.costs_extra);
     }
 }

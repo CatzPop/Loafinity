@@ -32,3 +32,4 @@ mod grok;
 mod words;
 
 pub use acp::Acp;
+pub use grok::costs_extra as grok_costs_extra;
