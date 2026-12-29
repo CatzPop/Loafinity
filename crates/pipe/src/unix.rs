@@ -347,9 +347,11 @@ mod tests {
         make_folder(&folder().unwrap()).unwrap();
         let (holders, had) = (std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicUsize::new(0));
         use std::sync::atomic::Ordering::SeqCst;
+        // Not so many tries: on a busy PC all of them can fall in the time that one has it.
+        let began = Instant::now();
         std::thread::scope(|s| for _ in 0..8 {
-            s.spawn(|| for _ in 0..2000 {
-                let Ok(h) = Held::take(files(&n)) else { continue };
+            s.spawn(|| while had.load(SeqCst) < 1000 && began.elapsed() < Duration::from_secs(60) {
+                let Ok(h) = Held::take(files(&n)) else { std::thread::yield_now(); continue };
                 assert_eq!(holders.fetch_add(1, SeqCst), 0);
                 had.fetch_add(1, SeqCst);
                 std::thread::yield_now();
@@ -357,7 +359,7 @@ mod tests {
                 drop(h);
             });
         });
-        assert!(had.into_inner() > 100);
+        assert!(had.into_inner() >= 1000);
         assert!(!files(&n).lock.exists());
     }
 

@@ -464,10 +464,9 @@ async fn an_agent_gets_what_it_is_started_with() {
         l.env.0.extend([("LOAF_Test".into(), "ä=1 ".into()), ("userDOMAIN".into(), "mine".into())]);
         l.cwd = run.dir.path().join("Zoë's folder");
         fs::create_dir(&l.cwd).unwrap();
-        let cwd = l.cwd.clone();
-        // This way of writing it is no folder to work in.
-        l.cwd = fs::canonicalize(&cwd).unwrap();
-        assert!(l.cwd.to_str().unwrap().starts_with(r"\\?\"));
+        // This way of writing it is no folder to work in. The rest of it is the folder's long name, also where the user's own is a short one (`RUNNER~1`).
+        l.cwd = fs::canonicalize(&l.cwd).unwrap();
+        let cwd = l.cwd.to_str().unwrap().strip_prefix(r"\\?\").unwrap().to_string();
         if script {
             let file = run.dir.path().join("a script & more.cmd");
             fs::write(&file, format!("@\"{}\" %*", l.program.display())).unwrap();
@@ -483,7 +482,7 @@ async fn an_agent_gets_what_it_is_started_with() {
         let mut l = run.read().await;
         for a in args { assert_eq!(l.line("arg").await, format!("arg {a:?}"), "script: {script}"); }
         assert_eq!(l.line("env").await, r#"env "ä=1 " "mine""#);
-        assert_eq!(l.line("in").await, format!("in {}", cwd.display()));
+        assert_eq!(l.line("in").await, format!("in {cwd}"));
     }
     // What can't be handed over as it is isn't handed over at all.
     let mut run = prepare("args");
