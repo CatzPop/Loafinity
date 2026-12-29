@@ -2,8 +2,8 @@
 //!
 //! An engine is served from the log file, never from memory: so a slow engine costs nothing, and what it gets is written down for sure.
 
-use crate::{job::{Jobs, settle}, log::{Log, Reader}, spawn::{Agent, Program, find_in, is_path}, start::{failed_file, write_new}, together::Together};
-use loaf_core::{ids::LineId, keeper::*};
+use crate::{job::{Jobs, settle}, log::{Log, Reader, now}, spawn::{Agent, Program, find_in, is_path}, start::{failed_file, write_new}, together::Together};
+use loaf_core::{Millis, ids::LineId, keeper::*};
 use loaf_pipe::{Listener, ReadError};
 use std::{
     collections::HashSet, env, ffi::OsString, io::{self, BufRead, BufReader, Read, Write}, path::{Path, PathBuf},
@@ -83,9 +83,11 @@ fn start_agent(k: &Arc<Keeper>) {
     };
     if !l.cwd.is_dir() { return could_not(format!("there is no folder {}", l.cwd.display())); }
     let (agent, (mut stdin, stdout, stderr)) = match k.jobs.start(&Program { file: &program, args: &l.args, env: &l.env.0, cwd: &l.cwd }) { Ok(a) => a, Err(e) => return could_not(k.jobs.why_not(&e)) };
+    // On Mac and Linux it runs already. When its programs began is worked out from this, so not from when the record could be written.
+    let began = now();
     let (tx, rx) = mpsc::channel::<String>();
     // In one step: whoever has read this record can send.
-    k.write_and(Said::Started { pid: agent.pid }, |s| if !s.asked_to_end { s.to_agent = Some(tx) });
+    k.write_and(Said::Started { pid: agent.pid }, Some(began), |s| if !s.asked_to_end { s.to_agent = Some(tx) });
     // It waited for its first record.
     if let Err(e) = agent.go() {
         agent.kill();
@@ -169,17 +171,17 @@ impl Keeper {
         Arc::new(Self { spec, state: Mutex::new(state), last: watch::channel(0).0, engine: watch::channel(0).0, connected: AtomicUsize::new(0), waiting: AtomicUsize::new(0), jobs })
     }
 
-    fn write(&self, what: Said) { self.write_and(what, |_| {}) }
+    fn write(&self, what: Said) { self.write_and(what, None, |_| {}) }
 
-    /// Waits as long as the log can't be written. The agent waits with it then, and nothing is lost.
-    fn write_and(&self, what: Said, then: impl FnOnce(&mut State)) {
+    /// Waits as long as the log can't be written. The agent waits with it then, and nothing is lost. `at`: when it happened, if not just now.
+    fn write_and(&self, what: Said, at: Option<Millis>, then: impl FnOnce(&mut State)) {
         let mut waits = false;
         loop {
             {
                 let mut s = self.state();
                 // Only something left behind by the agent can still speak after the end.
                 if s.complete { return; }
-                if let Ok(pos) = s.log.push(&what) {
+                if let Ok(pos) = s.log.push_at(&what, at.unwrap_or_else(now)) {
                     s.complete = matches!(what, Said::Ended { .. } | Said::CouldNotStart { .. });
                     then(&mut s);
                     self.last.send_replace(pos);
@@ -364,8 +366,11 @@ mod tests {
         w.send(&deliver("a")).await.unwrap();
         assert!(matches!(next().await, FromKeeper::NotDelivered { .. }));
         w.send(&ToKeeper::ReadFrom { pos: 1 }).await.unwrap();
+        while k.waiting.load(SeqCst) == 0 { tokio::time::sleep(Duration::from_millis(5)).await; }
+        let runs = now();
         full(None);
-        assert!(matches!(next().await, FromKeeper::Record { record: Record { pos: 1, what: Said::Started { .. }, .. } }));
+        let FromKeeper::Record { record: Record { pos: 1, at, what: Said::Started { .. } } } = next().await else { panic!() };
+        assert!(at <= runs, "what the agent starts while the disk is full seems to begin {} ms later than it does", at - runs);
         // Whoever has read `Started` can send at once.
         for id in ["a", "b"] { w.send(&deliver(id)).await.unwrap(); }
         let mut delivered = 0;

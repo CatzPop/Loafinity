@@ -8,6 +8,8 @@ use std::{fs::{File, OpenOptions}, io::{self, BufRead, BufReader, Read, Seek, Se
 /// Of every how-manieth record the place in the file is remembered.
 const MARK_EVERY: u64 = 256;
 
+pub(crate) fn now() -> Millis { SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as Millis) }
+
 pub(crate) struct Log {
     file: File,
     /// Shared with the readers: they never look at a piece that a failed write left behind it.
@@ -30,7 +32,9 @@ impl Log {
     }
 
     /// The position it got. After an error, for example a full disk, nothing of it stays and it can be tried again.
-    pub fn push(&mut self, what: &Said) -> io::Result<u64> {
+    pub fn push(&mut self, what: &Said) -> io::Result<u64> { self.push_at(what, now()) }
+    /// With the time when it happened, for one that may have had to wait.
+    pub fn push_at(&mut self, what: &Said, at: Millis) -> io::Result<u64> {
         #[derive(Serialize)]
         struct Line<'a> { pos: u64, at: Millis, what: &'a Said }
         if self.torn {
@@ -39,7 +43,6 @@ impl Log {
             self.file.seek(SeekFrom::Start(len))?;
             self.torn = false;
         }
-        let at = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as Millis);
         let mut line = serde_json::to_vec(&Line { pos: self.last + 1, at, what })?;
         line.push(b'\n');
         self.torn = true;
