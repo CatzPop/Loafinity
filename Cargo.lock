@@ -551,6 +551,7 @@ dependencies = [
 name = "loaf-store"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "loaf-core",
  "rusqlite",
  "serde",
@@ -559,6 +560,7 @@ dependencies = [
  "thiserror",
  "tracing",
  "uuid",
+ "windows-sys 0.101.0",
  "zstd",
 ]
 
