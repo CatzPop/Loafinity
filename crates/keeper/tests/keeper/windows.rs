@@ -54,6 +54,11 @@ pub fn play_part(part: &str) {
             say(format!("window {}", !unsafe { GetConsoleWindow() }.is_null()));
             if env::var("DEEPER").is_err() { play("window").creation_flags(0).env("DEEPER", "1").status().unwrap(); }
         }
+        // For a keeper that `hold_all` doesn't reach: when the test is ended from outside, both stay no longer than this.
+        "echo for ten minutes" => {
+            std::thread::spawn(|| { std::thread::sleep(Duration::from_secs(600)); std::process::exit(1); });
+            for l in lines() { say(format!("got {l}")); }
+        }
         // What must never happen: a console with a window, for as long as a program needs that does nothing.
         "flash" => { let p = create("conhost.exe cmd.exe /d /c exit", None); assert!(wait(|| !p.alive())); say("flashed"); }
         "terminal" => {
@@ -233,7 +238,7 @@ fn again_outside_of_cargo(test: &str) -> bool {
 #[tokio::test(flavor = "multi_thread")]
 async fn lives_on_when_the_task_scheduler_started_it() {
     for then in ["exit", "wait"] {
-        let mut run = prepare("echo");
+        let mut run = prepare("echo for ten minutes");
         let task = Task::new(&run.engine(then));
         task.ask("/run");
         // Its job lets nobody go, and the engine is told so. But the job ends nobody either, not even when the task is ended.
@@ -256,7 +261,8 @@ async fn lives_on_when_the_task_scheduler_started_it() {
 }
 fn in_any_job(p: &Proc) -> bool { let mut is = 0; assert!(unsafe { IsProcessInJob(p.handle, std::ptr::null_mut(), &mut is) } != 0); is != 0 }
 
-/// A task of this Windows user, only for this test. It goes when this is dropped; when the test is ended from outside, Windows deletes it after ten minutes.
+/// A task of this Windows user, only for this test. It goes when this is dropped; when the test is ended from outside, Windows deletes it after ten minutes, and
+/// the engine and the agent end by themselves by then.
 struct Task(String);
 impl Task {
     fn new(program: &Path) -> Self {
