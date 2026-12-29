@@ -250,3 +250,41 @@ async fn an_empty_chat_is_marked_as_soon_as_the_models_of_its_agent_are_known() 
         assert!(s.told.iter().any(|m| matches!(m, FromEngine::Chat { chat } if chat.costs_extra && chat.id.to_string() == empty)), "{:?}", s.told);
     }
 }
+
+/// An app from the Dock isn't told where Homebrew and the like put their programs, but the user's shell is. An agent and what it runs are found there.
+#[cfg(unix)]
+#[test]
+fn an_agent_only_the_users_shell_knows_is_found_and_runs() {
+    let mut w = World::asleep(Talk::Acp, json!({}));
+    let bin = w.dir.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    // It runs another one by name from there.
+    system::script(&bin.join("made-up-agent"), "exec made-up-helper \"$@\"");
+    system::script(&bin.join("made-up-helper"), &format!("exec '{}' \"$@\"", program("loaf-fake-agent").display()));
+    let shell = w.dir.path().join("shell");
+    let asked = w.dir.path().join("asked");
+    let setup = AgentSetup { program: "made-up-agent".into(), ..w.setup() };
+    w.store().write(|w| w.save_agent(&setup)).unwrap();
+    // On a busy PC the first answer can be that they are still being looked for.
+    let found = |w: &World| (0..10).find_map(|_| w.loaf(&["agents"])["agents"].as_array().map(|all| all.iter().find(|a| a["id"] == "fake").unwrap()["found"] == true)).unwrap();
+    let refused = |w: &World| w.log().matches("the user's shell doesn't tell").count();
+    // One that says more than it is asked for, one that hangs, and a good one that takes its time.
+    for (does, good) in [("echo Good morning", false), ("sleep 600", false), ("sleep 2", true)] {
+        system::script(&shell, &format!("echo asked >> '{}'\nPATH='{}':$PATH; export PATH\n{does}\neval \"$2\"", asked.display(), bin.display()));
+        w.env = vec![("PATH".into(), "/usr/bin:/bin".into()), ("SHELL".into(), shell.to_str().unwrap().into())];
+        std::fs::remove_file(&asked).ok();
+        let before = refused(&w);
+        w.start_engine();
+        // Nothing else waits for it.
+        assert_eq!(w.loaf(&["list"])["kind"], "chats");
+        assert_eq!(found(&w), good, "{does}: {}", w.log());
+        assert_eq!(refused(&w) - before, usize::from(!good), "{does}");
+        if good {
+            let chat = w.start("hello");
+            assert_eq!(text(&w.at_rest(&chat)), "You said: hello", "{}", w.log());
+            w.loaf(&["close", &chat]);
+        }
+        assert_eq!(std::fs::read_to_string(&asked).unwrap(), "asked\n", "once for each engine");
+        w.kill_engine();
+    }
+}

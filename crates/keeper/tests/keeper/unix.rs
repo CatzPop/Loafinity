@@ -42,11 +42,29 @@ pub fn play_part(part: &str) {
         "terminal" => {
             if env::var_os("IGNORE").is_some() { unsafe { libc::signal(libc::SIGINT, libc::SIG_IGN) }; }
             std::io::stdin().lines().next();
-            let together = Together { name: var("TOGETHER"), memory: 1 << 30, engine: "1-1".into() };
+            let together = Together { name: var("TOGETHER"), memory: env::var("MEMORY").map_or(1 << 30, |m| m.parse().unwrap()), engine: "1-1".into() };
             let s = Program { path: var("KEEPER").into(), together: Some(together) }.start(var("SPEC").as_ref()).unwrap();
             fs::write(var("OUT"), format!("{} {}", s.pid, s.free)).unwrap();
             if var("THEN") == "exit" { return; }
             std::thread::sleep(Duration::from_secs(600));
+        }
+        // Holds so many MB when it is told to, in a program of its own: that one is the biggest then, and it says whether it lives.
+        "eat" => {
+            let mut meal: Option<std::process::Child> = None;
+            for l in std::io::stdin().lines().map_while(Result::ok) {
+                if let Some(mb) = l.strip_prefix("eat ") {
+                    let mut c = play("meal").env("MB", mb).stdin(Stdio::null()).stdout(Stdio::piped()).spawn().unwrap();
+                    let ate = std::io::BufRead::lines(std::io::BufReader::new(c.stdout.take().unwrap())).map_while(Result::ok).any(|l| l == "full");
+                    say(if ate { "ate" } else { "was ended" });
+                    meal = Some(c);
+                } else { say(if meal.as_mut().is_some_and(|m| m.try_wait().unwrap().is_none()) { "holds it" } else { "holds nothing" }); }
+            }
+        }
+        "meal" => {
+            let all: Vec<Vec<u8>> = (0..var("MB").parse().unwrap()).map(|i: u32| (0..1u32 << 20).map(|b| (b ^ i) as u8 | 1).collect()).collect();
+            say("full");
+            std::thread::sleep(Duration::from_secs(600));
+            drop(all);
         }
         // Starts its own search once it is told to, from where its program was.
         "search" => {
@@ -192,6 +210,59 @@ async fn is_free_also_when_systemd_does_not_say_so() {
     assert!(Command::new("systemd-run").args(["--user", "--quiet", "--collect"]).args(vars).args(words).status().unwrap().success());
     assert!(run.told_free(), "it is free, and the engine is told that it isn't");
     still_there(&mut run.connect().await).await;
+}
+
+/// Together they get no more than the limit, whether the engine was started by a service or by the user. Their keepers go on when it is reached.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn agents_share_one_limit() {
+    if !answer_of("systemctl", &["--user", "show-environment"]) { assert!(env::var_os("CI").is_none(), "no systemd for this user"); eprintln!("not tested: no systemd for this user"); return; }
+    let place = tempfile::tempdir().unwrap();
+    let t = Together::new(place.path(), 0);
+    let cgroup = |pid: u32| fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap().trim().strip_prefix("0::").expect("cgroup version 2").to_string();
+    let mut all = vec![];
+    // The newest one's limit counts.
+    for (kind, mb) in [(&["--collect"][..], 900u64), (&["--scope"], 200)] {
+        let mut run = prepare("eat");
+        let mut c = run.terminal(&t);
+        c.env("THEN", "exit").env("MEMORY", (mb << 20).to_string());
+        let (vars, words) = as_words(&c);
+        // A scope gets what `systemd-run` has itself.
+        let vars: Vec<_> = if kind == ["--scope"] { [vec!["env".to_string()], vars].concat() } else { vars.into_iter().map(|v| format!("--setenv={v}")).collect() };
+        assert!(Command::new("systemd-run").args(["--user", "--quiet"]).args(kind).args(vars).args(words).stdin(Stdio::null()).status().unwrap().success());
+        assert!(run.told_free());
+        let mut line = run.read().await;
+        line.line("").await;
+        for pid in [run.keeper().pid, run.agent().pid] {
+            let at = cgroup(pid);
+            let (slice, own) = at.rsplit_once('/').unwrap();
+            assert!(slice.ends_with(&format!("/{}.slice", t.name)) && own.starts_with("loaf-keeper-"), "{kind:?}: {at}");
+            let of = |what: &str| fs::read_to_string(format!("/sys/fs/cgroup{slice}/{what}")).unwrap_or_else(|e| panic!("{what}: {e}")).trim().to_string();
+            assert_eq!(of("memory.max"), (mb << 20).to_string());
+            // A system without swap has no such file.
+            if Path::new(&format!("/sys/fs/cgroup{slice}/memory.swap.max")).exists() { assert_eq!(of("memory.swap.max"), (mb << 18).to_string()); }
+        }
+        all.push((run, line));
+    }
+    let [(_, a), (_, b)] = &mut all[..] else { panic!() };
+    let say = async |l: &mut Line, id: &str, what: &str| { l.deliver(id, what).await; loop { let s = l.line("").await; if ["ate", "was ended", "holds it", "holds nothing"].contains(&s.as_str()) { return s; } } };
+    assert_eq!(say(a, "1", "eat 150").await, "ate", "one alone may have so much");
+    let second = say(b, "1", "eat 150").await;
+    let holds = [say(a, "2", "look").await, say(b, "2", "look").await];
+    assert_eq!(holds.iter().filter(|h| *h == "holds it").count(), 1, "the second one {second}, and then: {holds:?}");
+}
+
+/// What the user does goes first: that is all a Mac has.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_runs_below_the_users_programs() {
+    let nice = |pid: u32| String::from_utf8(Command::new("ps").args(["-o", "ni=", "-p", &pid.to_string()]).output().unwrap().stdout).unwrap().trim().parse::<i32>().unwrap();
+    let mut run = prepare("echo");
+    let mut terminal = run.terminal(&Together::new(run.dir.path(), 1 << 30)).env("THEN", "exit").spawn().unwrap();
+    run.go(&mut terminal);
+    terminal.wait().unwrap();
+    run.read().await.line("").await;
+    let usual = nice(std::process::id());
+    assert_eq!((nice(run.keeper().pid), nice(run.agent().pid)), (usual, (usual + 5).min(19)));
 }
 
 /// A Mac's login item is a job of launchd too.

@@ -25,6 +25,9 @@ mod job;
 #[cfg_attr(windows, path = "windows/launch.rs")]
 #[cfg_attr(unix, path = "unix/launch.rs")]
 mod launch;
+#[cfg(unix)]
+#[path = "unix/login.rs"]
+mod login;
 #[cfg_attr(windows, path = "windows/procs.rs")]
 #[cfg_attr(unix, path = "unix/procs.rs")]
 mod procs;
@@ -33,7 +36,13 @@ mod procs;
 mod spawn;
 
 pub use job::hold_all_for_a_test;
+#[cfg(unix)]
+pub use login::login_path;
 pub use programs::left_running;
 pub use run::{find, run};
 pub use start::{Program, Started, make_folder, place, start, why_not_started, write_spec};
 pub use together::{Together, usual_memory};
+
+/// `None`: on Windows every program is told the whole PATH of the user.
+#[cfg(windows)]
+pub fn login_path() -> std::io::Result<Option<String>> { Ok(None) }

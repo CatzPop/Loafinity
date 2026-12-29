@@ -5,7 +5,7 @@
 //! - `agents`: which agents there are. A new one is started once, to ask what it can do. `public`: those of the public list.
 //! - `quit`: ending the engine, and all chats if the user wants that. `before`: an older engine that makes room for this one, and an engine that
 //!   can't run. `logs`: when a keeper's log is removed.
-//! - `screens` and `link`: the lines to screens and to a keeper. They decide nothing.
+//! - `screens` and `link`: the lines to screens and to a keeper. They decide nothing. `search`: where the agents' programs are looked for.
 //!
 //! No agent is started in a folder the user doesn't trust: `new_run` in `runs` sees to that.
 //!
@@ -38,6 +38,7 @@ mod public;
 mod quit;
 mod runs;
 mod screens;
+mod search;
 
 use anyhow::{Context, Result};
 use loaf_keeper::{Program, Together};

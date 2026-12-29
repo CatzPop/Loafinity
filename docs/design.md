@@ -143,11 +143,24 @@ starts. A small watcher beside each keeper ends the agent when the keeper is gon
 - **A program with a session of its own** ends with the agent only while the one that started it still runs. If the agent ended first, or the program
   was sent away for good, it stays. An agent may start its commands that way (Node's `detached`), so one that crashes can leave a command behind.
 - **What an agent starts as another user** (`sudo`) can't be ended by us.
-- **No common memory limit yet**: agents only run below normal priority (board step 2.9).
+- **A common memory limit only on Linux, and not everywhere there.** On a Mac nothing gives several programs one limit: agents only run below normal
+  priority. On Linux the keepers of an engine lie in one systemd slice with a limit (`service` in `crates/keeper/src/unix/launch.rs`). There is none:
+  - without a systemd for this user, or without `busctl`; and where only the system's own systemd may limit memory (cgroup version 1);
+  - after a login without a desktop (SSH, a text screen), and on desktops that don't start apps through systemd. A keeper that the user's systemd takes
+    ends with the last logout, and there it may live on without it: the chat is worth more.
+- **What the Linux limit does is not what Windows does.** There a program is refused more memory and can say so. Here the system ends the biggest
+  program in the slice, which can be that of another chat. Up to systemd 252 the rest of that chat ends with it. The keeper and what an agent sent away for
+  good count too, and a quarter more may go to the disk (swap).
 - An agent begins a moment before its first record is written, because only then is it known whether it can be started.
 - On Linux the start of a program is worked out from the agent's own start and the time of its `Started` record. The keeper takes that time right
   at the start, not when a full disk lets it write the record. Only a clock that was set between then and the first turn or tool can still make
   `left_running` wrong.
+
+An app from the Dock or a menu gets a short PATH, so the engine asks the user's shell for its own, once (`login_path` in `crates/keeper/src/unix/login.rs`;
+the engine waits for it only where it looks for a program). What that doesn't cover, and `engine.log` then says why:
+- The PATH stays as it is when the shell also writes something else, like a greeting, needs more than 8 seconds, or doesn't know `-ilc` (`tcsh`).
+- What a tool like `direnv` or `mise` sets only when the shell shows its prompt is missing.
+- A PATH that is changed later is seen after the next start of the engine.
 
 ## Build choices
 - Rust; one workspace, small crates: `core` (events, commands, what a plug-in must offer), `pipe` (named pipes only this

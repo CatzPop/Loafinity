@@ -3,12 +3,12 @@
 //! What agents do is taken from the queue as it comes and saved together, one write per run. Everything else waits for that write, so whatever a
 //! screen asks or is told, the history is as far as the plug-ins are. Commands are in `commands`, what goes to the agents in `runs`.
 
-use crate::{Options, agents::{Asked, For, Told}, before, link::Says, logs, quit::Quitting, runs::{Run, keep_unanswered, next_run, sent_in}, screens::{self, Screen, Seen}};
+use crate::{Options, agents::{Asked, For, Told}, before, link::Says, logs, quit::Quitting, runs::{Run, keep_unanswered, next_run, sent_in}, screens::{self, Screen, Seen}, search::{is_path, search_path}};
 use loaf_core::{Millis, command::*, event::*, ids::*};
 use loaf_pipe::Listener;
 use loaf_store::{After, SavedAgent, Store, Writer};
 use loaf_keeper::Program;
-use std::{collections::{HashMap, HashSet}, env, path::PathBuf, time::{Duration, SystemTime, UNIX_EPOCH}};
+use std::{collections::{HashMap, HashSet}, env, ffi::OsString, path::PathBuf, time::{Duration, SystemTime, UNIX_EPOCH}};
 use tokio::sync::{mpsc::{Sender, channel}, watch};
 
 /// So many messages are taken together at most.
@@ -358,7 +358,7 @@ impl Heart {
         let tx = self.tx.clone();
         tokio::spawn(async move { tokio::time::sleep(LOOK_WITHIN).await; tx.send(Msg::LooksOn(screen, id)).await.ok(); });
     }
-    /// Beside the heart: a folder in the search path may be on a sleeping network drive.
+    /// Beside the heart: a folder in the search path may be on a sleeping network drive, and the user's shell is asked for that path first.
     pub(crate) fn look_for_agents(&mut self) {
         if self.looking { return; }
         let Ok(agents) = self.store.agents() else { return };
@@ -414,9 +414,10 @@ pub(crate) fn mark_chats(w: &Writer, agent: &AgentId) -> loaf_store::Result<Vec<
 }
 
 fn look_for(agents: &[SavedAgent]) -> HashMap<AgentId, bool> {
+    let usual = search_path().map(OsString::from).or_else(|| env::var_os("PATH"));
     agents.iter().map(|a| {
-        let own = a.setup.env.0.iter().find(|(k, _)| if cfg!(windows) { k.eq_ignore_ascii_case("path") } else { *k == "PATH" }).map(|(_, v)| v.into());
-        (a.setup.id.clone(), loaf_keeper::find(&a.setup.program, own.or_else(|| env::var_os("PATH"))).is_some())
+        let own = a.setup.env.0.iter().find(|(k, _)| is_path(k)).map(|(_, v)| v.into());
+        (a.setup.id.clone(), loaf_keeper::find(&a.setup.program, own.or_else(|| usual.clone())).is_some())
     }).collect()
 }
 

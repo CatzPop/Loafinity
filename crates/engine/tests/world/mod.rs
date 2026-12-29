@@ -73,7 +73,9 @@ impl World {
 
     pub fn start_engine(&mut self) { self.start_engine_with(&program("loaf-keeper")); }
     pub fn start_engine_with(&mut self, keeper: &Path) {
-        let e = system::hide(Program::new(env!("CARGO_BIN_EXE_loaf-engine")).env("LOAF_DATA", self.dir.path().join("data")).env("LOAF_PIPE", &self.pipe).env("LOAF_KEEPER", keeper).envs(self.env.iter().map(|(k, v)| (k, v)))
+        let e = system::hide(Program::new(env!("CARGO_BIN_EXE_loaf-engine")).env("LOAF_DATA", self.dir.path().join("data")).env("LOAF_PIPE", &self.pipe).env("LOAF_KEEPER", keeper)
+            // Or it asks the shell of whoever runs the tests for its PATH.
+            .env("SHELL", "/usr/bin/false").envs(self.env.iter().map(|(k, v)| (k, v)))
             .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())).spawn().unwrap();
         self.engine = Some(e);
     }

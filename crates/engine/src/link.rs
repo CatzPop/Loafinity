@@ -1,6 +1,6 @@
 //! The line to one keeper: starts it if it was never there, reads its log through its pipe, or from the file when it is gone.
 
-use crate::heart::Msg;
+use crate::{heart::Msg, search::{is_path, search_path}};
 use loaf_core::{ids::RunId, keeper::*};
 use loaf_keeper::{Program, log::{LogError, Reader}};
 use loaf_pipe::ReadError;
@@ -86,10 +86,13 @@ async fn talk(start: &Start, from: u64, link: u64, tx: &Sender<Msg>) -> Says {
 
 fn launch(s: &Start) -> Result<(), String> {
     let program = s.program.clone()?;
+    let mut spec = s.spec.clone();
+    // Not kept anywhere: the next one may be started by an engine that knows better.
+    if !spec.launch.env.0.keys().any(|k| is_path(k)) && let Some(p) = search_path() { spec.launch.env.0.insert("PATH".into(), p.into()); }
     if let Some(f) = s.file.parent() { loaf_keeper::make_folder(f).map_err(|e| e.to_string())?; }
     // What an earlier try left behind would be taken for the end of this one (`loaf_keeper::why_not_started`).
     if let Err(e) = std::fs::remove_file(s.file.with_extension("failed")) && e.kind() != io::ErrorKind::NotFound { return Err(e.to_string()); }
-    loaf_keeper::write_spec(&s.file, &s.spec).map_err(|e| e.to_string())?;
+    loaf_keeper::write_spec(&s.file, &spec).map_err(|e| e.to_string())?;
     let started = program.start(&s.file).map_err(|e| { std::fs::remove_file(&s.file).ok(); format!("{}: {e}", program.path.display()) })?;
     if !started.free { tracing::warn!(run = %s.spec.run, "the system may end this chat together with the program that started the engine"); }
     Ok(())

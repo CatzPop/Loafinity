@@ -5,7 +5,8 @@ use std::{fs, path::Path};
 
 /// What all agents of an engine share, also after it was started again (but see [`Together::job`]): the job goes on as long as one of its keepers does.
 ///
-/// Mac and Linux have no such job. There each agent runs below normal priority, and the memory has no limit yet (board step 2.9).
+/// Mac and Linux have no such job. There each agent runs below normal priority. On Linux the user's systemd holds the limit where it can: `service` in
+/// `unix/launch.rs`. A Mac has nothing for that. What it doesn't hold is in `docs/design.md`, "Keepers on Mac and Linux".
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Together { pub name: String, /** In bytes, all of them together. The newest keeper's counts. */ pub memory: u64, /** Its process, and when that began: the system gives out the number again. */ pub engine: String }
 
