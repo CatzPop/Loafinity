@@ -3,14 +3,16 @@
 use super::*;
 use loaf_keeper::Program;
 use std::{io::BufRead, os::windows::{io::AsRawHandle, process::CommandExt}};
-use windows_sys::Win32::{Foundation::*, System::{Console::*, JobObjects::*, Threading::*}, UI::WindowsAndMessaging::*};
+use windows_sys::Win32::{Foundation::*, System::{Console::*, JobObjects::*, StationsAndDesktops::*, SystemInformation::GetSystemTimeAsFileTime, Threading::*, Time::FileTimeToSystemTime}, UI::{Accessibility::*, WindowsAndMessaging::*}};
 
 pub fn hide(c: &mut Command) { c.creation_flags(CREATE_NO_WINDOW); }
 pub fn when_played() {}
 
 /// Else keepers and agents would stay when this program is ended from outside. Not in a run outside of cargo: there keepers go free.
 pub fn hold_all() { if !is_outside() { loaf_keeper::hold_all_for_a_test(); } }
-fn is_outside() -> bool { env::args().any(|a| a == "outside") }
+fn is_outside() -> bool { outside().is_some() }
+/// In a run outside of cargo: the file that shows that the test was found there.
+fn outside() -> Option<PathBuf> { env::args().find_map(|a| a.strip_prefix("outside:").map(PathBuf::from)) }
 
 pub fn play_part(part: &str) {
     let lines = || std::io::stdin().lines().map_while(Result::ok);
@@ -47,12 +49,13 @@ pub fn play_part(part: &str) {
             unsafe { SetConsoleCtrlHandler(Some(not_me), 1); GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0); }
             say(if wait(|| c.try_wait().unwrap().is_some()) { "stopped" } else { "still runs" });
         }
-        // Whether a console of ours can be seen, also of something started without any care.
+        // Whether its console has a window, shown or not, also that of something started without any care.
         "window" => {
-            let seen = unsafe { let w = GetConsoleWindow(); !w.is_null() && IsWindowVisible(w) != 0 };
-            say(format!("seen {seen}"));
+            say(format!("window {}", !unsafe { GetConsoleWindow() }.is_null()));
             if env::var("DEEPER").is_err() { play("window").creation_flags(0).env("DEEPER", "1").status().unwrap(); }
         }
+        // What must never happen: a console with a window, for as long as a program needs that does nothing.
+        "flash" => { let p = create("conhost.exe cmd.exe /d /c exit", None); assert!(wait(|| !p.alive())); say("flashed"); }
         "terminal" => {
             // Not before the test has put it where it belongs.
             lines().next();
@@ -71,13 +74,40 @@ pub fn play_part(part: &str) {
     }
 }
 
+/// Does nothing in a normal test run. A copy of this program that stands for the engine, see [`Run::engine`], plays the terminal here.
+#[test]
+fn played_engine() {
+    let Ok(text) = fs::read_to_string(env::current_exe().unwrap().with_extension("play")) else { return };
+    // Nothing else runs here yet.
+    for (name, value) in text.lines().map(|l| l.split_once('=').unwrap()) { unsafe { env::set_var(name, value) }; }
+    fs::write(var("ENGINE_PID"), format!("{} ", std::process::id())).unwrap();
+    play_part("terminal");
+    std::process::exit(0);
+}
+
 impl Run {
     fn start_with(mut self, t: &Together) -> Self {
         let p = Program { path: keeper().into(), together: Some(t.clone()) };
         self.keeper = Proc::open(p.start(&self.file()).unwrap().pid);
         self
     }
+    /// The start of an engine that nobody hands anything: a program without a console, as the real one is, that starts the keeper and then does `then`.
+    /// It is this program with another word for Windows in its head. What it has to know lies beside it.
+    fn engine(&self, then: &str) -> PathBuf {
+        let (file, t) = (self.dir.path().join("engine.exe"), Together::new(self.dir.path(), 1 << 30));
+        let mut bytes = fs::read(env::current_exe().unwrap()).unwrap();
+        let head = u32::from_le_bytes(bytes[0x3c..0x40].try_into().unwrap()) as usize;
+        let subsystem = &mut bytes[head + 92..head + 94];
+        assert_eq!(subsystem, [3, 0], "a program with a console");
+        subsystem[0] = 2;
+        fs::write(&file, bytes).unwrap();
+        let [spec, out, pid] = [self.file(), self.told(), self.engine_pid()].map(|p| p.display().to_string());
+        fs::write(file.with_extension("play"), format!("KEEPER={}\nSPEC={spec}\nOUT={out}\nENGINE_PID={pid}\nTHEN={then}\nTOGETHER={}\n", keeper().display(), t.name)).unwrap();
+        file
+    }
+    fn engine_pid(&self) -> PathBuf { self.dir.path().join("engine-pid") }
 }
+const AS_ENGINE: &str = "--exact system::played_engine --test-threads=1";
 
 /// A program. Windows gives out the number of one that has ended again, but not while this is open.
 pub struct Proc { pub pid: u32, handle: HANDLE }
@@ -168,9 +198,11 @@ async fn lives_on_when_what_started_it_is_closed() {
 /// Cargo and `hold_all` hold what they start in a job that lets nothing go, so nothing in there can show what a keeper does elsewhere. This runs one
 /// test again as a child of the desktop, which is in no job. `false`: this is that run.
 fn again_outside_of_cargo(test: &str) -> bool {
-    if is_outside() { return false; }
+    if let Some(found) = outside() { fs::write(found, "").unwrap(); return false; }
     hold_all();
-    let line = format!("\"{}\" --exact {test} --skip outside", env::current_exe().unwrap().display());
+    let dir = tempfile::tempdir().unwrap();
+    let found = dir.path().join("found");
+    let line = format!("\"{}\" --exact system::{test} --skip \"outside:{}\"", env::current_exe().unwrap().display(), found.display());
     let mut line: Vec<u16> = line.encode_utf16().chain([0]).collect();
     unsafe {
         let mut pid = 0;
@@ -191,9 +223,73 @@ fn again_outside_of_cargo(test: &str) -> bool {
         let mut code = 1;
         if WaitForSingleObject(p.hProcess, 180_000) == WAIT_OBJECT_0 { GetExitCodeProcess(p.hProcess, &mut code); } else { TerminateProcess(p.hProcess, 1); }
         for h in [p.hThread, p.hProcess, desktop] { CloseHandle(h); }
-        assert_eq!(code, 0, "it failed outside of cargo; to see why, start {} {test} from a terminal", env::current_exe().unwrap().display());
+        assert_eq!(code, 0, "it failed outside of cargo; to see why, start {} system::{test} from a terminal", env::current_exe().unwrap().display());
     }
+    assert!(found.exists(), "there is no test system::{test}");
     true
+}
+
+/// Risk 3 of the design, for an engine that the Task Scheduler starts: that one holds it in a job. The one thing missing is a real login.
+#[tokio::test(flavor = "multi_thread")]
+async fn lives_on_when_the_task_scheduler_started_it() {
+    for then in ["exit", "wait"] {
+        let mut run = prepare("echo");
+        let task = Task::new(&run.engine(then));
+        task.ask("/run");
+        // Its job lets nobody go, and the engine is told so. But the job ends nobody either, not even when the task is ended.
+        assert!(!run.told_free(), "{then}: the Task Scheduler lets a program go free now: say so in docs/design.md");
+        let mut line = run.connect().await;
+        let engine = Proc::open(fs::read_to_string(run.engine_pid()).unwrap().trim().parse().unwrap());
+        if then == "wait" {
+            let engine = engine.expect("the engine is gone");
+            assert!(in_any_job(&engine) && in_any_job(run.keeper()));
+            // As a user does it there.
+            task.ask("/end");
+            assert!(engine.is_gone());
+        } else { assert!(engine.is_none_or(|e| e.is_gone())); }
+        drop(task);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        line.send(ToKeeper::ReadFrom { pos: 1 }).await;
+        line.deliver("a", "still there").await;
+        assert_eq!(line.line("got").await, "got still there", "{then}");
+    }
+}
+fn in_any_job(p: &Proc) -> bool { let mut is = 0; assert!(unsafe { IsProcessInJob(p.handle, std::ptr::null_mut(), &mut is) } != 0); is != 0 }
+
+/// A task of this Windows user, only for this test. It goes when this is dropped; when the test is ended from outside, Windows deletes it after ten minutes.
+struct Task(String);
+impl Task {
+    fn new(program: &Path) -> Self {
+        let (mut now, mut end) = (FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 }, unsafe { std::mem::zeroed::<SYSTEMTIME>() });
+        unsafe { GetSystemTimeAsFileTime(&mut now) };
+        let later = (u64::from(now.dwHighDateTime) << 32 | u64::from(now.dwLowDateTime)) + 600 * 10_000_000;
+        assert!(unsafe { FileTimeToSystemTime(&FILETIME { dwLowDateTime: later as u32, dwHighDateTime: (later >> 32) as u32 }, &mut end) } != 0);
+        let end = format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z", end.wYear, end.wMonth, end.wDay, end.wHour, end.wMinute, end.wSecond);
+        // Its time has passed, so it only runs when it is asked to. Windows deletes only a task that has an end.
+        let xml = format!(r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+<Triggers><TimeTrigger><StartBoundary>2020-01-01T00:00:00Z</StartBoundary><EndBoundary>{end}</EndBoundary></TimeTrigger></Triggers>
+<Principals><Principal id="a"><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>
+<Settings><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><DeleteExpiredTaskAfter>PT0S</DeleteExpiredTaskAfter></Settings>
+<Actions Context="a"><Exec><Command>{}</Command><Arguments>{AS_ENGINE}</Arguments></Exec></Actions>
+</Task>"#, program.display().to_string().replace('&', "&amp;"));
+        let file = program.with_extension("xml");
+        fs::write(&file, [0xfeff].into_iter().chain(xml.encode_utf16()).flat_map(u16::to_le_bytes).collect::<Vec<_>>()).unwrap();
+        let task = Self(format!("loaf-test-{}", uuid::Uuid::new_v4()));
+        let made = task.schtasks("/create").arg("/xml").arg(&file).output().unwrap();
+        assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+        task
+    }
+    fn schtasks(&self, what: &str) -> Command { let mut c = Command::new("schtasks.exe"); hide(&mut c); c.args([what, "/tn", &self.0]); c }
+    fn ask(&self, what: &str) { let o = self.schtasks(what).output().unwrap(); assert!(o.status.success(), "{what}: {}", String::from_utf8_lossy(&o.stderr)); }
+}
+impl Drop for Task {
+    fn drop(&mut self) {
+        // It may have ended.
+        self.schtasks("/end").output().ok();
+        let gone = self.schtasks("/delete").arg("/f").output().is_ok_and(|o| o.status.success());
+        if !gone && !std::thread::panicking() { panic!("the task {} is still there", self.0); }
+    }
 }
 
 /// A job that lets nothing go, and in it one that does. It must not say "free" then.
@@ -410,23 +506,111 @@ unsafe impl Send for Job {}
 unsafe impl Sync for Job {}
 
 #[tokio::test(flavor = "multi_thread")]
-async fn no_window_shows() {
-    let run = prepare("window").start();
-    let mut l = run.connect().await;
-    l.send(ToKeeper::ReadFrom { pos: 1 }).await;
-    assert_eq!((l.line("seen").await, l.line("seen").await), ("seen false".into(), "seen false".into()));
-    unsafe extern "system" fn each(w: HWND, about: LPARAM) -> i32 {
-        unsafe {
-            let about = &mut *(about as *mut (u32, bool));
-            let mut pid = 0;
-            GetWindowThreadProcessId(w, &mut pid);
-            about.1 |= pid == about.0 && IsWindowVisible(w) != 0;
-        }
-        1
+async fn no_window_shows() { assert_eq!(windows_of("window", false).await, NONE); }
+
+/// Windows runs a script with `cmd`, which has a console too.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_window_shows_when_the_agent_is_a_script() { assert_eq!(windows_of("window", true).await, NONE); }
+
+/// Else the two above would prove nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_window_that_only_flashes_up_is_seen() { assert_ne!(windows_of("flash", false).await, NONE); }
+const NONE: Vec<String> = vec![];
+
+/// Those that came up, also for a moment only, from before the engine starts until the agent, what it started and the keeper have ended.
+async fn windows_of(part: &str, script: bool) -> Vec<String> {
+    let mut run = prepare(part);
+    if script {
+        let l = &mut run.spec.launch;
+        let file = run.dir.path().join("agent.cmd");
+        fs::write(&file, format!("@\"{}\" %*", l.program.display())).unwrap();
+        l.program = file;
     }
-    let mut about = (run.keeper().pid, false);
-    unsafe { EnumWindows(Some(each), &raw mut about as LPARAM) };
-    assert!(!about.1, "the keeper has a window");
+    let desktop = Desktop::new();
+    let engine = create(&format!("\"{}\" {AS_ENGINE}", run.engine("exit").display()), Some(&desktop));
+    run.told_free();
+    let mut l = run.read().await;
+    if part == "window" { for who in ["the agent", "what it started"] { assert_eq!(l.line("window").await, "window false", "{who}"); } } else { l.line("flashed").await; }
+    l.until_ended().await;
+    drop(l);
+    assert!(engine.is_gone() && run.is_gone());
+    desktop.shown()
+}
+
+/// Starts it with nothing of ours: no input or output, and a console of its own if it wants one. `None`: on the desktop where this program is.
+fn create(line: &str, desktop: Option<&Desktop>) -> Proc {
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let (mut line, mut name) = (wide(line), desktop.map(|d| wide(&d.name)));
+    unsafe {
+        let start = STARTUPINFOW { cb: size_of::<STARTUPINFOW>() as u32, lpDesktop: name.as_mut().map_or(std::ptr::null_mut(), |n| n.as_mut_ptr()), ..std::mem::zeroed() };
+        let mut p: PROCESS_INFORMATION = std::mem::zeroed();
+        assert!(CreateProcessW(std::ptr::null(), line.as_mut_ptr(), std::ptr::null(), std::ptr::null(), 0, 0, std::ptr::null(), std::ptr::null(), &start, &mut p) != 0, "{}", std::io::Error::last_os_error());
+        CloseHandle(p.hThread);
+        Proc { pid: p.dwProcessId, handle: p.hProcess }
+    }
+}
+
+/// A desktop of its own that nobody sees. What is started there stays there, with all it starts itself, so every window that comes up on it is ours.
+struct Desktop { name: String, handle: HDESK, end: std::sync::mpsc::Sender<()>, watch: std::thread::JoinHandle<Vec<String>> }
+impl Desktop {
+    fn new() -> Self {
+        let name = format!("loaf-test-{}", uuid::Uuid::new_v4());
+        let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+        let handle = unsafe { CreateDesktopW(wide.as_ptr(), std::ptr::null(), std::ptr::null(), 0, GENERIC_ALL, std::ptr::null()) };
+        assert!(!handle.is_null(), "{}", std::io::Error::last_os_error());
+        let ((end, ended), (ready, is_ready), d) = (std::sync::mpsc::channel(), std::sync::mpsc::channel(), handle as usize);
+        let watch = std::thread::spawn(move || watch(d as HDESK, &ready, &ended));
+        is_ready.recv_timeout(SOON).expect("nobody watches");
+        Self { name, handle, end, watch }
+    }
+    /// The windows that came up until now.
+    fn shown(self) -> Vec<String> {
+        self.end.send(()).unwrap();
+        let shown = self.watch.join().unwrap();
+        unsafe { CloseDesktop(self.handle) };
+        shown
+    }
+}
+
+thread_local! { static SHOWN: std::cell::RefCell<Vec<(usize, String)>> = const { std::cell::RefCell::new(vec![]) }; }
+
+/// What Windows itself sometimes puts on a new desktop: its sign for the language of the keyboard, without a size.
+const OF_WINDOWS: [&str; 2] = ["UAC_InputIndicatorOverlayWnd of", "UAC Input Indicator of"];
+/// For whoever reads why the test failed. Nothing is known of one that is gone already.
+fn about(w: HWND) -> String {
+    let (mut class, mut pid) = ([0; 100], 0);
+    let n = unsafe { GetWindowThreadProcessId(w, &mut pid); GetClassNameW(w, class.as_mut_ptr(), 100) };
+    let mut place = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    unsafe { GetWindowRect(w, &mut place) };
+    format!("{} of process {pid}, visible {}, {} x {}", String::from_utf16_lossy(&class[..n as usize]), unsafe { IsWindowVisible(w) } != 0, place.right - place.left, place.bottom - place.top)
+}
+
+/// Windows tells of every window in turn, also when it is gone again by then. One of our own at the beginning shows that it does, and one at the end that
+/// it has told of all before.
+fn watch(d: HDESK, ready: &std::sync::mpsc::Sender<()>, ended: &std::sync::mpsc::Receiver<()>) -> Vec<String> {
+    unsafe extern "system" fn came_up(_: HWINEVENTHOOK, _: u32, w: HWND, object: i32, _: i32, _: u32, _: u32) { if object == OBJID_WINDOW { SHOWN.with_borrow_mut(|s| s.push((w as usize, about(w)))); } }
+    let listen = || unsafe { let mut m: MSG = std::mem::zeroed(); while PeekMessageW(&mut m, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 { DispatchMessageW(&m); } };
+    let own = || {
+        let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        let w = unsafe { CreateWindowExW(WS_EX_NOACTIVATE, class.as_ptr(), std::ptr::null(), WS_POPUP | WS_VISIBLE, 0, 0, 1, 1, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null()) };
+        assert!(!w.is_null(), "{}", std::io::Error::last_os_error());
+        unsafe { DestroyWindow(w) };
+        assert!(wait(|| { listen(); SHOWN.with_borrow(|s| s.iter().any(|s| s.0 == w as usize)) }), "Windows doesn't tell of a window");
+        w as usize
+    };
+    unsafe {
+        assert!(SetThreadDesktop(d) != 0, "{}", std::io::Error::last_os_error());
+        let hook = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, std::ptr::null_mut(), Some(came_up), 0, 0, WINEVENT_OUTOFCONTEXT);
+        assert!(!hook.is_null());
+        own();
+        SHOWN.take();
+        ready.send(()).unwrap();
+        // Also when the test has failed.
+        while ended.recv_timeout(Duration::from_millis(5)) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) { listen(); }
+        let last = own();
+        UnhookWinEvent(hook);
+        SHOWN.take().into_iter().filter(|s| s.0 != last).map(|s| s.1).filter(|s| !OF_WINDOWS.iter().any(|c| s.starts_with(c))).collect()
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

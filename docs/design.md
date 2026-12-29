@@ -119,6 +119,13 @@ OpenCode). With "send now" the user can choose to break into the turn where the 
 3. **Keepers on each system.** Start the engine from a terminal, from another app and at login, then close that. The keeper must live, and no
    window may flash up. Known trap: Windows ends a program's children with it when they share a "job". On Linux a systemd service does the
    same to all it started. Mac and Linux have no "job" that ends the agent when the keeper is killed: see "Keepers on Mac and Linux".
+   Windows, tested 2026-12-29 (`crates/keeper/tests/keeper/windows.rs`): no window comes up, not even for a moment, also when the agent is a `.cmd`.
+   For the start at login:
+   - **Not tested: a real login.** Only the user can sign out. An entry under the `Run` key is imitated by a program without a console that the desktop
+     starts and that ends. Two programs that the desktop had started by itself at the last login were in no job, so a keeper should be free there.
+   - **Task Scheduler**, tested with a real task that is started by hand: it holds the engine in a job that lets nobody go, so `start` says
+     `free: false`. The keeper lives on all the same, when the engine ends and when the task is ended. But the agents of an engine that starts again
+     don't share one memory limit with the old ones. So the `Run` key is the better place for the engine.
 4. **One set of commands for two different agents.** Feed the recordings of the live chats of 2026-12-26 to both plug-ins: the same story
    must give the same events.
 5. **Really any agent.** A third ACP agent runs with only a name and a start command.
