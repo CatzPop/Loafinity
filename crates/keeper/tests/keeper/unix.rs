@@ -249,8 +249,9 @@ async fn agents_share_one_limit() {
     assert_eq!(say(a, "1", "eat 150").await, "ate", "one alone may have so much");
     let second = say(b, "1", "eat 150").await;
     let holds = [say(a, "2", "look").await, say(b, "2", "look").await];
-    // Now and then the system ends both before it sees what the first one gave back.
-    assert!(holds.iter().filter(|h| *h == "holds it").count() <= 1, "the second one {second}, and then: {holds:?}");
+    // Seen once: both were ended.
+    let left = holds.iter().filter(|h| *h == "holds it").count();
+    assert!(left == 1 || left == 0 && second == "was ended", "the second one {second}, and then: {holds:?}");
 }
 
 /// What the user does goes first: that is all a Mac has.
