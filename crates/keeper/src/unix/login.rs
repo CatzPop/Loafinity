@@ -185,6 +185,35 @@ mod tests {
         }
     }
 
+    #[test]
+    fn old_a_stop_at_any_moment_leaves_no_shell() {
+        let dir = tempfile::tempdir().unwrap();
+        let hangs = shell(dir.path(), "sleep 600");
+        let mut late = vec![];
+        for i in 0..60 {
+            std::thread::scope(|s| {
+                let asked = s.spawn(|| ask(&hangs, None, Duration::from_secs(1)));
+                sleep(Duration::from_micros(250 * i));
+                stop_login_path();
+                if asked.join().unwrap().unwrap_err().kind() == io::ErrorKind::TimedOut { late.push(i); }
+            });
+        }
+        assert!(late.is_empty(), "the stop did nothing at {late:?}");
+    }
+
+    #[test]
+    fn old_a_shell_that_does_not_end_holds_up_no_stop() {
+        let mut child = Command::new("/bin/sh").args(["-c", "sleep 20"]).spawn().unwrap();
+        let t = Instant::now();
+        std::thread::scope(|s| {
+            // As the end of `ask`.
+            s.spawn(|| { let mut asked = asked(); *asked = 0; child.wait() });
+            sleep(Duration::from_millis(100));
+            stop_login_path();
+            assert!(t.elapsed() < Duration::from_secs(5), "the stop took {:?}", t.elapsed());
+        });
+    }
+
     /// Those that are there: a Mac has both, on Linux often only `bash` is.
     #[test]
     fn real_shells_read_what_the_user_wrote() {
