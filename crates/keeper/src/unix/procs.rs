@@ -50,15 +50,15 @@ pub(crate) fn end_tree(agent: i32) {
 }
 
 /// The agent of a run, and all that would end with it. An error when that agent doesn't run any more.
-pub(crate) fn of_agent(_: RunId, agent: u32) -> io::Result<Vec<Proc>> {
+pub(crate) fn of_agent(_: RunId, agent: u32, began: Millis) -> io::Result<Vec<Proc>> {
     let (all, agent) = (all()?, agent.cast_signed());
     // Its number is a stranger's by now, unless that one is the first of a session too.
-    if !all.iter().any(|p| p.pid == agent && p.session == agent) { return Err(io::Error::new(io::ErrorKind::NotFound, "the agent doesn't run any more")); }
+    let Some(first) = all.iter().find(|p| p.pid == agent && p.session == agent) else { return Err(io::Error::new(io::ErrorKind::NotFound, "the agent doesn't run any more")) };
     let found = belong(&all, agent);
     // By name only if the system doesn't tell the file: one may have been started through a link.
     let same = |a: &Seen, b: &Seen| match (system::file(a.pid), system::file(b.pid)) { (Some(a), Some(b)) => a == b, _ => !a.name.is_empty() && a.name == b.name };
     let helper = |p: &Seen| found.iter().any(|up| up.pid == p.parent && same(p, up)) && system::args(p.pid).is_some_and(|a| a.iter().any(|w| w == SEARCH));
-    let when = system::clock();
+    let when = system::clock(first.started, began);
     Ok(found.iter().map(|p| Proc { pid: p.pid.cast_unsigned(), parent: p.parent.cast_unsigned(), started: when(p.started), name: p.name.clone(), helper: helper(p) }).collect())
 }
 
@@ -97,14 +97,11 @@ mod system {
     /// Can hold keys: never log or keep it.
     pub fn args(pid: i32) -> Option<Vec<String>> { Some(fs::read(format!("/proc/{pid}/cmdline")).ok()?.strip_suffix(b"\0")?.split(|b| *b == 0).map(|a| String::from_utf8_lossy(a).into_owned()).collect()) }
 
-    /// Makes a time of `started`.
-    pub fn clock() -> impl Fn(Millis) -> Millis {
-        let mut up = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-        let known = unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut up) } == 0;
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as Millis);
-        let boot = now.saturating_sub(up.tv_sec as u64 * 1000 + up.tv_nsec as u64 / 1_000_000);
+    /// Makes a time of `started`, from a program of which both are known. Not from the clock as it is now: it may have been set since, and what this is
+    /// compared with was written down before that.
+    pub fn clock(started: Millis, began: Millis) -> impl Fn(Millis) -> Millis {
         let per_second = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as u64;
-        move |ticks| if known { boot + ticks * 1000 / per_second } else { 0 }
+        move |ticks| (began + ticks.saturating_sub(started) * 1000 / per_second).saturating_sub(started.saturating_sub(ticks) * 1000 / per_second)
     }
 
     /// Together with this program's number it names this program and no other.
@@ -167,7 +164,7 @@ mod system {
         Some(rest.split(|b| *b == 0).take(usize::try_from(i32::from_ne_bytes(*count)).ok()?).map(|a| String::from_utf8_lossy(a).into_owned()).collect())
     }
 
-    pub fn clock() -> impl Fn(Millis) -> Millis { |t| t }
+    pub fn clock(_: Millis, _: Millis) -> impl Fn(Millis) -> Millis { |t| t }
 
     /// Together with this program's number it names this program and no other.
     pub fn my_beginning() -> Option<Millis> { one(std::process::id().cast_signed()).map(|p| p.started) }
@@ -198,9 +195,6 @@ mod tests {
         assert_eq!((p.parent, p.session), unsafe { (libc::getppid(), libc::getsid(0)) });
         assert_eq!(p.name, std::env::current_exe().unwrap().file_name().unwrap().to_str().unwrap()[..p.name.len()]);
         assert!(p.name.len() > 15);
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as Millis;
-        let began = system::clock()(p.started);
-        assert!(began <= now + 1000 && now < began + 600_000, "{began} is not shortly before {now}");
         assert_eq!(system::args(me).unwrap(), std::env::args().collect::<Vec<_>>());
         assert_eq!(system::file(me), std::fs::canonicalize(std::env::current_exe().unwrap()).ok());
         assert!(system::one(me).is_some() && my_beginning().is_some());

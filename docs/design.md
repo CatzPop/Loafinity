@@ -136,9 +136,10 @@ starts. A small watcher beside each keeper ends the agent when the keeper is gon
 - **A program with a session of its own** ends with the agent only while the one that started it still runs. If the agent ended first, or the program
   was sent away for good, it stays. An agent may start its commands that way (Node's `detached`), so one that crashes can leave a command behind.
 - **What an agent starts as another user** (`sudo`) can't be ended by us.
-- **No common memory limit yet**: agents only run below normal priority (board step 2.5).
+- **No common memory limit yet**: agents only run below normal priority (board step 2.9).
 - An agent begins a moment before its first record is written, because only then is it known whether it can be started.
-- On Linux the start of a program is worked out from the clock as it is now. After the clock was set, `left_running` can be wrong.
+- On Linux the start of a program is worked out from the agent's own start and the time of its `Started` record. Only a clock that was set between that record
+  and the first turn or tool can still make `left_running` wrong.
 
 ## Build choices
 - Rust; one workspace, small crates: `core` (events, commands, what a plug-in must offer), `pipe` (named pipes only this

@@ -10,7 +10,7 @@ fn main() -> anyhow::Result<()> {
 
 fn run() -> anyhow::Result<()> {
     let o = loaf_engine::Options::from_env()?;
-    std::fs::create_dir_all(&o.data)?;
+    loaf_keeper::make_folder(&o.data)?;
     let file = log_file::LogFile::open(o.data.join("engine.log"))?;
     let level = tracing_subscriber::EnvFilter::try_from_env("LOAF_LOG").unwrap_or_else(|_| "info".into());
     tracing_subscriber::fmt().with_env_filter(level).with_ansi(false).with_writer(std::sync::Mutex::new(file)).init();

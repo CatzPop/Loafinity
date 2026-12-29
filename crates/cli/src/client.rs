@@ -20,9 +20,11 @@ pub struct NoEngine(pub String);
 impl fmt::Display for NoEngine { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(&self.0) } }
 impl std::error::Error for NoEngine {}
 
-/// The engine's pipe when nobody names another. Pipe names count for the whole PC, so the Windows user is in it.
+/// The engine's pipe when nobody names another. On Windows pipe names count for the whole PC, so the user is in it.
 /// The engine must listen under the same name.
 pub fn default_pipe() -> String {
+    // Elsewhere each user has a folder of its own for these names, and what the environment calls the user can differ between a terminal and a service.
+    if !cfg!(windows) { return "loafinity-engine".into(); }
     let user = std::env::var("USERNAME").unwrap_or_default().to_lowercase();
     let user: String = user.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_string() } else { format!("_{:x}", c as u32) }).collect();
     format!("loafinity-engine-{user}")

@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use stand_in::*;
 use std::time::Duration;
 
-const FOLDER: &str = r"C:\made-up\shop";
+const FOLDER: &str = if cfg!(windows) { r"C:\made-up\shop" } else { "/made-up/shop" };
 fn text(n: u64) -> EventBody { EventBody::Text { block: format!("b{n}").as_str().into(), text: format!("line {n}") } }
 fn done() -> EventBody { EventBody::TurnEnded { end: TurnEnd::Finished, need: Some(Need::Nothing) } }
 fn seqs(lines: &[Value]) -> Vec<u64> { lines.iter().filter(|l| l["kind"] == "event").map(|l| l["event"]["seq"].as_u64().unwrap()).collect() }

@@ -68,10 +68,17 @@ pub fn public(all: Vec<PublicAgent>, typed: &str) -> Vec<PublicAgent> {
     if whole.is_empty() { rest.into_iter().filter(|a| names(a).iter().any(|n| n.contains(&typed))).collect() } else { whole }
 }
 
-pub fn same_path(a: &Path, b: &Path) -> bool {
-    let plain = |p: &Path| p.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_lowercase();
-    plain(a) == plain(b)
-}
+/// By the rules of `folder_key` in `crates/store/src/write.rs`: else a folder would be one project here and two in the history.
+pub fn same_path(a: &Path, b: &Path) -> bool { key(a) == key(b) }
+
+#[cfg(windows)]
+fn key(p: &Path) -> String { p.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_lowercase() }
+/// Capitals count, and `\` is a letter like any other.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn key(p: &Path) -> PathBuf { p.components().collect() }
+/// As the disk has it, and as given when it isn't there.
+#[cfg(target_os = "macos")]
+fn key(p: &Path) -> PathBuf { std::fs::canonicalize(p).unwrap_or_else(|_| p.components().collect()) }
 
 /// Reads a picture. What kind it is follows from its first bytes, not its name.
 pub fn picture(path: &Path) -> Result<ImageData> {
@@ -216,6 +223,25 @@ mod tests {
         // The number on the screen counts, also when the agent's own ids are numbers.
         let numbered = ask(vec![q("0", false, false), q("1", false, false)]);
         assert_eq!(say(&numbered, &["1=red", "2=a=b"], &[]).unwrap(), Answer::Questions { answers: vec![got("0", &["0-Red"], None), got("1", &["1-a=b"], None)] });
+    }
+
+    #[test]
+    fn a_folder_is_the_same_as_in_the_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("Work");
+        std::fs::create_dir(&work).unwrap();
+        let same = |p: PathBuf| same_path(&work, &p);
+        assert!(same(dir.path().join("Work/")) && same(dir.path().join("./Work")) == !cfg!(windows) && !same(dir.path().join("other")));
+        // Up to the system, and on a Mac to the disk.
+        let lower = dir.path().join("work");
+        assert_eq!(same(lower.clone()), if cfg!(target_os = "macos") { lower.exists() } else { cfg!(windows) });
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link");
+            std::os::unix::fs::symlink(&work, &link).unwrap();
+            assert_eq!(same(link), cfg!(target_os = "macos"));
+            assert!(!same_path(Path::new("/no/a\\b"), Path::new("/no/a/b")) && same_path(Path::new("/no//a/"), Path::new("/no/a")));
+        }
     }
 
     #[test]

@@ -13,7 +13,7 @@ use windows_sys::Win32::{
 };
 
 /// The agent of this run, and all in its job.
-pub(crate) fn of_agent(run: RunId, _agent: u32) -> io::Result<Vec<Proc>> { in_job(&Job::open(&own_job(run))?) }
+pub(crate) fn of_agent(run: RunId, _agent: u32, _began: Millis) -> io::Result<Vec<Proc>> { in_job(&Job::open(&own_job(run))?) }
 
 fn in_job(job: &Job) -> io::Result<Vec<Proc>> {
     // Two u32 (how many there are, how many are here), and then the numbers.

@@ -103,7 +103,7 @@ fn start_agent(k: &Arc<Keeper>) {
 }
 
 /// Where the program is. A bare name is looked up like in a terminal, but never in the project folder: a project may not decide what runs.
-fn find(program: &Path, path: Option<OsString>) -> Option<PathBuf> {
+pub fn find(program: &Path, path: Option<OsString>) -> Option<PathBuf> {
     let folders: Vec<_> = match program.components().count() {
         1 if !program.has_root() => env::split_paths(&path?).filter(|f| f.is_absolute()).collect(),
         _ if program.is_absolute() => vec![PathBuf::new()],

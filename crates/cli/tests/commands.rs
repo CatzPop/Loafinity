@@ -7,7 +7,7 @@ use serde_json::json;
 use stand_in::*;
 use std::path::PathBuf;
 
-const FOLDER: &str = r"C:\made-up\shop";
+const FOLDER: &str = if cfg!(windows) { r"C:\made-up\shop" } else { "/made-up/shop" };
 
 fn approval(id: &str) -> Ask {
     let options = [("yes", ChoiceKind::AllowOnce, "Yes"), ("rule", ChoiceKind::AllowAlways, "Always"), ("no", ChoiceKind::DenyOnce, "No")].map(|(id, what, label)| Choice { id: id.into(), what, label: label.into() }).to_vec();
