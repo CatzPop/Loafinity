@@ -414,7 +414,7 @@ pub(crate) fn mark_chats(w: &Writer, agent: &AgentId) -> loaf_store::Result<Vec<
 }
 
 fn look_for(agents: &[SavedAgent]) -> HashMap<AgentId, bool> {
-    let usual = search_path().map(OsString::from).or_else(|| env::var_os("PATH"));
+    let usual = search_path().ok().flatten().map(OsString::from).or_else(|| env::var_os("PATH"));
     agents.iter().map(|a| {
         let own = a.setup.env.0.iter().find(|(k, _)| is_path(k)).map(|(_, v)| v.into());
         (a.setup.id.clone(), loaf_keeper::find(&a.setup.program, own.or_else(|| usual.clone())).is_some())
