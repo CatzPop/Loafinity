@@ -256,10 +256,11 @@ async fn try_connect(folder: &Path, files: &Files) -> io::Result<UnixStream> {
     match tried {
         Ok((s, true)) => Ok(s),
         Ok(_) => Err(err(ErrorKind::PermissionDenied, "another user of this computer listens under this name")),
-        // A Mac says "refused" also when too many wait at the door, and a listener that is just starting has no socket yet. The lock knows.
-        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) && !files.are_held()? => Err(err(ErrorKind::NotFound, "nobody listens under this name")),
+        // A Mac says "refused" also when too many wait at the door, and a listener that is just starting has no socket yet. `ConnectionReset`: it ended
+        // with us at the door. The lock knows.
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused | ErrorKind::ConnectionReset) && !files.are_held()? => Err(err(ErrorKind::NotFound, "nobody listens under this name")),
         // `WouldBlock`: too many wait, on Linux. `NotConnected`: it hung up before we could ask whose it is.
-        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused | ErrorKind::WouldBlock | ErrorKind::NotConnected) => Err(err(ErrorKind::ResourceBusy, format!("someone listens under this name but lets nobody in: {e}"))),
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused | ErrorKind::ConnectionReset | ErrorKind::WouldBlock | ErrorKind::NotConnected) => Err(err(ErrorKind::ResourceBusy, format!("someone listens under this name but lets nobody in: {e}"))),
         Err(e) => Err(about(&files.socket, e)),
     }
 }
@@ -318,6 +319,25 @@ mod tests {
             assert_eq!(all.iter().filter(|l| l.is_ok()).count(), 1);
             connect(&n, Duration::ZERO).await.unwrap();
         }
+    }
+
+    /// An engine that is killed with someone at its door is gone, as any other: whoever connects waits for the next one, and doesn't give up.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_listener_that_goes_while_one_connects_is_only_gone() {
+        let n = name();
+        let over = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let all: Vec<_> = (0..4).map(|_| { let (n, over) = (n.clone(), over.clone()); tokio::spawn(async move {
+            let (mut inside, mut other) = (0, vec![]);
+            while !over.load(std::sync::atomic::Ordering::SeqCst) {
+                match connect(&n, Duration::ZERO).await { Ok(_) => inside += 1, Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ResourceBusy) => {} Err(e) => other.push(e.to_string()) }
+            }
+            (inside, other)
+        }) }).collect();
+        for _ in 0..3000 { drop(Listener::bind(&n).unwrap()); tokio::task::yield_now().await; }
+        over.store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut inside = 0;
+        for t in all { let (i, other) = t.await.unwrap(); inside += i; assert!(other.is_empty(), "{} times, first: {}", other.len(), other[0]); }
+        assert!(inside > 0, "nobody was ever at the door");
     }
 
     /// The name goes from hand to hand while many want it: never two have it, also not when one removes the files as another opens them.
