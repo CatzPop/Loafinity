@@ -10,15 +10,33 @@ use std::{sync::Mutex, time::{Duration, Instant}};
 /// One at a time, or they measure each other.
 static ALONE: Mutex<()> = Mutex::new(());
 
-/// The shortest of at least four times. Other programs may take the processor in the middle of each, so on a busy PC it goes on until one is short
-/// enough; what is really too slow never is, and after a minute that is said.
+/// How long this thread has had the processor. What other programs take meanwhile isn't in it, and neither is waiting for the disk.
+fn worked() -> Duration {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::{Foundation::FILETIME, System::Threading::{GetCurrentThread, GetThreadTimes}};
+        let mut t = [FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 }; 4];
+        let [began, ended, kernel, user] = &mut t;
+        assert!(unsafe { GetThreadTimes(GetCurrentThread(), began, ended, kernel, user) } != 0, "{}", std::io::Error::last_os_error());
+        Duration::from_nanos(t[2..].iter().map(|t| (u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime)) * 100).sum())
+    }
+    #[cfg(unix)]
+    {
+        let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        assert!(unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) } == 0, "{}", std::io::Error::last_os_error());
+        Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
+    }
+}
+
+/// The shortest of at least four times, in time on the processor: on a busy PC the clock on the wall says nothing. Even so it is slower there, so it
+/// goes on until one is short enough; what is really too slow never is, and after a minute that is said.
 fn shortest(what: &str, limit: Duration, mut f: impl FnMut()) -> Duration {
     let (began, mut best, mut tries) = (Instant::now(), Duration::MAX, 0);
     while tries < 4 || best >= limit {
         assert!(tries < 4 || began.elapsed() < Duration::from_secs(60), "{what} took {best:?}, the shortest of {tries}");
-        let from = Instant::now();
+        let from = worked();
         f();
-        best = best.min(from.elapsed());
+        best = best.min(worked() - from);
         tries += 1;
     }
     best

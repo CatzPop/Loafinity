@@ -141,5 +141,6 @@ fn loaf_finds_the_engine_without_being_told_where() {
     let out = run(program("loaf")).args(["--json", "--wait", "120", "list"]).output().unwrap();
     engine.kill().unwrap();
     engine.wait().unwrap();
-    assert_eq!(serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap(), json!({ "kind": "chats", "chats": [] }));
+    let log = std::fs::read_to_string(dir.path().join("engine.log")).unwrap_or_else(|e| format!("no log: {e}"));
+    assert_eq!(serde_json::from_slice::<serde_json::Value>(&out.stdout).ok(), Some(json!({ "kind": "chats", "chats": [] })), "{}\n{log}", String::from_utf8_lossy(&out.stdout));
 }
