@@ -37,7 +37,6 @@ Asked when the engine is done. Until then the lines below show the suggestion.
 | D9 | Drop the board's map view |
 | B7 | Drop "group by status" in the sidebar |
 | I6 | Drop the Water tab |
-| B10 | Areas two levels deep, not five. The database allows any depth |
 | E7 | Fold the Activity and Plan views into Chat |
 
 ## A. Agents and the engine
@@ -55,7 +54,7 @@ Asked when the engine is done. Until then the lines below show the suggestion.
 | A10 | Choose MCP servers per project: Auto, On, Off | Change | 2 | Agents set these up differently |
 | A11 | Warns when one of its own threads hangs | Keep | 2 | |
 | A12 | New: the screens hide what an agent can't do | New | 1 | For example no limit meter for an agent that has no plan limits |
-| A13 | New: bring over projects, chats, areas and token history from Catz Code | New | 2 | Needed before switching over |
+| A13 | New: bring over projects, chats and token history from Catz Code | New | 2 | Needed before switching over |
 | A14 | New: the user adds an agent with its name and start command | New | 1 | Any agent that speaks ACP. Can offer the public ACP list (46 agents) to pick from |
 | A15 | New: each agent is asked what it can do | New | 1 | Resume, message during a turn, limits, token use. The app never guesses |
 | A16 | New: an agent without any such connection, shown in a terminal | New | 2 | No approval buttons or token counts |
@@ -64,21 +63,21 @@ Asked when the engine is done. Until then the lines below show the suggestion.
 ## B. Sidebar and home
 | No. | Today | New app | When | Note |
 |---|---|---|---|---|
-| B1 | Tree: project, area, chat | Keep | 1 | |
+| B1 | Tree: project, chat | Change | 1 | Without areas, see B10 |
 | B2 | "Your turn" lines on top, with Allow, Answer, Reply and Open | Keep | 1 | The reason the app exists |
-| B3 | States: your turn, working, waiting, done, stopped, closed | Keep | 1 | |
+| B3 | States: your turn, working, waiting, done, stopped, closed | Change | 1 | Your choice of 2026-12-30: each state has its own colour, shape and movement. Amber stays for "your turn" only |
 | B4 | Each chat ends its turn with a hidden line saying what it needs | Change | 1 | Same idea, told to each agent in its own way |
 | B5 | A small AI call reads the end of a turn when that line is missing | Change | 2 | Same, with a model you pick |
 | B6 | Green dot on finished chats you haven't looked at | Keep | 1 | |
 | B7 | Group by status instead of by project | Drop |  | Not decided yet |
 | B8 | Filters: all, needs me, working; hide closed; one project only | Keep | 1 | |
 | B9 | Name search, and full-text search in every chat | Keep | 1 | Text search gets simpler with one database |
-| B10 | Areas, up to five levels deep | Change | 1 | Suggestion: two levels. Not decided yet |
-| B11 | Chats filed into areas by matching words, or by a small AI call | Keep | 2 | Filing by hand is in 1 |
+| B10 | Areas, up to five levels deep | Drop | | Your choice of 2026-12-30: hardly used in Catz Code. The engine can still do it, the window doesn't show it |
+| B11 | Chats filed into areas by matching words, or by a small AI call | Drop | | Goes with B10 |
 | B12 | Projects without chats folded at the bottom, last used first | Keep | 1 | |
 | B13 | Order projects by dragging; rename; remove from the list | Keep | 1 | |
 | B14 | Text size and width of the sidebar | Keep | 1 | Text size for the whole app, not only the sidebar |
-| B15 | Condense: fold each area's chats into one line | Keep | 2 | |
+| B15 | Condense: fold each area's chats into one line | Drop | | Goes with B10 |
 | B16 | Home page: working now, pick up, ready to start, not on GitHub | Keep | 2 | |
 | B17 | Add a project; can also write starting files for it | Change | 1 | Adding is in 1. Starting files later, for each agent (`CLAUDE.md`, `AGENTS.md`) |
 | B18 | Pause all chats | Keep | 1 | |
@@ -90,7 +89,7 @@ Asked when the engine is done. Until then the lines below show the suggestion.
 | No. | Today | New app | When | Note |
 |---|---|---|---|---|
 | C1 | Start, continue, stop, close, reopen and delete chats | Keep | 1 | |
-| C2 | New chat opens empty: project, area, model, permissions, effort | Change | 1 | Plus the agent |
+| C2 | New chat opens empty: project, model, permissions, effort | Change | 1 | Plus the agent |
 | C3 | Text appears while it is written | Keep | 1 | |
 | C4 | Permission cards: allow, always, deny with a reason; question cards | Keep | 1 | Buttons follow what the agent offers |
 | C5 | Permission modes: auto, edits ok, ask first, plan only | Change | 1 | The same four words, matched to each agent's own settings |
