@@ -43,17 +43,35 @@ impl<'a> Writer<'a> {
 
     // Projects and areas
 
-    /// The project of this folder; made when there is none, named after the folder.
+    /// The project of this folder; made when there is none, named after the folder. One that was taken out of the list is in it again.
     pub fn project_for(&self, folder: &Path) -> Result<Project> {
-        if let Some(p) = self.project_of(folder)? { return Ok(p); }
+        if let Some(p) = self.project_of(folder)? {
+            if p.removed { self.set_removed(p.id, false)?; }
+            return Ok(Project { removed: false, ..p });
+        }
         let text = folder.to_str().ok_or_else(|| Error::Refused(format!("the name of the folder {} can't be saved", folder.display())))?;
         let name = folder.file_name().map_or_else(|| text.to_string(), |n| n.to_string_lossy().into_owned());
-        let p = Project { id: ProjectId::new(), name, folder: folder.into(), trusted: false };
-        self.run("INSERT INTO projects VALUES (?, ?, ?, ?, 0)", params![p.id.0.as_bytes(), p.name, text, folder_key(text)])?;
+        let place = self.projects()?.last().map_or(0, |p| p.place + 1);
+        let p = Project { id: ProjectId::new(), name, folder: folder.into(), trusted: false, place, removed: false };
+        self.run("INSERT INTO projects (id, name, folder, folder_key, place) VALUES (?, ?, ?, ?, ?)", params![p.id.0.as_bytes(), p.name, text, folder_key(text), place])?;
         Ok(p)
     }
     pub fn trust(&self, project: ProjectId, trusted: bool) -> Result<()> { self.change("project", "UPDATE projects SET trusted = ? WHERE id = ?", params![trusted, project.0.as_bytes()]) }
     pub fn rename_project(&self, project: ProjectId, name: &str) -> Result<()> { self.change("project", "UPDATE projects SET name = ? WHERE id = ?", params![name, project.0.as_bytes()]) }
+    /// Out of the list, or back in it. Nothing of it is deleted.
+    pub fn set_removed(&self, project: ProjectId, removed: bool) -> Result<()> { self.change("project", "UPDATE projects SET removed = ? WHERE id = ?", params![removed, project.0.as_bytes()]) }
+    /// These first, the others behind them as they were. Gives those that have another place now.
+    pub fn order_projects(&self, first: &[ProjectId]) -> Result<Vec<Project>> {
+        let mut all = self.projects()?;
+        if first.iter().any(|f| !all.iter().any(|p| p.id == *f)) { return Err(Error::NotThere("project")); }
+        all.sort_by_key(|p| first.iter().position(|f| *f == p.id).unwrap_or(usize::MAX));
+        let mut moved = vec![];
+        for (place, p) in (0..).zip(all).filter(|(place, p)| *place != p.place) {
+            self.change("project", "UPDATE projects SET place = ? WHERE id = ?", params![place, p.id.0.as_bytes()])?;
+            moved.push(Project { place, ..p });
+        }
+        Ok(moved)
+    }
 
     pub fn add_area(&self, project: ProjectId, name: &str, parent: Option<AreaId>) -> Result<Area> {
         if !self.conn().prepare_cached("SELECT 1 FROM projects WHERE id = ?")?.exists([project.0.as_bytes()])? { return Err(Error::NotThere("project")); }
@@ -109,6 +127,10 @@ impl<'a> Writer<'a> {
         Ok(())
     }
     pub fn set_costs_extra(&self, chat: ChatId, extra: bool) -> Result<()> { self.change("chat", "UPDATE chats SET costs_extra = ? WHERE id = ?", params![extra, chat.0.as_bytes()]) }
+    /// The user has seen it up to this event, or all of it. What isn't there yet can't have been seen.
+    pub fn looked(&self, chat: ChatId, seq: Option<u64>) -> Result<()> { self.change("chat", "UPDATE chats SET seen_seq = max(seen_seq, min(last_seq, ?)) WHERE id = ?", params![seq.map_or(i64::MAX, n), chat.0.as_bytes()]) }
+    /// A message of the user, or closing it, takes this away by itself.
+    pub fn set_paused(&self, chat: ChatId, paused: bool) -> Result<()> { self.change("chat", "UPDATE chats SET paused = ? WHERE id = ?", params![paused, chat.0.as_bytes()]) }
     /// Its whole history goes, and pictures no other chat uses. How many tokens it used stays in the total.
     pub fn delete_chat(&self, chat: ChatId) -> Result<()> {
         let id = chat.0.as_bytes();

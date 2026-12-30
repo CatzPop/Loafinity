@@ -545,6 +545,8 @@ impl Heart {
             for r in runs.into_iter().filter(|r| !r.ended) {
                 let mut run = Run::new(c.id, (c.agent.clone(), talk), r.spec, r.log, r.pipe, self.keeper.clone(), r.read_pos);
                 run.unanswered = unanswered.remove(&run.spec.run.to_string()).unwrap_or_default();
+                // The engine may have died before the stop got there. One that has stopped already has nothing to stop.
+                if c.paused { run.order(CommandId::new(), ToAgent::Stop { command: CommandId::new() }); }
                 self.connect(run, Duration::ZERO);
             }
         }
@@ -795,6 +797,7 @@ impl Heart {
             // In a turn that takes nothing in, one can still break in. One at a time: until the first has begun, the agent's own line isn't known.
             let (takes, breaks_in) = (ready != Readiness::No, ready != Readiness::No || run.was_ready && run.on_way.is_empty());
             let waiting: Vec<_> = self.store.messages(MessageState::Waiting)?.into_iter().filter(|m| m.chat == chat).collect();
+            if !waiting.is_empty() && self.store.chat(chat)?.is_some_and(|c| c.line.paused) { return Ok(()); }
             let Some(m) = waiting.iter().find(|m| m.when == When::Now && breaks_in).or_else(|| waiting.iter().find(|m| takes && (m.when != When::After || after))) else { return Ok(()) };
             let moved = |state| EventBody::MessageMoved { message: m.id, state };
             let (events, lines) = match lines_for(&self.store, &*run.plugin, m, m.when == When::Now && !after)? {

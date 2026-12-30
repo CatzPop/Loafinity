@@ -3,7 +3,8 @@
 use crate::{heart::{Heart, mark_costs, now}, runs::{Run, Want, busy, next_run, no_answer, sent_in, trusted}, screens::Seen};
 use loaf_core::{command::*, event::*, ids::*, keeper::MAX_LINE, plugin::{Abilities, ImageData, ToAgent}, status::ChatState};
 use loaf_store::{After, AskState, NewChat, Writer};
-use std::{path::Path, time::Duration};
+use serde_json::Value;
+use std::{collections::BTreeMap, path::Path, time::Duration};
 
 /// A longer first line is cut to be a title.
 const TITLE: usize = 200;
@@ -20,12 +21,17 @@ pub(crate) fn name(typed: &str) -> Result<String, Problem> {
     let name = typed.split_whitespace().collect::<Vec<_>>().join(" ");
     if name.is_empty() { Err(failed("the name is empty")) } else { Ok(name.chars().take(TITLE).collect()) }
 }
+/// The settings of a screen are small: so long a name, and so much of them together.
+const SHORT: usize = 100;
+const MANY: usize = 256 << 10;
+/// Where the settings of this kind of screen are kept.
+fn of_screen(screen: &str) -> Result<String, Problem> { if screen.is_empty() || screen.len() > SHORT { Err(failed("the screen needs a short name")) } else { Ok(format!("screen:{screen}")) } }
 pub(crate) const STOPPING: &str = "all chats are being stopped, because the engine was told to quit";
 const UNREACHABLE: &str = "the agent of this chat can't be reached; the engine's log says why";
 
 impl Heart {
     pub(crate) fn command(&mut self, screen: u64, id: CommandId, command: Command, folder_there: bool) {
-        if !matches!(command, Command::List | Command::History { .. } | Command::Search { .. } | Command::Usage { .. } | Command::Agents | Command::PublicAgents | Command::Watch { .. } | Command::Unwatch { .. }) {
+        if !matches!(command, Command::List | Command::History { .. } | Command::Search { .. } | Command::Usage { .. } | Command::Agents | Command::PublicAgents | Command::ScreenSettings { .. } | Command::Watch { .. } | Command::Unwatch { .. }) {
             // Asked again after a lost connection, and still being done.
             if let Some(who) = self.asking.get_mut(&id) { who.push(screen); return; }
             match self.store.command_answer(id) {
@@ -36,8 +42,8 @@ impl Heart {
         }
         let result = match command {
             // Those that start an agent. The others may go on: what they ask of an agent that is ending is done, or answered, with its end.
-            Command::Start { .. } | Command::Send { .. } | Command::Settle { .. } | Command::Resume { .. } | Command::AddAgent { .. } | Command::AskAgent { .. } if self.quitting.is_some() => Err(failed(STOPPING)),
-            Command::Start { .. } | Command::TrustFolder { .. } if !folder_there => Err(Problem::NotThere { what: "folder".into() }),
+            Command::Start { .. } | Command::Send { .. } | Command::Settle { .. } | Command::Resume { .. } | Command::GoOn | Command::AddAgent { .. } | Command::AskAgent { .. } if self.quitting.is_some() => Err(failed(STOPPING)),
+            Command::Start { .. } | Command::TrustFolder { .. } | Command::AddProject { .. } if !folder_there => Err(Problem::NotThere { what: "folder".into() }),
             Command::Start { agent, folder, text, attachments, model, effort, permissions, folders } => {
                 let message = text.or_else(|| (!attachments.is_empty()).then(String::new)).map(|t| (t, attachments));
                 self.start(id, Want { chat: ChatId::new(), agent, folder, resume: None, model, effort, permissions, folders }, message)
@@ -52,7 +58,7 @@ impl Heart {
                     Command::Set { chat, setting } => self.set(id, chat, setting),
                     Command::Delete { chat } => self.delete(id, chat),
                     Command::Answer { chat, ask, answer } => self.answer_ask(id, chat, ask, answer),
-                    Command::Resume { chat } => self.resume(id, chat),
+                    Command::Resume { chat } => self.resume(id, chat).inspect(|_| self.unpause(chat)),
                     _ => return,
                 };
                 match done { Ok(true) => Ok(Reply::Ok), Ok(false) => { self.asking.insert(id, vec![screen]); return } Err(e) => Err(e) }
@@ -67,6 +73,14 @@ impl Heart {
             Command::AskAgent { agent } => match self.ask_agent(id, &agent) { Ok(()) => { self.asking.insert(id, vec![screen]); return } Err(e) => Err(e) },
             Command::PublicAgents => return self.public_agents(screen, id),
             Command::TrustFolder { folder } => self.trust(id, &folder),
+            Command::AddProject { folder } => self.add_project(id, &folder),
+            Command::RenameProject { project, name: typed } => name(&typed).and_then(|n| self.done(id, |w| w.rename_project(project, &n))).map(|()| { self.project_changed(project); Reply::Ok }),
+            Command::OrderProjects { projects } => self.done(id, |w| w.order_projects(&projects)).map(|moved| { for project in moved { self.tell_all(&FromEngine::Project { project }); } Reply::Ok }),
+            Command::RemoveProject { project } => self.remove_project(id, project),
+            Command::Looked { chat, seq } => self.done(id, |w| w.looked(chat, seq)).map(|()| { self.line_changed(chat); Reply::Ok }),
+            Command::PauseAll => self.pause_all(id),
+            Command::GoOn => self.go_on(id),
+            Command::KeepSetting { screen, name, value } => self.keep_setting(id, &screen, name, value),
             Command::RemoveAgent { agent } => self.remove_agent(id, &agent),
             Command::SetTested { agent, tested } => self.set_tested(id, &agent, tested),
             Command::Agents if self.looks_for_the_first_time() => return self.agents_later(screen, id),
@@ -97,6 +111,7 @@ impl Heart {
             Command::Search { text, chat, limit } => Reply::Found { hits: s.search(&text, chat, limit)? },
             Command::Usage { chat } => { let (total, by_agent) = s.usage(chat)?; Reply::Usage { total, by_agent } }
             Command::Agents => Reply::Agents { agents: self.agents()? },
+            Command::ScreenSettings { screen } => Reply::ScreenSettings { settings: s.setting(&of_screen(&screen)?)?.unwrap_or_default() },
             _ => return Err(failed("the engine can't do this yet")),
         })
     }
@@ -190,6 +205,7 @@ impl Heart {
         if let Some(r) = &run { events.push(EventBody::RunStarted { run: r.spec.run, resumed: r.spec.resume.is_some() }); }
         let events = self.store.write(|w| {
             if let Some(r) = &run { w.add_run(chat, &r.spec, &r.start.spec.log, &r.start.spec.pipe, at)?; }
+            w.set_paused(chat, false)?;
             let events = w.add_events(chat, at, events)?;
             w.command_done(id, at, &Ok(Reply::Ok))?;
             Ok(events)
@@ -200,7 +216,7 @@ impl Heart {
     }
 
     /// Also to a chat whose agent has ended: it is started again.
-    fn send(&mut self, id: CommandId, chat: ChatId, text: String, attachments: Vec<Attachment>, when: When) -> Result<Reply, Problem> {
+    pub(crate) fn send(&mut self, id: CommandId, chat: ChatId, text: String, attachments: Vec<Attachment>, when: When) -> Result<Reply, Problem> {
         let (c, at, message) = (self.chat(chat)?, now(), MessageId::new());
         self.can_send(&c.line.agent, &attachments, when)?;
         let run = self.run_for_message(&c)?;
@@ -349,9 +365,35 @@ impl Heart {
 
     /// It becomes a project with that, if it isn't one.
     fn trust(&mut self, id: CommandId, folder: &Path) -> Result<Reply, Problem> {
-        let project = self.done(id, |w| { let p = w.project_for(folder)?; w.trust(p.id, true)?; Ok(Project { trusted: true, ..p }) })?;
-        self.tell_all(&FromEngine::Project { project });
+        let project = self.done(id, |w| { let p = w.project_for(folder)?; w.trust(p.id, true)?; Ok(p) })?;
+        self.project_changed(project.id);
         Ok(Reply::Ok)
+    }
+    fn add_project(&mut self, id: CommandId, folder: &Path) -> Result<Reply, Problem> {
+        let project = self.store.write(|w| { let p = w.project_for(folder)?.id; w.command_done(id, now(), &Ok(Reply::ProjectAdded { project: p }))?; Ok(p) })?;
+        self.project_changed(project);
+        Ok(Reply::ProjectAdded { project })
+    }
+    fn remove_project(&mut self, id: CommandId, project: ProjectId) -> Result<Reply, Problem> {
+        // Else a question could be hidden with it.
+        if let Some(c) = self.store.chats()?.into_iter().find(|c| c.project == project && (c.state.is_open() || c.paused)) { return Err(failed(&format!("\"{}\" in it still works, waits or needs you; close that chat first", c.title))); }
+        self.done(id, |w| w.set_removed(project, true))?;
+        self.project_changed(project);
+        Ok(Reply::Ok)
+    }
+
+    // Settings of a screen
+
+    fn keep_setting(&mut self, id: CommandId, screen: &str, name: String, value: Option<Value>) -> Result<Reply, Problem> {
+        let key = of_screen(screen)?;
+        if name.is_empty() || name.len() > SHORT { return Err(failed("the setting needs a short name")); }
+        self.done(id, |w| {
+            // One that can't be read is an error, and not written over.
+            let mut all: BTreeMap<String, Value> = w.setting(&key)?.unwrap_or_default();
+            match value { Some(v) if !v.is_null() => all.insert(name, v), _ => all.remove(&name) };
+            if serde_json::to_string(&all).is_ok_and(|s| s.len() > MANY) { return Err(loaf_store::Error::Refused("too much for the settings of a screen".into())); }
+            w.set_setting(&key, &all)
+        }).map(|()| Reply::Ok)
     }
 
     // Areas

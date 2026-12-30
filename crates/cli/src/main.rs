@@ -488,6 +488,9 @@ fn reply(p: &Picture, r: Reply, as_json: bool, all: bool) -> Result<()> {
         Reply::Usage { total, by_agent } => show::usage(&total, &by_agent),
         Reply::Agents { agents } => show::agents(&agents),
         Reply::PublicAgents { agents } => show::public(&agents),
+        Reply::ProjectAdded { project } => format!("project {}\n", find::short(project)),
+        Reply::Did { chats, left } => format!("{} chats{}\n", chats.len(), if left.is_empty() { String::new() } else { format!(", and {} left as they are: {}", left.len(), left.iter().map(find::short).collect::<Vec<_>>().join(", ")) }),
+        Reply::ScreenSettings { settings } => settings.iter().map(|(k, v)| format!("{} = {}\n", show::clean(k), show::clean(&v.to_string()))).collect(),
     })
 }
 

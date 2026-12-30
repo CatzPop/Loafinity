@@ -61,6 +61,8 @@ pub(crate) struct Heart {
     pub asking: HashMap<CommandId, Vec<u64>>,
     /// The chats as the screens know them.
     lines: HashMap<ChatId, ChatLine>,
+    /// Projects the user took out of the list, as the screens know them.
+    pub removed: HashSet<ProjectId>,
     /// Those not in it weren't looked for yet.
     pub found: HashMap<AgentId, bool>,
     /// All that were there at the start were looked for.
@@ -91,6 +93,7 @@ pub(crate) async fn run(store: Store, options: Options, keeper: Result<Program, 
     let (tx, mut rx) = channel(256);
     let mut h = Heart::new(store, tx.clone(), &options, keeper);
     let Options { idle, keep_logs, .. } = options;
+    h.removed = h.store.projects()?.into_iter().filter(|p| p.removed).map(|p| p.id).collect();
     h.take_over()?;
     if let Err(e) = h.give_known_agents() { tracing::error!("Claude and Grok can't be put in the list of agents: {e}"); }
     h.end_left_over();
@@ -121,7 +124,7 @@ pub(crate) async fn run(store: Store, options: Options, keeper: Result<Program, 
 
 impl Heart {
     pub(crate) fn new(store: Store, tx: Sender<Msg>, o: &Options, keeper: Result<Program, String>) -> Self {
-        Self { store, tx, folder: o.data.join("runs"), keeper, screens: HashMap::new(), runs: HashMap::new(), asking: HashMap::new(), lines: HashMap::new(), found: HashMap::new(), looked: false, looking: false, news: HashSet::new(), want_agents: vec![], idle: o.idle, links: 0, quitting: None, stop_within: o.stop_within, asked: HashMap::new(), stop_asking: watch::Sender::new(false), version: o.version.clone() }
+        Self { store, tx, folder: o.data.join("runs"), keeper, screens: HashMap::new(), runs: HashMap::new(), asking: HashMap::new(), lines: HashMap::new(), removed: HashSet::new(), found: HashMap::new(), looked: false, looking: false, news: HashSet::new(), want_agents: vec![], idle: o.idle, links: 0, quitting: None, stop_within: o.stop_within, asked: HashMap::new(), stop_asking: watch::Sender::new(false), version: o.version.clone() }
     }
 
     /// `true`: the engine is to end.
@@ -225,7 +228,7 @@ impl Heart {
                 if ended && (waits || go_on) {
                     // A message that came just as the agent ended by itself: the next one is saved together with that end, or it would seem
                     // that nothing more comes. After a crash in the middle of something the user decides.
-                    let go_on = go_on || may_go_on && !unsure && !w.messages(MessageState::Sent)?.iter().any(|m| m.chat == chat);
+                    let go_on = go_on || may_go_on && !unsure && !w.chat(chat)?.is_some_and(|c| c.line.paused) && !w.messages(MessageState::Sent)?.iter().any(|m| m.chat == chat);
                     if go_on && let Some(c) = w.chat(chat)? {
                         match next_run(w, folder, keeper, c) { Ok(r) => next = Some(r), Err(e) => { tracing::error!(%chat, "no new agent to go on: {e}"); if !resuming.is_empty() { resumed = Err(e); } } }
                     }
@@ -293,11 +296,24 @@ impl Heart {
         match self.store.chat(chat) {
             Ok(Some(c)) => {
                 if self.lines.get(&chat).is_some_and(|old| ChatLine { changed: c.line.changed, ..old.clone() } == c.line) { return; }
+                // It came back with what is new in this chat.
+                if self.removed.contains(&c.line.project) { self.project_changed(c.line.project); }
                 self.tell_all(&FromEngine::Chat { chat: Box::new(c.line.clone()) });
                 self.lines.insert(chat, c.line);
             }
             Ok(None) => {}
             Err(e) => tracing::error!(%chat, "the chat can't be read: {e}"),
+        }
+    }
+
+    pub(crate) fn project_changed(&mut self, project: ProjectId) {
+        match self.store.project(project) {
+            Ok(Some(project)) => {
+                if project.removed { self.removed.insert(project.id); } else { self.removed.remove(&project.id); }
+                self.tell_all(&FromEngine::Project { project });
+            }
+            Ok(None) => {}
+            Err(e) => tracing::error!(%project, "the project can't be read: {e}"),
         }
     }
 

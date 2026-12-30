@@ -20,6 +20,11 @@ pub enum ChatState {
     Closed,
 }
 
+impl ChatState {
+    /// Something goes on in it, or it wants something of the user.
+    pub fn is_open(self) -> bool { matches!(self, Self::YourTurn | Self::Working | Self::Waiting) }
+}
+
 /// Feed it every event of a chat, in order; [`Status::state`] is the chat's state after the last one.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Status {

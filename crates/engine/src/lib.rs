@@ -34,6 +34,7 @@ mod commands;
 mod heart;
 mod link;
 mod logs;
+mod pause;
 mod public;
 mod quit;
 mod runs;

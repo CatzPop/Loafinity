@@ -8,7 +8,8 @@
 
 use crate::{Millis, event::*, ids::*, plugin::{Abilities, Env, ImageData, Launch}, status::ChatState};
 use serde::{Deserialize, Serialize};
-use std::{path::{Path, PathBuf}, time::Duration};
+use serde_json::Value;
+use std::{collections::BTreeMap, path::{Path, PathBuf}, time::Duration};
 
 pub const PROTOCOL: u32 = 1;
 
@@ -102,6 +103,24 @@ pub enum Command {
     SetTested { agent: AgentId, tested: bool },
     /// The user lets agents work in this folder. Asked once per project: without it no agent is started there.
     TrustFolder { folder: PathBuf },
+    /// Put this folder in the list of projects, or back in it. It isn't trusted with that.
+    AddProject { folder: PathBuf },
+    RenameProject { project: ProjectId, name: String },
+    /// These first, in this order. Those that aren't named come behind them, in the order they had.
+    OrderProjects { projects: Vec<ProjectId> },
+    /// Out of the list only: its chats, its history and its folder stay. Refused while a chat in it works, waits, or wants something of the user.
+    /// It comes back by itself when something of that begins in it, see [`Project::removed`].
+    RemoveProject { project: ProjectId },
+    /// The user has seen this chat up to this `seq` (`None`: all of it). For every screen, see [`ChatLine::unseen`].
+    Looked { chat: ChatId, #[serde(default)] seq: Option<u64> },
+    /// Stop the turn of every chat that works, and hold the messages that wait there. What waits for the user, or for work in the background, is
+    /// left alone. The answer is [`Reply::Did`], and comes before the agents have stopped.
+    PauseAll,
+    /// Every chat that is still paused goes on: one whose turn was stopped gets a message that says so. The answer is [`Reply::Did`].
+    GoOn,
+    /// What a screen keeps for itself, such as its text size. `screen`: which kind, `window` or `phone`. `None` as the value takes it away.
+    KeepSetting { screen: String, name: String, #[serde(default)] value: Option<Value> },
+    ScreenSettings { screen: String },
     /// End the engine. Running chats go on, unless `stop_chats`.
     Quit { #[serde(default)] stop_chats: bool },
 }
@@ -156,6 +175,10 @@ pub enum Reply {
     Usage { total: Tokens, by_agent: Vec<AgentUsage> },
     Agents { agents: Vec<AgentLine> },
     PublicAgents { agents: Vec<PublicAgent> },
+    ProjectAdded { project: ProjectId },
+    /// Something for all chats at once. `left`: those that should have and couldn't, or that may still do something by themselves.
+    Did { chats: Vec<ChatId>, #[serde(default)] left: Vec<ChatId> },
+    ScreenSettings { settings: BTreeMap<String, Value> },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error, Serialize, Deserialize)]
@@ -191,7 +214,16 @@ pub struct Picture {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Project { pub id: ProjectId, pub name: String, pub folder: PathBuf, #[serde(default)] pub trusted: bool }
+pub struct Project {
+    pub id: ProjectId,
+    pub name: String,
+    pub folder: PathBuf,
+    #[serde(default)] pub trusted: bool,
+    /// The lowest comes first; equal ones by id.
+    #[serde(default)] pub place: u32,
+    /// The user took it out of the list, so a list shows neither it nor its chats. It is still told, because those can be found by a search.
+    #[serde(default)] pub removed: bool,
+}
 
 /// A part of a project that chats are filed under.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -220,6 +252,10 @@ pub struct ChatLine {
     #[serde(default)] pub tokens: Tokens,
     /// Paid on top of a plan, as far as the agent tells.
     #[serde(default)] pub costs_extra: bool,
+    /// A turn ended, or its agent did, and no screen has shown that to the user yet. Not for a turn the user stopped.
+    #[serde(default)] pub unseen: bool,
+    /// By [`Command::PauseAll`]. Until it goes on, or the user writes in it, no message goes to its agent.
+    #[serde(default)] pub paused: bool,
     pub made: Millis,
     /// The last time something happened.
     pub changed: Millis,

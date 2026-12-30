@@ -340,7 +340,7 @@ mod tests {
         let (project, a, b) = (ProjectId::new(), AreaId::new(), AreaId::new());
         let area = |id, parent| Area { id, project, parent: Some(parent), name: "A".into() };
         let p = Picture { areas: vec![area(a, b), area(b, a)], ..Default::default() };
-        let c = ChatLine { id: ChatId::new(), project, area: Some(a), agent: "x".into(), title: "Lost?".into(), state: ChatState::YourTurn, need: None, asks: vec![], running: false, model: None, effort: None, permissions: Permissions::AskFirst, folders: vec![], tokens: Tokens::default(), costs_extra: false, made: 1, changed: 1 };
+        let c = ChatLine { id: ChatId::new(), project, area: Some(a), agent: "x".into(), title: "Lost?".into(), state: ChatState::YourTurn, need: None, asks: vec![], running: false, model: None, effort: None, permissions: Permissions::AskFirst, folders: vec![], tokens: Tokens::default(), costs_extra: false, unseen: false, paused: false, made: 1, changed: 1 };
         assert!(chats(&p, vec![c], false).contains("Lost?"));
     }
 }

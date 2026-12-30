@@ -9,7 +9,15 @@ pub(crate) type Step = fn(&Connection) -> Result<()>;
 
 /// Step 0 makes version 1, step 1 makes version 2 of it, and so on. Only ever add to the end. Also add a (maybe empty) step when a type of
 /// `loaf-core` changes so that an older app can't read what a newer one saved: the number is what makes the older app refuse the file.
-pub(crate) const STEPS: &[Step] = &[|c| Ok(c.execute_batch(include_str!("schema.sql"))?)];
+pub(crate) const STEPS: &[Step] = &[|c| Ok(c.execute_batch(include_str!("schema.sql"))?), |c| Ok(c.execute_batch(TWO)?)];
+
+/// `end_seq`: the last event that ended something the user may want to know of. `seen_seq`: the user has seen all up to here.
+const TWO: &str = "
+    ALTER TABLE projects ADD COLUMN place INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE projects ADD COLUMN removed INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE chats ADD COLUMN end_seq INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE chats ADD COLUMN seen_seq INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE chats ADD COLUMN paused INTEGER NOT NULL DEFAULT 0;";
 
 /// "Loaf", in the file's header.
 const OURS: i32 = 0x4C6F_6166;
@@ -198,9 +206,9 @@ mod tests {
     use loaf_core::{event::EventBody, ids::*};
     use std::collections::BTreeMap;
 
-    const TWO: &[Step] = &[STEPS[0], |c| Ok(c.execute_batch("ALTER TABLE projects ADD COLUMN colour TEXT NOT NULL DEFAULT 'none'; CREATE TABLE extra (x);")?)];
-    const BAD: &[Step] = &[STEPS[0], |c| Ok(c.execute_batch("CREATE TABLE extra (x); DELETE FROM events; INSERT INTO nowhere VALUES (1);")?)];
-    const LOOSE: &[Step] = &[STEPS[0], |c| Ok(c.execute_batch("DELETE FROM projects")?)];
+    const NEXT: &[Step] = &[STEPS[0], STEPS[1], |c| Ok(c.execute_batch("ALTER TABLE projects ADD COLUMN colour TEXT NOT NULL DEFAULT 'none'; CREATE TABLE extra (x);")?)];
+    const BAD: &[Step] = &[STEPS[0], STEPS[1], |c| Ok(c.execute_batch("CREATE TABLE extra (x); DELETE FROM events; INSERT INTO nowhere VALUES (1);")?)];
+    const LOOSE: &[Step] = &[STEPS[0], STEPS[1], |c| Ok(c.execute_batch("DELETE FROM projects")?)];
 
     fn fill(w: &Writer, text: &str) -> Result<ChatId> {
         let chat = NewChat { id: ChatId::new(), project: w.project_for(Path::new(r"C:\work\demo"))?.id, agent: "fake".into(), at: 1 };
@@ -214,7 +222,7 @@ mod tests {
     }
     fn lines(s: &Store, c: ChatId) -> usize { s.history(c, None, 10).unwrap().0.len() }
 
-    /// A folder with a file of version 1, as an engine leaves it that was ended by force: the last changes are still beside it.
+    /// A folder with a file of the version of now, as an engine leaves it that was ended by force: the last changes are still beside it.
     fn old() -> (tempfile::TempDir, PathBuf, ChatId) {
         let (from, dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let file = from.path().join("l.db");
@@ -229,21 +237,39 @@ mod tests {
     #[test]
     fn a_copy_is_made_before_the_tables_change() {
         let (dir, file, c) = old();
-        let s = open(&file, TWO).unwrap();
-        assert_eq!((lines(&s, c), version(&s.conn).unwrap()), (2, 2));
+        let s = open(&file, NEXT).unwrap();
+        assert_eq!((lines(&s, c), version(&s.conn).unwrap()), (2, 3));
         drop(s);
-        assert_eq!(files(dir.path()).into_keys().collect::<Vec<_>>(), ["l.db", "l.db.v1"]);
+        assert_eq!(files(dir.path()).into_keys().collect::<Vec<_>>(), ["l.db", "l.db.v2"]);
         // The old app refuses the new file and leaves it alone, and can go on with the copy.
         let before = files(dir.path());
-        assert!(matches!(open(&file, STEPS), Err(Error::Newer { file: 2, known: 1 })));
+        assert!(matches!(open(&file, STEPS), Err(Error::Newer { file: 3, known: 2 })));
         assert!(files(dir.path()) == before);
-        let copy = open(&beside(&file, ".v1"), STEPS).unwrap();
-        assert_eq!((lines(&copy, c), version(&copy.conn).unwrap()), (2, 1));
+        let copy = open(&beside(&file, ".v2"), STEPS).unwrap();
+        assert_eq!((lines(&copy, c), version(&copy.conn).unwrap()), (2, 2));
         // No change, no copy.
         drop(copy);
-        fs::remove_file(beside(&file, ".v1")).unwrap();
-        drop(open(&file, TWO).unwrap());
-        assert!(!files(dir.path()).contains_key("l.db.v1"));
+        fs::remove_file(beside(&file, ".v2")).unwrap();
+        drop(open(&file, NEXT).unwrap());
+        assert!(!files(dir.path()).contains_key("l.db.v2"));
+    }
+
+    #[test]
+    fn a_file_of_version_1_keeps_its_projects_and_shows_no_old_chat_as_new() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("l.db");
+        let (chat, projects) = (ChatId::new(), [ProjectId::new(), ProjectId::new()]);
+        let s = open(&file, &STEPS[..1]).unwrap();
+        for p in projects { s.conn.execute("INSERT INTO projects VALUES (?1, 'demo', ?2, ?2, 1)", (p.0.as_bytes(), p.to_string())).unwrap(); }
+        s.conn.execute("INSERT INTO chats (id, project, agent, made, changed, line) VALUES (?, ?, 'fake', 1, 1, '{}')", (chat.0.as_bytes(), projects[0].0.as_bytes())).unwrap();
+        for (seq, e) in [EventBody::TurnStarted, EventBody::TurnEnded { end: loaf_core::event::TurnEnd::Finished, need: None }].iter().enumerate() {
+            s.conn.execute("INSERT INTO events (chat, seq, at, body) VALUES (?, ?, 1, ?)", (chat.0.as_bytes(), seq as i64 + 1, serde_json::to_string(e).unwrap())).unwrap();
+        }
+        drop(s);
+        let s = open(&file, STEPS).unwrap();
+        assert_eq!(s.projects().unwrap().iter().map(|p| (p.id, p.trusted, p.removed)).collect::<Vec<_>>(), projects.map(|p| (p, true, false)));
+        let line = s.chat(chat).unwrap().unwrap().line;
+        assert_eq!((line.state, line.unseen, line.paused), (loaf_core::status::ChatState::Done, false, false));
     }
 
     #[test]
@@ -274,13 +300,13 @@ mod tests {
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
         let loose = |dir: &Path| for f in all(dir).keys() { fs::set_permissions(dir.join(f), fs::Permissions::from_mode(0o644)).unwrap(); };
         loose(dir.path());
-        let s = open(&file, TWO).unwrap();
-        assert_eq!((all(dir.path()), mode(dir.path())), (want(&["l.db", "l.db-shm", "l.db-wal", "l.db.lock", "l.db.v1"]), 0o755));
+        let s = open(&file, NEXT).unwrap();
+        assert_eq!((all(dir.path()), mode(dir.path())), (want(&["l.db", "l.db-shm", "l.db-wal", "l.db.lock", "l.db.v2"]), 0o755));
         drop(s);
         // The copy of the older version and the lock too, and files this app doesn't open: one that is newer, and one that is damaged.
         loose(dir.path());
-        drop(open(&file, TWO).unwrap());
-        assert_eq!(all(dir.path()), want(&["l.db", "l.db.lock", "l.db.v1"]));
+        drop(open(&file, NEXT).unwrap());
+        assert_eq!(all(dir.path()), want(&["l.db", "l.db.lock", "l.db.v2"]));
         for (damaged, why) in [(false, "newer"), (true, "damaged")] {
             if damaged { fs::write(&file, "not a database").unwrap(); }
             loose(dir.path());
@@ -295,7 +321,7 @@ mod tests {
             let (_dir, file, c) = old();
             assert!(open(&file, steps).is_err());
             let s = open(&file, STEPS).unwrap();
-            assert_eq!((lines(&s, c), version(&s.conn).unwrap()), (2, 1));
+            assert_eq!((lines(&s, c), version(&s.conn).unwrap()), (2, 2));
             assert_eq!(s.projects().unwrap().len(), 1);
         }
     }
@@ -307,18 +333,18 @@ mod tests {
             let (dir, file, c) = old();
             let before = files(dir.path());
             full_disk::after(Some(left));
-            let got = open(&file, TWO);
+            let got = open(&file, NEXT);
             full_disk::after(None);
             match got {
-                Ok(s) => { assert_eq!((lines(&s, c), version(&s.conn).unwrap()), (2, 2)); break; }
+                Ok(s) => { assert_eq!((lines(&s, c), version(&s.conn).unwrap()), (2, 3)); break; }
                 Err(e) => assert!(matches!(e, Error::DiskFull), "{left}: {e}"),
             }
             fails += 1;
             // Nothing half is left behind; the copy is there only if it is whole.
             let now = files(dir.path());
             assert_eq!(now["l.db"], before["l.db"], "{left}");
-            assert!(now.keys().all(|k| ["l.db", "l.db-wal", "l.db.v1"].contains(&k.as_str())), "{left}: {:?}", now.keys());
-            if now.contains_key("l.db.v1") { assert_eq!(lines(&open(&beside(&file, ".v1"), STEPS).unwrap(), c), 2); }
+            assert!(now.keys().all(|k| ["l.db", "l.db-wal", "l.db.v2"].contains(&k.as_str())), "{left}: {:?}", now.keys());
+            if now.contains_key("l.db.v2") { assert_eq!(lines(&open(&beside(&file, ".v2"), STEPS).unwrap(), c), 2); }
             assert_eq!(lines(&open(&file, STEPS).unwrap(), c), 2);
         }
         assert!(fails > 2, "only {fails}");
@@ -332,7 +358,7 @@ mod tests {
         s.write(|w| { for i in 0..3000 { w.set_setting(&format!("key{i}"), &"x".repeat(500))?; } Ok(()) }).unwrap();
         drop(s);
         let from = Instant::now();
-        let conn = check(&file, 1, Duration::ZERO).unwrap();
+        let conn = check(&file, STEPS.len() as i64, Duration::ZERO).unwrap();
         assert!(from.elapsed() < Duration::from_secs(2));
         // And it can be used as always.
         assert_eq!(conn.query_row("SELECT count(*) FROM settings", [], |r| r.get::<_, i64>(0)).unwrap(), 3000);

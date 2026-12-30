@@ -1,7 +1,7 @@
 //! Saving and reading events: the heart of it.
 
 use crate::{Error, Result, Store, Writer, line, n, search, u, word};
-use loaf_core::{Millis, event::*, ids::*};
+use loaf_core::{Millis, event::*, ids::*, status::ChatState};
 use rusqlite::{Connection, OptionalExtension, Row, params, types::ValueRef};
 use serde_json::Value;
 use uuid::Uuid;
@@ -98,7 +98,7 @@ impl Writer<'_> {
         let mut line = line::read(c, chat, &line)?;
         let id = chat.0.as_bytes();
         let mut saved = Vec::with_capacity(new.len());
-        let mut changed = 0;
+        let (mut changed, mut ended, mut by_user) = (0, 0, false);
         for (at, origin, mut body) in new {
             seq += 1;
             // JSON has no word for infinity: it could be written, but never read again.
@@ -116,9 +116,17 @@ impl Writer<'_> {
             line.apply(&body);
             // An agent that is ended on purpose, maybe only because it was idle, is nothing new in its chat: it keeps its place in the list.
             if !matches!(body, EventBody::RunEnded { end: RunEnd::Asked, .. }) { changed = changed.max(at); }
+            match &body {
+                EventBody::TurnEnded { end, .. } if *end != TurnEnd::Stopped => ended = seq,
+                EventBody::RunEnded { end, .. } if *end != RunEnd::Asked => ended = seq,
+                EventBody::MessageAdded { .. } | EventBody::Closed => by_user = true,
+                _ => {}
+            }
             saved.push(Event { pos: u(pos), chat, seq: u(seq), at, origin, body });
         }
-        self.run("UPDATE chats SET last_seq = ?, line = ?, changed = max(changed, ?) WHERE id = ?", params![seq, serde_json::to_string(&line)?, n(changed), id])?;
+        self.run("UPDATE chats SET last_seq = ?, line = ?, changed = max(changed, ?), end_seq = max(end_seq, ?), paused = paused AND NOT ? WHERE id = ?", params![seq, serde_json::to_string(&line)?, n(changed), ended, by_user, id])?;
+        // Together with that, so that nothing the user should know of is ever hidden with its project.
+        if by_user && line.status.state() != ChatState::Closed || line.status.state().is_open() { self.run("UPDATE projects SET removed = 0 WHERE id = ? AND removed", [project.as_bytes()])?; }
         Ok(saved)
     }
 

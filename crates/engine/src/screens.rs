@@ -75,7 +75,7 @@ async fn read(id: u64, mut r: Reader, tx: &Sender<Msg>) {
         match r.next::<ToEngine>().await {
             Ok(Some(ToEngine::Do { id: command_id, command })) => {
                 // Looked at here and not in the heart: a folder on a sleeping network drive may take long.
-                let folder_there = match &command { Command::Start { folder, .. } | Command::TrustFolder { folder } => folder.is_absolute() && tokio::fs::metadata(folder).await.is_ok_and(|m| m.is_dir()), _ => true };
+                let folder_there = match &command { Command::Start { folder, .. } | Command::TrustFolder { folder } | Command::AddProject { folder } => folder.is_absolute() && tokio::fs::metadata(folder).await.is_ok_and(|m| m.is_dir()), _ => true };
                 if tx.send(Msg::Do { screen: id, id: command_id, command, folder_there }).await.is_err() { return; }
             }
             Ok(Some(ToEngine::Hello { .. })) => {}

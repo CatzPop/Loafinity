@@ -83,11 +83,11 @@ impl State {
     fn make_chat(&mut self, agent: AgentId, folder: std::path::PathBuf) -> ChatId {
         let project = self.picture.projects.iter().find(|p| p.folder == folder).map(|p| p.id).unwrap_or_else(|| {
             let id = ProjectId::new();
-            self.picture.projects.push(Project { id, name: folder.file_name().unwrap().to_string_lossy().into(), folder, trusted: true });
+            self.picture.projects.push(Project { id, name: folder.file_name().unwrap().to_string_lossy().into(), folder, trusted: true, place: 0, removed: false });
             id
         });
         let id = ChatId::new();
-        self.picture.chats.push(ChatLine { id, project, area: None, agent, title: "New chat".into(), state: ChatState::New, need: None, asks: vec![], running: true, model: None, effort: None, permissions: Permissions::AskFirst, folders: vec![], tokens: Tokens::default(), costs_extra: false, made: 1, changed: 1 });
+        self.picture.chats.push(ChatLine { id, project, area: None, agent, title: "New chat".into(), state: ChatState::New, need: None, asks: vec![], running: true, model: None, effort: None, permissions: Permissions::AskFirst, folders: vec![], tokens: Tokens::default(), costs_extra: false, unseen: false, paused: false, made: 1, changed: 1 });
         id
     }
 
@@ -152,6 +152,8 @@ impl State {
             }
             C::Agents => Reply::Agents { agents: self.picture.agents.clone() },
             C::PublicAgents => Reply::PublicAgents { agents: self.public.clone() },
+            // `loaf` has no words for these yet.
+            C::AddProject { .. } | C::RenameProject { .. } | C::OrderProjects { .. } | C::RemoveProject { .. } | C::Looked { .. } | C::PauseAll | C::GoOn | C::KeepSetting { .. } | C::ScreenSettings { .. } => Reply::Ok,
             C::TrustFolder { .. } | C::Unwatch { .. } | C::AskAgent { .. } | C::AddAgent { .. } | C::RemoveAgent { .. } | C::SetTested { .. } | C::Quit { .. } => Reply::Ok,
         })
     }

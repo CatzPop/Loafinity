@@ -44,16 +44,18 @@ pub enum AskState {
 #[derive(Clone, Debug, PartialEq)]
 pub struct SavedAsk { pub ask: Ask, pub state: AskState, pub answer: Option<Answer> }
 
-const CHAT: &str = "SELECT id, project, area, agent, made, changed, costs_extra, line FROM chats";
+const CHAT: &str = "SELECT id, project, area, agent, made, changed, costs_extra, line, end_seq > seen_seq, paused FROM chats";
+const PROJECT: &str = "SELECT id, name, folder, trusted, place, removed FROM projects";
 const AGENT: &str = "SELECT setup, tested, abilities FROM agents";
 const RUN: &str = "SELECT chat, spec, log, pipe, started, read_pos, ended FROM runs";
 
 impl Store {
-    pub fn projects(&self) -> Result<Vec<Project>> { self.all("SELECT id, name, folder, trusted FROM projects ORDER BY id", [], project) }
+    pub fn projects(&self) -> Result<Vec<Project>> { self.all(&format!("{PROJECT} ORDER BY place, id"), [], project) }
+    pub fn project(&self, project: ProjectId) -> Result<Option<Project>> { self.one(&format!("{PROJECT} WHERE id = ?"), [project.0.as_bytes()], self::project) }
     /// The project of this folder, however its name is written.
     pub fn project_of(&self, folder: &Path) -> Result<Option<Project>> {
         let Some(folder) = folder.to_str() else { return Ok(None) };
-        self.one("SELECT id, name, folder, trusted FROM projects WHERE folder_key = ?", [folder_key(folder)], project)
+        self.one(&format!("{PROJECT} WHERE folder_key = ?"), [folder_key(folder)], project)
     }
     pub fn areas(&self) -> Result<Vec<Area>> {
         self.all("SELECT id, project, parent, name FROM areas ORDER BY id", [], |r| {
@@ -90,7 +92,7 @@ impl Store {
         let l = line::read(&self.conn, id, &r.get::<_, String>(7)?)?;
         let line = ChatLine {
             id, project: ProjectId(uuid(r, 1)?), area: area.map(|a| AreaId(uuid::Uuid::from_bytes(a))), agent: AgentId(r.get(3)?), title: l.title, state: l.status.state(), need: l.need, asks: l.asks,
-            running: l.status.running, model: l.model, effort: l.effort, permissions: l.permissions, folders: l.folders, tokens: l.tokens, costs_extra: r.get(6)?, made: u(r.get(4)?), changed: u(r.get(5)?),
+            running: l.status.running, model: l.model, effort: l.effort, permissions: l.permissions, folders: l.folders, tokens: l.tokens, costs_extra: r.get(6)?, unseen: r.get(8)?, paused: r.get(9)?, made: u(r.get(4)?), changed: u(r.get(5)?),
         };
         Ok(SavedChat { line, status: l.status, session: l.session, agent_version: l.agent_version })
     }
@@ -172,7 +174,7 @@ impl Store {
     }
 }
 
-fn project(r: &Row) -> Result<Project> { Ok(Project { id: ProjectId(uuid(r, 0)?), name: r.get(1)?, folder: r.get::<_, String>(2)?.into(), trusted: r.get(3)? }) }
+fn project(r: &Row) -> Result<Project> { Ok(Project { id: ProjectId(uuid(r, 0)?), name: r.get(1)?, folder: r.get::<_, String>(2)?.into(), trusted: r.get(3)?, place: r.get(4)?, removed: r.get(5)? }) }
 
 /// Behind the columns of the event: 9 to 11.
 fn message_sql(which: &str) -> String { format!("SELECT {} JOIN messages m ON m.pos = e.pos WHERE {which} ORDER BY e.pos", events::EVENT.replacen(" FROM ", ", m.id, m.state, m.send_when FROM ", 1)) }
