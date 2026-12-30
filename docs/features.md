@@ -180,7 +180,7 @@ Asked when the engine is done. Until then the lines below show the suggestion.
 | No. | Today | New app | When | Note |
 |---|---|---|---|---|
 | I1 | Panes: split, tabs, resize, drag, pop out into a window | Change | 1 | Split, tabs and resize in 1; pop-out in 2 |
-| I2 | Plain black, amber only for "your turn", one main button colour | Keep | 1 | Your choice of 2026-12-21, unless you want a new look |
+| I2 | Plain black, amber only for "your turn", one main button colour | Change | 1 | Your choice of 2026-12-30: very dark grey, solid white text. Good for now, see `docs/look/README.md` |
 | I3 | Seven dark themes | Keep | 2 | Easy once every colour comes from the design kit |
 | I4 | Settings window | Keep | 1 | Plus a page per agent |
 | I5 | Keyboard: next and previous chat, new chat, search | Change | 1 | More of it, with one list of all shortcuts |
