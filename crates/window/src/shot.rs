@@ -20,7 +20,7 @@ const FRAMES: u32 = 4;
 pub struct Shot {
     pub width: u32,
     pub height: u32,
-    /// Pixels for each point.
+    /// Pixels for each point, before the zoom of the `Context`.
     pub scale: f32,
     /// The clock of the picture in seconds, what `ctx.input(|i| i.time)` says. The frames before it are a second apart.
     pub time: f64,
@@ -47,7 +47,7 @@ pub fn take(shot: &Shot, ctx: &egui::Context, mut draw: impl FnMut(&egui::Contex
     let mut shapes = Vec::new();
     for left in (0..FRAMES).rev() {
         let mut input = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width as f32, height as f32) / shot.scale)),
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width as f32, height as f32) / (shot.scale * ctx.zoom_factor()))),
             max_texture_side: Some(most as usize),
             time: Some(shot.time - f64::from(left)),
             ..Default::default()
@@ -120,7 +120,7 @@ fn gpu() -> Result<RenderState> {
     // Every Windows can draw with DX12, also without a graphics card. The others there only take longer to start, and OpenGL makes a hidden window.
     setup.instance_descriptor.backends = if cfg!(windows) { wgpu::Backends::DX12 } else { wgpu::Backends::VULKAN | wgpu::Backends::METAL | wgpu::Backends::GL };
     setup.native_adapter_selector = Some(Arc::new(|all, _| {
-        all.iter().min_by_key(|a| a.get_info().device_type != wgpu::DeviceType::Cpu).cloned().ok_or_else(|| "nothing on this computer can draw it".into())
+        all.iter().min_by_key(|a| a.get_info().device_type != wgpu::DeviceType::Cpu).cloned().ok_or_else(|| if cfg!(target_os = "linux") { "nothing on this computer can draw it; the package mesa-vulkan-drivers can" } else { "nothing on this computer can draw it" }.into())
     }));
     let setup = WgpuSetup::CreateNew(setup);
     let instance = pollster::block_on(setup.new_instance());

@@ -72,3 +72,24 @@ fn the_same_twice() {
     let picture = || shot::take(&Shot { width: 200, height: 100, ..Shot::default() }, &egui::Context::default(), loaf_window::frame).unwrap();
     assert!(picture() == picture());
 }
+
+#[test]
+fn zoomed_it_still_fills_the_picture() {
+    let zoomed = |set_before: bool| {
+        let ctx = egui::Context::default();
+        if set_before { ctx.set_zoom_factor(1.5); }
+        let mut size = egui::Vec2::ZERO;
+        let picture = shot::take(&Shot { width: 300, height: 150, ..Shot::default() }, &ctx, |ctx| {
+            ctx.set_zoom_factor(1.5);
+            let all = ctx.content_rect();
+            size = all.size();
+            ctx.layer_painter(egui::LayerId::background()).rect_filled(Rect::from_min_max(all.max - vec2(20.0, 20.0), all.max), 0.0, Color32::WHITE);
+        }).unwrap();
+        (picture, size)
+    };
+    for set_before in [true, false] {
+        let (picture, size) = zoomed(set_before);
+        assert_eq!((picture.dimensions(), size), ((300, 150), vec2(200.0, 100.0)));
+        assert_eq!([picture.get_pixel(299, 149).0, picture.get_pixel(272, 122).0, picture.get_pixel(268, 118).0], [[0xff; 4], [0xff; 4], [0, 0, 0, 0xff]]);
+    }
+}

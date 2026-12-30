@@ -17,7 +17,8 @@ More in [docs/design.md](docs/design.md) (how it works) and [docs/features.md](d
 
 ## Build and test
 
-Needs Rust 1.89 or newer.
+Needs Rust 1.89 or newer. On Debian and Ubuntu also `libasound2-dev` for the sound, and for the tests on a computer without a graphics
+card `mesa-vulkan-drivers`.
 
 ```
 cargo build --workspace
