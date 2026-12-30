@@ -1,0 +1,20 @@
+[package]
+name = "loaf-look"
+description = "How the window looks: colours, sizes and parts"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+egui.workspace = true
+fontdb.workspace = true
+
+# For pictures of the gallery: `loaf_window::shot`. The window stands on this crate, so only examples and tests may use it here.
+[dev-dependencies]
+anyhow.workspace = true
+clap.workspace = true
+loaf-window.workspace = true
