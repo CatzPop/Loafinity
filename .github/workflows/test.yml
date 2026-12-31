@@ -14,6 +14,9 @@ on:
       trial:
         description: So many runs of the crash trial on each system, in four parts side by side
         default: "0"
+      rust:
+        description: Which Rust; another than stable is without clippy
+        default: stable
 
 permissions:
   contents: read
@@ -59,18 +62,25 @@ jobs:
         shell: bash
     env:
       CRATES: ${{ inputs.crates }}
+      RUST: ${{ inputs.rust }}
     steps:
       - uses: actions/checkout@v5
-      - run: rustup update stable --no-self-update && rustup default stable && rustup component add clippy && rustc --version
+      - run: rustup toolchain install "$RUST" --profile minimal --component clippy --no-self-update && rustup default "$RUST" && rustc --version
       - uses: actions/cache@v5
         with:
           path: |
             ~/.cargo/registry
             target
-          key: ${{ matrix.system }}-${{ hashFiles('Cargo.lock') }}-${{ github.run_id }}
+          key: ${{ matrix.system }}-${{ inputs.rust }}-${{ hashFiles('Cargo.lock') }}-${{ github.run_id }}
           restore-keys: |
-            ${{ matrix.system }}-${{ hashFiles('Cargo.lock') }}-
-            ${{ matrix.system }}-
+            ${{ matrix.system }}-${{ inputs.rust }}-${{ hashFiles('Cargo.lock') }}-
+            ${{ matrix.system }}-${{ inputs.rust }}-
+      # Sound, something that draws without a graphics card, letters, a screen that nobody sees with what the tests do there, and the shells a sign-in may meet.
+      - name: What the window needs
+        if: runner.os == 'Linux' && (contains(inputs.crates, 'loaf-window') || contains(inputs.crates, 'loaf-look'))
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy --no-install-recommends libasound2-dev mesa-vulkan-drivers fonts-noto-core fonts-noto-mono xvfb openbox xdotool x11-utils zsh fish
       # The keeper's tests stop a systemd service of this user.
       - name: A systemd for this user
         if: runner.os == 'Linux'
@@ -81,8 +91,23 @@ jobs:
         run: |
           read -ra names <<< "$CRATES"
           cargo test --locked --no-fail-fast "${names[@]/#/--package=}"
+      - name: Pictures
+        if: ${{ !cancelled() && contains(inputs.crates, 'loaf-window') }}
+        run: |
+          mkdir -p pictures
+          cargo build --locked -p loaf-window -p loaf-look --bin loaf-window --example gallery
+          scenes=$(target/debug/loaf-window --help | tr '\n' ' ' | grep -o 'possible values: [^]]*' | sed 's/possible values: //; s/,//g')
+          [ "$(wc -w <<< "$scenes")" -ge 12 ] || { echo "which scenes: $scenes"; exit 1; }
+          for s in $scenes; do target/debug/loaf-window --shot "pictures/$s.png" --scene "$s"; done
+          target/debug/loaf-window --shot pictures/sharp.png --scale 2
+          target/debug/examples/gallery --shot pictures/gallery.png
+      - uses: actions/upload-artifact@v5
+        if: ${{ !cancelled() && contains(inputs.crates, 'loaf-window') }}
+        with:
+          name: pictures-${{ matrix.system }}-${{ inputs.rust }}
+          path: pictures
       - name: Clippy
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && inputs.rust == 'stable' }}
         run: |
           read -ra names <<< "$CRATES"
           cargo clippy --locked --all-targets "${names[@]/#/--package=}" -- -D warnings
