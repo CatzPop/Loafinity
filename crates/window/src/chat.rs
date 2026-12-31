@@ -132,7 +132,7 @@ fn build(open: &OpenChat) -> Built {
                     TurnEnd::Failed { reason, why: FailWhy::SignIn } => format!("Sign in with the agent's own program first. {reason}"),
                     TurnEnd::Failed { reason, .. } => format!("It went wrong: {reason}"),
                 };
-                b.stop = Some(Stop { key: key + 1, why, middle: true, told: *end != TurnEnd::CutOff });
+                b.stop = Some(Stop { key: key + 1, why, middle: true, told: matches!(end, TurnEnd::Failed { .. }) });
             }
             E::RunEnded { end, .. } => {
                 for (_, (row, step)) in tools.drain() { if let What::Did(steps) = &mut b.rows[row].what { steps[step].cut = true; } }
@@ -577,18 +577,25 @@ fn fill_in(ui: &mut Ui, ask: &Ask, questions: &[Question], d: &mut Draft) -> Opt
                 send |= at_once;
             }
         }); }
-        if q.own_text { send |= Input { id: egui::Id::new(("own", &ask.id.0, n)), hint: if q.options.is_empty() { "Your answer" } else { "Or something else" }, lines: 0, enter_ends: true }.show(ui, &mut d.own[n]).enter && questions.len() == 1; }
+        if q.own_text {
+            let r = Input { id: egui::Id::new(("own", &ask.id.0, n)), hint: if q.options.is_empty() { "Your answer" } else { "Or something else" }, lines: 0, enter_ends: true }.show(ui, &mut d.own[n]);
+            // Something else is not the one that was picked before.
+            if r.text.changed() && !q.several { d.picked.retain(|p| p.0 != n); }
+            send |= r.enter && questions.len() == 1;
+        }
     }
     let given = |n: usize| d.picked.iter().any(|p| p.0 == n) || questions[n].own_text && !d.own[n].trim().is_empty();
     let left = (0..questions.len()).filter(|n| !given(*n)).count();
+    // One that asks for nothing only wants a yes.
+    let ready = left < questions.len() || questions.is_empty();
     let skip = across(ui, |ui| {
-        if !at_once || questions[0].own_text { ui.add_enabled_ui(left < questions.len(), |ui| send |= button(ui, Kind::Main, "Send").clicked()); }
+        if !at_once || questions[0].own_text { ui.add_enabled_ui(ready, |ui| send |= button(ui, Kind::Main, "Send").clicked()); }
         // A form can have parts that may stay empty; which ones isn't told.
         if (1..questions.len()).contains(&left) { ui.label(side(format!("{left} of {} without an answer", questions.len()))); }
         link(ui, "Skip", false).clicked()
     });
     if skip { return Some(Answer::Skipped); }
-    (send && left < questions.len()).then(|| Answer::Questions { answers: questions.iter().enumerate().filter(|(n, _)| given(*n)).map(|(n, q)| QuestionAnswer {
+    (send && ready).then(|| Answer::Questions { answers: questions.iter().enumerate().filter(|(n, _)| given(*n)).map(|(n, q)| QuestionAnswer {
         question: q.id.clone(),
         options: d.picked.iter().filter(|p| p.0 == n).map(|p| q.options[p.1].id.clone()).collect(),
         text: Some(d.own[n].trim().to_owned()).filter(|t| q.own_text && !t.is_empty()),
@@ -658,7 +665,13 @@ fn linked(words: Words, mut links: Links) -> (Words, Links) {
     while let Some(at) = all[from..].find("http").map(|n| n + from) {
         let rest = &all[at..];
         let end = rest.find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '`')).unwrap_or(rest.len());
-        let url = rest[..end].trim_end_matches(['.', ',', ';', ':', '!', '?', '\'', '*', ')', ']']);
+        let mut url = &rest[..end];
+        while let Some(last) = url.chars().last() {
+            let more = |open: char| url.matches(last).count() > url.matches(open).count();
+            // A bracket that was opened in the address belongs to it.
+            if !(matches!(last, '.' | ',' | ';' | ':' | '!' | '?' | '\'' | '*' | '’' | '”' | '»' | '…' | '。' | '，' | '、' | '）' | '」') || last == ')' && more('(') || last == ']' && more('[')) { break; }
+            url = &url[..url.len() - last.len_utf8()];
+        }
         from = at + url.len().max(4);
         let n = all[..at].chars().count();
         if url.split_once("://").is_some_and(|(kind, to)| matches!(kind, "http" | "https") && !to.is_empty()) && !links.iter().any(|l| l.0.contains(&n)) { links.push((n..n + url.chars().count(), url.into())); }
@@ -921,6 +934,7 @@ mod tests {
         assert!(matches!(&shown[1].what, Shown::Words(w) if w[1].1.strong && w[3].1.code && !w[2].1.strong));
         let links = |s: &str| parse(s).remove(0).links;
         assert_eq!(links("A [here](http://a.b)"), [(2..19, "http://a.b".to_owned())]);
+        assert_eq!(links("(“https://a.b/c_(d)”).")[0].1, "https://a.b/c_(d)");
         assert_eq!(links("é (see https://a.b/c_d?e=1). Not http:// or [this](file:///x)"), [(7..26, "https://a.b/c_d?e=1".to_owned())]);
     }
 
@@ -978,6 +992,23 @@ mod tests {
         h.get_by_label("1 of 2 without an answer");
         click(&mut h, "Send");
         assert_eq!(the_answer(&h), Answer::Questions { answers: vec![QuestionAnswer { question: "Name".into(), options: vec![], text: Some("Bean".into()) }] });
+    }
+
+    #[test]
+    fn own_words_take_the_place_of_what_was_picked_and_an_empty_form_gets_a_yes() {
+        let ask = |questions| Ask { id: "a".into(), tool: None, title: "Go on?".into(), details: String::new(), what: AskWhat::Questions { questions } };
+        let mut h = asks(ask(vec![Question { id: "q".into(), text: "Which?".into(), options: vec![QuestionOption { id: "x".into(), label: "This".into(), about: String::new() }], several: false, own_text: true }]));
+        click(&mut h, "This");
+        let first = told(&h).pop().unwrap();
+        h.state_mut().known.ask_made_up(first, no());
+        h.run_steps(2);
+        h.get_by_role(Role::TextInput).focus(); h.run_steps(2);
+        h.event(egui::Event::Text("Neither".into())); h.run_steps(2);
+        click(&mut h, "Send");
+        assert_eq!(the_answer(&h), Answer::Questions { answers: vec![QuestionAnswer { question: "q".into(), options: vec![], text: Some("Neither".into()) }] });
+        let mut h = asks(ask(vec![]));
+        click(&mut h, "Send");
+        assert_eq!(the_answer(&h), Answer::Questions { answers: vec![] });
     }
 
     #[test]
@@ -1061,6 +1092,8 @@ mod tests {
         assert_eq!([2, 5, 6].map(|n| row(&b, open, n)), ["Nobody can tell whether the agent got this: With a picture", "Allow: Change a.rs", "No longer asked: make all"]);
         assert_eq!(b.placed[&13], UNDER);
         assert!(b.stop.as_ref().is_some_and(|s| s.why.contains("Sign in") && s.middle));
+        let stopped = vec![E::TurnStarted, E::TurnEnded { end: TurnEnd::Stopped, need: None }, end(1, RunEnd::Died { code: Some(3) })];
+        assert!(build(&know(events(1, stopped), ChatState::Stopped, vec![]).0.open[&id()]).stop.is_some_and(|s| s.why.contains("code 3")));
         // Started again and gone again: that is news.
         let again = [all, vec![E::RunStarted { run: RunId(uuid::Uuid::nil()), resumed: true }, end(0, RunEnd::Died { code: Some(2) })]].concat();
         assert!(build(&know(events(1, again), ChatState::Stopped, vec![]).0.open[&id()]).stop.is_some_and(|s| s.why.contains("code 2")));
