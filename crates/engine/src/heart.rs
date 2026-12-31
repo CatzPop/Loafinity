@@ -213,9 +213,13 @@ impl Heart {
         let go_on = !resuming.is_empty() && !closed && !deleted;
         let mut resumed = if go_on { Ok(Reply::Ok) } else { Err(Problem::Failed { text: "the agent of this chat was just being ended".into() }) };
         let to_save = !new.records.is_empty() || !new.extra.is_empty();
-        if to_save || abilities.is_some() || key.is_some() {
+        // Known again each time the log is played, so nothing is lost when this can't be saved now.
+        let refused = std::mem::take(&mut run.refused);
+        if to_save || abilities.is_some() || key.is_some() || !refused.is_empty() {
             let (folder, keeper) = (&self.folder, &self.keeper);
             let saved = self.store.write(|w| {
+                // First, because its turn may have ended by itself right behind.
+                for stop in &refused { w.keep_turn(chat, *stop)?; }
                 let mut events = w.add_records(id, new.records)?;
                 // With the records it came from: those are not looked at again after a restart. An agent the user has removed keeps nothing.
                 if let Some(a) = &abilities && let Err(e) = w.set_abilities(&agent, a) && !matches!(e, loaf_store::Error::NotThere(_)) { return Err(e); }

@@ -216,7 +216,9 @@ impl Heart {
     }
 
     /// Also to a chat whose agent has ended: it is started again.
-    pub(crate) fn send(&mut self, id: CommandId, chat: ChatId, text: String, attachments: Vec<Attachment>, when: When) -> Result<Reply, Problem> {
+    pub(crate) fn send(&mut self, id: CommandId, chat: ChatId, text: String, attachments: Vec<Attachment>, when: When) -> Result<Reply, Problem> { self.send_after(id, chat, text, attachments, when, None) }
+    /// `stop`: of a pause, and it is to go out all the same. Else a message takes it away with the pause.
+    pub(crate) fn send_after(&mut self, id: CommandId, chat: ChatId, text: String, attachments: Vec<Attachment>, when: When, stop: Option<CommandId>) -> Result<Reply, Problem> {
         let (c, at, message) = (self.chat(chat)?, now(), MessageId::new());
         self.can_send(&c.line.agent, &attachments, when)?;
         let run = self.run_for_message(&c)?;
@@ -226,6 +228,7 @@ impl Heart {
         let reply = Reply::Accepted { message };
         let events = self.store.write(|w| {
             if let Some(r) = &run { w.add_run(chat, &r.spec, &r.start.spec.log, &r.start.spec.pipe, at)?; }
+            if let Some(stop) = stop { w.stop(chat, stop)?; }
             let events = w.add_events(chat, at, events)?;
             if when != When::Soon { w.set_when(message, when)?; }
             w.command_done(id, at, &Ok(reply.clone()))?;
@@ -295,7 +298,13 @@ impl Heart {
         } else if matches!(c.status.state(), ChatState::Waiting | ChatState::Stopped) && matches!(c.line.need, Some(Need::Waiting(_))) {
             // Seen with Claude and Grok: a stop between two turns doesn't end it.
             return Err(failed("only its work in the background still runs, and a stop doesn't end that: close the chat to end it"));
-        } else if let Some(r) = self.run_of(chat) { r.order(id, ToAgent::Stop { command: id }); return Ok(false); }
+        } else if self.run_of(chat).is_some() {
+            // First saved: a pause, and an engine that is started before the turn has ended, know then that it is the user's. Not a stop that only takes away
+            // a question from the background: there is no turn it is meant for.
+            if c.status.works() { self.store.write(|w| w.stop(chat, id))?; }
+            if let Some(r) = self.run_of(chat) { r.order(id, ToAgent::Stop { command: id }); }
+            return Ok(false);
+        }
         else if c.status.running { return Err(failed(UNREACHABLE)); }
         self.store.write(|w| w.command_done(id, now(), &Ok(Reply::Ok)))?;
         Ok(true)

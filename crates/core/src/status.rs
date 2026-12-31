@@ -120,7 +120,7 @@ impl Status {
 
     pub fn in_turn(&self) -> bool { self.in_turn }
     /// In a turn, or about to begin one. Also when the state is "your turn", for a question or for a message of which nobody knows whether it arrived.
-    pub fn works(&self) -> bool { self.in_turn || self.state() == ChatState::Working }
+    pub fn works(&self) -> bool { self.in_turn || !self.under_way.is_empty() }
     /// A message of the user went nowhere yet, or nobody knows what became of it.
     pub fn holds(&self) -> bool { !self.waiting.is_empty() || !self.left.is_empty() }
     pub fn open_asks(&self) -> impl Iterator<Item = &AskId> { self.asks.iter() }
@@ -183,6 +183,16 @@ mod tests {
         let e = [EventBody::TurnStarted, ask("a"), end(TurnEnd::Finished, None)];
         assert_eq!(after(&e), ChatState::YourTurn);
         assert_eq!(after(&[&e[..], &[EventBody::AskGone { ask: "a".into() }]].concat()), ChatState::Done);
+    }
+
+    #[test]
+    fn a_message_under_way_is_work_also_with_a_question_from_the_background() {
+        let sent = EventBody::MessageMoved { message: MessageId::new(), state: MessageState::Sent };
+        let s = Status::of(&[EventBody::TurnStarted, ask("a"), end(TurnEnd::Finished, Some(Need::Waiting("a build".into())))]);
+        assert!(!s.works());
+        let mut s = s;
+        s.apply(&sent);
+        assert_eq!((s.works(), s.in_turn(), s.state()), (true, false, ChatState::YourTurn));
     }
 
     #[test]

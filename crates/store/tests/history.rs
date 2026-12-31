@@ -404,9 +404,9 @@ fn a_pause_knows_whether_the_turn_still_has_to_be_stopped() {
     assert_eq!(after(&mut s, c, vec![text("still going")]), (true, true, true));
     assert_eq!(after(&mut s, c, vec![EventBody::TurnEnded { end: TurnEnd::Stopped, need: None }]), (true, true, false));
     assert_eq!(after(&mut s, c, vec![EventBody::TurnStarted]), (true, true, false), "one it begins by itself is left alone");
-    s.write(|w| { w.pause(c, true)?; w.keep_turn(c) }).unwrap();
+    s.write(|w| { w.pause(c, true)?; w.keep_turn(c, w.chat(c)?.unwrap().stop.unwrap()) }).unwrap();
     assert_eq!(after(&mut s, c, vec![text("on")]), (true, true, false), "an earlier turn was stopped for it");
-    s.write(|w| { w.unpause(c)?; w.pause(c, true)?; w.keep_turn(c) }).unwrap();
+    s.write(|w| { w.unpause(c)?; w.pause(c, true)?; w.keep_turn(c, w.chat(c)?.unwrap().stop.unwrap()) }).unwrap();
     assert_eq!(after(&mut s, c, vec![text("on")]), (true, false, false));
     // Taken up, and its turn is about to begin.
     let m = MessageId::new();
@@ -414,6 +414,43 @@ fn a_pause_knows_whether_the_turn_still_has_to_be_stopped() {
     s.write(|w| w.pause(c, true)).unwrap();
     assert_eq!(after(&mut s, c, vec![EventBody::MessageMoved { message: m, state: MessageState::TakenUp }]), (true, true, true));
     assert_eq!(after(&mut s, c, vec![message(MessageId::new(), "hi")]), (false, false, false));
+}
+
+/// Whose stop it is, and until when.
+#[test]
+fn a_stop_is_kept_until_the_turn_it_was_meant_for_is_over() {
+    let ended = |need: Option<&str>| EventBody::TurnEnded { end: TurnEnd::Stopped, need: need.map(|n| Need::Waiting(n.into())) };
+    let moved = |message, state| EventBody::MessageMoved { message, state };
+    let (_dir, mut s) = store();
+    let c = chat(&mut s);
+    let (user, m, other) = (CommandId::new(), MessageId::new(), MessageId::new());
+    fn how(s: &Store, c: ChatId) -> (Option<CommandId>, bool, bool) { let c = s.chat(c).unwrap().unwrap(); (c.stop, c.line.paused, c.to_stop) }
+    let mut after = |e: Vec<EventBody>, f: &dyn Fn(&loaf_store::Writer) -> loaf_store::Result<()>| { s.write(|w| { w.add_events(c, 1, e)?; f(w) }).unwrap(); how(&s, c) };
+    let nothing = |_: &loaf_store::Writer| Ok(());
+    // A message on its way, while the last end is told again and another one is dropped.
+    assert_eq!(after(vec![EventBody::TurnStarted, ended(Some("a build")), message(m, "hi"), message(other, "ho"), moved(m, MessageState::Sent), moved(other, MessageState::Sent)], &|w| w.stop(c, user)), (Some(user), false, false));
+    assert_eq!(after(vec![ended(None)], &nothing).0, Some(user));
+    assert_eq!(after(vec![moved(m, MessageState::TakenUp), EventBody::TurnStarted, moved(other, MessageState::Unclear)], &nothing).0, Some(user), "its turn still goes on");
+    // A pause holds messages, and the stop stays the user's. Also when that pause is over.
+    assert_eq!(after(vec![], &|w| w.pause(c, false)), (Some(user), true, false));
+    assert_eq!(after(vec![], &|w| w.unpause(c)), (Some(user), false, false));
+    // The next turn begins in the same step.
+    assert_eq!(after(vec![ended(None), EventBody::TurnStarted], &nothing).0, None);
+    // That of a pause. It isn't given twice, and goes with the pause.
+    let first = after(vec![], &|w| w.pause(c, true));
+    assert!(first.0.is_some() && first.1 && first.2);
+    assert_eq!(after(vec![], &|w| w.pause(c, true)), first);
+    assert_eq!(after(vec![], &|w| w.unpause(c)), (None, false, false));
+    let next = after(vec![], &|w| w.pause(c, true));
+    assert!(next.0.is_some() && next.0 != first.0);
+    assert_eq!(after(vec![], &|w| w.keep_turn(c, first.0.unwrap())), next, "another stop is meant for it");
+    assert_eq!(after(vec![ended(None), EventBody::TurnStarted], &nothing), (None, true, false), "the turn it begins by itself isn't to be stopped");
+    after(vec![], &|w| w.pause(c, true));
+    assert_eq!(after(vec![message(MessageId::new(), "go on")], &nothing), (None, false, false));
+    // The user stops a turn that is being stopped for a pause.
+    after(vec![], &|w| w.pause(c, true));
+    assert_eq!(after(vec![], &|w| w.stop(c, user)), (Some(user), true, false));
+    assert_eq!(after(vec![EventBody::RunEnded { run: RunId::new(), end: RunEnd::Lost }], &nothing).0, None);
 }
 
 #[test]

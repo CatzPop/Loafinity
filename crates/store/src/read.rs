@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 /// A chat with what only the engine needs.
 #[derive(Clone, Debug, PartialEq)]
-pub struct SavedChat { pub line: ChatLine, pub status: Status, /** Needed to resume it. */ pub session: Option<SessionId>, pub agent_version: Option<String>, /** It is paused, and its turn was stopped for that. */ pub cut: bool, /** That turn still goes on. */ pub to_stop: bool }
+pub struct SavedChat { pub line: ChatLine, pub status: Status, /** Needed to resume it. */ pub session: Option<SessionId>, pub agent_version: Option<String>, /** It is paused, and its turn was stopped for that. */ pub cut: bool, /** That turn still goes on. */ pub to_stop: bool, /** The stop meant for the turn that goes on. With `to_stop` it is that of the pause, else the user's. */ pub stop: Option<CommandId> }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct SavedAgent { pub setup: AgentSetup, pub tested: bool, pub abilities: Abilities, pub limits: Vec<Limit> }
@@ -44,7 +44,7 @@ pub enum AskState {
 #[derive(Clone, Debug, PartialEq)]
 pub struct SavedAsk { pub ask: Ask, pub state: AskState, pub answer: Option<Answer> }
 
-const CHAT: &str = "SELECT id, project, area, agent, made, changed, costs_extra, line, end_seq > seen_seq, paused FROM chats";
+const CHAT: &str = "SELECT id, project, area, agent, made, changed, costs_extra, line, end_seq > seen_seq, paused, stop FROM chats";
 const PROJECT: &str = "SELECT id, name, folder, trusted, place, removed FROM projects";
 const AGENT: &str = "SELECT setup, tested, abilities FROM agents";
 const RUN: &str = "SELECT chat, spec, log, pipe, started, read_pos, ended FROM runs";
@@ -95,7 +95,7 @@ impl Store {
             id, project: ProjectId(uuid(r, 1)?), area: area.map(|a| AreaId(uuid::Uuid::from_bytes(a))), agent: AgentId(r.get(3)?), title: l.title, state: l.status.state(), need: l.need, asks: l.asks,
             running: l.status.running, model: l.model, effort: l.effort, permissions: l.permissions, folders: l.folders, tokens: l.tokens, costs_extra: r.get(6)?, unseen: r.get(8)?, paused: paused > 0, made: u(r.get(4)?), changed: u(r.get(5)?),
         };
-        Ok(SavedChat { line, status: l.status, session: l.session, agent_version: l.agent_version, cut: paused > 1, to_stop: paused > 2 })
+        Ok(SavedChat { line, status: l.status, session: l.session, agent_version: l.agent_version, cut: paused > 1, to_stop: paused > 2, stop: r.get::<_, Option<[u8; 16]>>(10)?.map(|s| CommandId(uuid::Uuid::from_bytes(s))) })
     }
 
     pub fn run(&self, run: RunId) -> Result<Option<Run>> { self.one(&format!("{RUN} WHERE id = ?"), [run.0.as_bytes()], saved_run) }

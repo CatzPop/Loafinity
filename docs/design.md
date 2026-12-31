@@ -47,7 +47,13 @@ go on, settings of a screen (keep, read), add a picture, `list`, `watch`, `searc
   went out stays too, and its turn then goes on. A message of the user, `resume` or closing the chat ends the pause of that chat.
   - `chats.paused` is 1 when only messages are held, 2 when a turn was stopped for the pause (`SavedChat::cut`), and 3 as long as that turn still has to
     end (`SavedChat::to_stop`): an engine that starts then stops it. 4 is 3 in a chat that was at 2.
-  - **Going on** sends "go on" only to a chat whose turn was stopped for the pause, behind what waited. A turn the user was stopping stays stopped.
+  - `chats.stop` is the id of the stop meant for the turn that goes on, from before it goes out until that turn has ended. With `paused` 3 or 4 it is that of
+    the pause, else the user's. So nobody has to guess who stopped a turn. A saved stop that isn't in the log goes out when the log is read, with that id,
+    so it never goes twice. When Claude refuses it, or the agent asked something before the pause's stop went out, the turn goes on and the id is taken away:
+    the next pause gives a new one.
+  - A turn for a message the agent had already when the stop came isn't stopped with it. The next pause of all chats does that.
+  - **Going on** sends "go on" only to a chat whose turn was stopped for the pause, behind what waited. A turn the user was stopping stays stopped. When it
+    isn't known yet whether the pause's stop got there, that still goes out if it has to: the turn is stopped once, and goes on once.
   - A turn that an agent begins by itself in a paused chat, as after work in the background, isn't stopped before the next pause of all chats.
 - **Settings of a screen:** small values by name, for each kind of screen (`window`, `phone`). The engine keeps them and doesn't look at them.
 

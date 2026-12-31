@@ -9,7 +9,7 @@ pub(crate) type Step = fn(&Connection) -> Result<()>;
 
 /// Step 0 makes version 1, step 1 makes version 2 of it, and so on. Only ever add to the end. Also add a (maybe empty) step when a type of
 /// `loaf-core` changes so that an older app can't read what a newer one saved: the number is what makes the older app refuse the file.
-pub(crate) const STEPS: &[Step] = &[|c| Ok(c.execute_batch(include_str!("schema.sql"))?), |c| Ok(c.execute_batch(TWO)?)];
+pub(crate) const STEPS: &[Step] = &[|c| Ok(c.execute_batch(include_str!("schema.sql"))?), |c| Ok(c.execute_batch(TWO)?), |c| Ok(c.execute_batch(THREE)?)];
 
 /// `end_seq`: the last event that ended something the user may want to know of. `seen_seq`: the user has seen all up to here. `paused`: 1 = messages are held,
 /// 2 = and a turn was stopped for it, 3 = and that turn still goes on, so it has to be stopped yet, 4 = 3 in a chat that was at 2.
@@ -19,6 +19,11 @@ const TWO: &str = "
     ALTER TABLE chats ADD COLUMN end_seq INTEGER NOT NULL DEFAULT 0;
     ALTER TABLE chats ADD COLUMN seen_seq INTEGER NOT NULL DEFAULT 0;
     ALTER TABLE chats ADD COLUMN paused INTEGER NOT NULL DEFAULT 0;";
+
+/// `stop`: the id of the stop that is meant for the turn that goes on, until that turn has ended. With `paused` 3 or 4 it is that of the pause, else the user's.
+const THREE: &str = "
+    ALTER TABLE chats ADD COLUMN stop BLOB;
+    UPDATE chats SET stop = randomblob(16) WHERE paused > 2;";
 
 /// "Loaf", in the file's header.
 const OURS: i32 = 0x4C6F_6166;
@@ -207,9 +212,9 @@ mod tests {
     use loaf_core::{event::EventBody, ids::*};
     use std::collections::BTreeMap;
 
-    const NEXT: &[Step] = &[STEPS[0], STEPS[1], |c| Ok(c.execute_batch("ALTER TABLE projects ADD COLUMN colour TEXT NOT NULL DEFAULT 'none'; CREATE TABLE extra (x);")?)];
-    const BAD: &[Step] = &[STEPS[0], STEPS[1], |c| Ok(c.execute_batch("CREATE TABLE extra (x); DELETE FROM events; INSERT INTO nowhere VALUES (1);")?)];
-    const LOOSE: &[Step] = &[STEPS[0], STEPS[1], |c| Ok(c.execute_batch("DELETE FROM projects")?)];
+    const NEXT: &[Step] = &[STEPS[0], STEPS[1], STEPS[2], |c| Ok(c.execute_batch("ALTER TABLE projects ADD COLUMN colour TEXT NOT NULL DEFAULT 'none'; CREATE TABLE extra (x);")?)];
+    const BAD: &[Step] = &[STEPS[0], STEPS[1], STEPS[2], |c| Ok(c.execute_batch("CREATE TABLE extra (x); DELETE FROM events; INSERT INTO nowhere VALUES (1);")?)];
+    const LOOSE: &[Step] = &[STEPS[0], STEPS[1], STEPS[2], |c| Ok(c.execute_batch("DELETE FROM projects")?)];
 
     fn fill(w: &Writer, text: &str) -> Result<ChatId> {
         let chat = NewChat { id: ChatId::new(), project: w.project_for(Path::new(r"C:\work\demo"))?.id, agent: "fake".into(), at: 1 };
@@ -239,20 +244,20 @@ mod tests {
     fn a_copy_is_made_before_the_tables_change() {
         let (dir, file, c) = old();
         let s = open(&file, NEXT).unwrap();
-        assert_eq!((lines(&s, c), version(&s.conn).unwrap()), (2, 3));
+        assert_eq!((lines(&s, c), version(&s.conn).unwrap()), (2, 4));
         drop(s);
-        assert_eq!(files(dir.path()).into_keys().collect::<Vec<_>>(), ["l.db", "l.db.v2"]);
+        assert_eq!(files(dir.path()).into_keys().collect::<Vec<_>>(), ["l.db", "l.db.v3"]);
         // The old app refuses the new file and leaves it alone, and can go on with the copy.
         let before = files(dir.path());
-        assert!(matches!(open(&file, STEPS), Err(Error::Newer { file: 3, known: 2 })));
+        assert!(matches!(open(&file, STEPS), Err(Error::Newer { file: 4, known: 3 })));
         assert!(files(dir.path()) == before);
-        let copy = open(&beside(&file, ".v2"), STEPS).unwrap();
-        assert_eq!((lines(&copy, c), version(&copy.conn).unwrap()), (2, 2));
+        let copy = open(&beside(&file, ".v3"), STEPS).unwrap();
+        assert_eq!((lines(&copy, c), version(&copy.conn).unwrap()), (2, 3));
         // No change, no copy.
         drop(copy);
-        fs::remove_file(beside(&file, ".v2")).unwrap();
+        fs::remove_file(beside(&file, ".v3")).unwrap();
         drop(open(&file, NEXT).unwrap());
-        assert!(!files(dir.path()).contains_key("l.db.v2"));
+        assert!(!files(dir.path()).contains_key("l.db.v3"));
     }
 
     #[test]
@@ -271,6 +276,20 @@ mod tests {
         assert_eq!(s.projects().unwrap().iter().map(|p| (p.id, p.trusted, p.removed)).collect::<Vec<_>>(), projects.map(|p| (p, true, false)));
         let line = s.chat(chat).unwrap().unwrap().line;
         assert_eq!((line.state, line.unseen, line.paused), (loaf_core::status::ChatState::Done, false, false));
+    }
+
+    /// An engine of before was to stop its turn, and the next one still does.
+    #[test]
+    fn a_paused_chat_of_version_2_still_has_its_turn_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("l.db");
+        let s = open(&file, &STEPS[..2]).unwrap();
+        s.conn.execute("INSERT INTO projects (id, name, folder, folder_key) VALUES (zeroblob(16), 'demo', 'd', 'd')", []).unwrap();
+        let chats: Vec<_> = (0..5).map(|paused| (ChatId::new(), paused)).collect();
+        for (c, paused) in &chats { s.conn.execute("INSERT INTO chats (id, project, agent, made, changed, line, paused) VALUES (?, zeroblob(16), 'fake', 1, 1, '{}', ?)", (c.0.as_bytes(), *paused)).unwrap(); }
+        drop(s);
+        let s = open(&file, STEPS).unwrap();
+        for (c, paused) in chats { let c = s.chat(c).unwrap().unwrap(); assert_eq!((c.to_stop, c.stop.is_some()), (paused > 2, paused > 2), "{paused}"); }
     }
 
     #[test]
@@ -302,12 +321,12 @@ mod tests {
         let loose = |dir: &Path| for f in all(dir).keys() { fs::set_permissions(dir.join(f), fs::Permissions::from_mode(0o644)).unwrap(); };
         loose(dir.path());
         let s = open(&file, NEXT).unwrap();
-        assert_eq!((all(dir.path()), mode(dir.path())), (want(&["l.db", "l.db-shm", "l.db-wal", "l.db.lock", "l.db.v2"]), 0o755));
+        assert_eq!((all(dir.path()), mode(dir.path())), (want(&["l.db", "l.db-shm", "l.db-wal", "l.db.lock", "l.db.v3"]), 0o755));
         drop(s);
         // The copy of the older version and the lock too, and files this app doesn't open: one that is newer, and one that is damaged.
         loose(dir.path());
         drop(open(&file, NEXT).unwrap());
-        assert_eq!(all(dir.path()), want(&["l.db", "l.db.lock", "l.db.v2"]));
+        assert_eq!(all(dir.path()), want(&["l.db", "l.db.lock", "l.db.v3"]));
         for (damaged, why) in [(false, "newer"), (true, "damaged")] {
             if damaged { fs::write(&file, "not a database").unwrap(); }
             loose(dir.path());
@@ -322,7 +341,7 @@ mod tests {
             let (_dir, file, c) = old();
             assert!(open(&file, steps).is_err());
             let s = open(&file, STEPS).unwrap();
-            assert_eq!((lines(&s, c), version(&s.conn).unwrap()), (2, 2));
+            assert_eq!((lines(&s, c), version(&s.conn).unwrap()), (2, 3));
             assert_eq!(s.projects().unwrap().len(), 1);
         }
     }
@@ -337,15 +356,15 @@ mod tests {
             let got = open(&file, NEXT);
             full_disk::after(None);
             match got {
-                Ok(s) => { assert_eq!((lines(&s, c), version(&s.conn).unwrap()), (2, 3)); break; }
+                Ok(s) => { assert_eq!((lines(&s, c), version(&s.conn).unwrap()), (2, 4)); break; }
                 Err(e) => assert!(matches!(e, Error::DiskFull), "{left}: {e}"),
             }
             fails += 1;
             // Nothing half is left behind; the copy is there only if it is whole.
             let now = files(dir.path());
             assert_eq!(now["l.db"], before["l.db"], "{left}");
-            assert!(now.keys().all(|k| ["l.db", "l.db-wal", "l.db.v2"].contains(&k.as_str())), "{left}: {:?}", now.keys());
-            if now.contains_key("l.db.v2") { assert_eq!(lines(&open(&beside(&file, ".v2"), STEPS).unwrap(), c), 2); }
+            assert!(now.keys().all(|k| ["l.db", "l.db-wal", "l.db.v3"].contains(&k.as_str())), "{left}: {:?}", now.keys());
+            if now.contains_key("l.db.v3") { assert_eq!(lines(&open(&beside(&file, ".v3"), STEPS).unwrap(), c), 2); }
             assert_eq!(lines(&open(&file, STEPS).unwrap(), c), 2);
         }
         assert!(fails > 2, "only {fails}");

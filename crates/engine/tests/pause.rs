@@ -184,7 +184,6 @@ async fn a_turn_the_user_is_just_stopping_is_not_told_to_go_on() {
 
 /// Its message is held, however often all is paused, and goes alone.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "fails: who stopped a turn is not saved yet"]
 async fn a_second_pause_does_not_take_a_turn_the_user_stops_for_its_own() {
     for (talk, grok) in ALL {
         let w = World::new(talk, script(grok));
@@ -203,7 +202,6 @@ async fn a_second_pause_does_not_take_a_turn_the_user_stops_for_its_own() {
 
 /// The agent was given the message and says nothing of it yet. The engine dies, and still knows that the user stopped it.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "fails: who stopped a turn is not saved yet"]
 async fn a_stop_before_the_turn_began_is_known_after_a_restart() {
     let mut w = World::new(Talk::Acp, json!({ "turns": [{ "when": "deaf", "do": [{ "hang": "deaf" }] }] }));
     let chat = w.start("deaf one");
@@ -217,6 +215,23 @@ async fn a_stop_before_the_turn_began_is_known_after_a_restart() {
     assert_eq!(did(s.ask(Command::GoOn).await), (vec![], vec![]));
     assert_eq!(count(&w.history(&chat), |e| matches!(e, EventBody::MessageAdded { .. })), 1);
     w.loaf(&["close", &chat]);
+}
+
+/// The user goes on right after a restart, while nobody knows yet whether the stop got there. It goes out once, and so does the word to go on.
+#[tokio::test(flavor = "multi_thread")]
+async fn going_on_before_the_stop_went_out_stops_and_goes_on_once() {
+    for (talk, grok) in ALL {
+        let mut w = World::new(talk, script(grok));
+        let chat = w.start("hang on");
+        works(&w, &chat);
+        w.kill_engine();
+        w.store().write(|w| w.pause(chat.parse().unwrap(), true)).unwrap();
+        w.start_engine();
+        assert_eq!(did(Screen::new(&w, vec![]).await.ask(Command::GoOn).await), (vec![chat.parse().unwrap()], vec![]));
+        wait_for("it goes on", || got(&w) == ["hang on", "GO ON"] && w.line(&chat).state == ChatState::Done);
+        stopped(&w, &chat);
+        w.loaf(&["close", &chat]);
+    }
 }
 
 /// The user resumes one chat of those that are paused: what waits in it goes, and nothing else is said to its agent.

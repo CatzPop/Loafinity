@@ -113,6 +113,7 @@ impl Writer<'_> {
                 self.run("INSERT INTO words (rowid, chat, said) VALUES (?, ?, ?)", params![pos, search::chat_word(chat), text])?;
             }
             self.note(chat, &agent, project, pos, at, &body)?;
+            let in_turn = line.status.in_turn();
             line.apply(&body);
             // An agent that is ended on purpose, maybe only because it was idle, is nothing new in its chat: it keeps its place in the list.
             if !matches!(body, EventBody::RunEnded { end: RunEnd::Asked, .. }) { changed = changed.max(at); }
@@ -128,12 +129,14 @@ impl Writer<'_> {
             }
             // A question that goes with its agent belongs to that end, and its tool.
             if !matches!(body, EventBody::AskGone { .. } | EventBody::ToolEnded { .. }) { before = line.status.state(); }
-            // Not when a message was only taken up: its turn is about to begin.
-            over |= matches!(&body, EventBody::TurnEnded { .. } | EventBody::RunEnded { .. }) || matches!(&body, EventBody::MessageMoved { state, .. } if !matches!(state, MessageState::Sent | MessageState::TakenUp));
+            // The turn that was to be stopped. Right here, because the next one may begin with the next event. Not when a message was only taken up: its turn
+            // is about to begin. And between two turns an end can be told again, while a message is on its way.
+            let ends = matches!(&body, EventBody::TurnEnded { .. } | EventBody::RunEnded { .. }) || matches!(&body, EventBody::MessageMoved { state, .. } if !matches!(state, MessageState::Sent | MessageState::TakenUp));
+            over |= ends && !line.status.works() || in_turn && !line.status.in_turn();
             saved.push(Event { pos: u(pos), chat, seq: u(seq), at, origin, body });
         }
-        self.run("UPDATE chats SET last_seq = ?, line = ?, changed = max(changed, ?), end_seq = max(end_seq, ?), seen_seq = max(seen_seq, ?), paused = CASE WHEN ? THEN 0 WHEN ? THEN min(paused, 2) ELSE paused END WHERE id = ?",
-            params![seq, serde_json::to_string(&line)?, n(changed), ended, seen, by_user, over && !line.status.works(), id])?;
+        self.run("UPDATE chats SET last_seq = ?1, line = ?2, changed = max(changed, ?3), end_seq = max(end_seq, ?4), seen_seq = max(seen_seq, ?5), paused = CASE WHEN ?6 THEN 0 WHEN ?7 THEN min(paused, 2) ELSE paused END, stop = CASE WHEN ?7 OR ?6 AND paused > 2 THEN NULL ELSE stop END WHERE id = ?8",
+            params![seq, serde_json::to_string(&line)?, n(changed), ended, seen, by_user, over, id])?;
         // Together with that, so that nothing the user should know of is ever hidden with its project.
         if goes_on && line.status.state() != ChatState::Closed || line.status.state().is_open() { self.run("UPDATE projects SET removed = 0 WHERE id = ? AND removed", [project.as_bytes()])?; }
         Ok(saved)

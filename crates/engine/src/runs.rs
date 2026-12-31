@@ -5,7 +5,7 @@
 //! - What came from a record is saved by position. `saved`: everything up to there is in the history. `shown`: whoever watches was told
 //!   everything up to there. Records without an event are not worth a write to the disk, so `shown` can be ahead.
 
-use crate::{heart::{Heart, Msg, now}, link::{self, Says, Start}};
+use crate::{heart::{Heart, Msg, now}, link::{self, Says, Start}, pause::GO_ON};
 use loaf_agent_acp::Acp;
 use loaf_agent_claude::Claude;
 use loaf_core::{Millis, command::*, event::*, ids::*, keeper::*, plugin::*, status::Status};
@@ -40,6 +40,13 @@ fn allows_only_here(line: &str, now: Permissions) -> (bool, bool) {
     let v: Value = serde_json::from_str(line).unwrap_or_default();
     let (mode, rules): (Vec<_>, Vec<_>) = v["response"]["response"]["updatedPermissions"].as_array().into_iter().flatten().partition(|p| p["type"] == "setMode");
     (rules.iter().any(|p| !matches!(p["destination"].as_str(), Some("userSettings" | "projectSettings" | "localSettings"))), mode.iter().any(|p| !(now == Permissions::EditsOk && p["mode"] == "acceptEdits")))
+}
+/// The stop that Claude says no to with this line.
+fn refused_stop(line: &str) -> Option<CommandId> {
+    if !line.contains("\"stop:") { return None; }
+    let v: Value = serde_json::from_str(line).ok()?;
+    if v["type"] != "control_response" || v["response"]["subtype"] != "error" { return None; }
+    v["response"]["request_id"].as_str()?.strip_prefix("stop:")?.parse().ok()
 }
 /// How long an agent gets to end by itself.
 const END_WITHIN_MS: u64 = 5000;
@@ -145,10 +152,8 @@ pub(crate) struct Run {
     /// Something changed that may let a line go out.
     pub stir: bool,
     timer: bool,
-    /// A stop is in the log, and its turn hasn't ended yet.
-    stop_given: bool,
-    /// A pause may want its turn stopped. Looked at when the whole log is read and saved: a question that came first stays.
-    for_pause: bool,
+    /// Stops the agent said no to, so their turn goes on.
+    pub refused: Vec<CommandId>,
 }
 
 /// What to do after something the keeper said.
@@ -169,14 +174,14 @@ impl Run {
         let start = Start { program, spec: KeeperSpec { run: spec.run, chat, launch: plugin.launch(), log, pipe }, file, fresh: saved == 0 };
         Self {
             chat, agent, talk, spec, start, plugin, link: 0, to: None, goal: None, open: false, lost: 0, at: 0, saved, shown: saved, ready: Readiness::No, was_ready: false, history_has: (HashSet::new(), false), looked_back: false, given_up: false, undelivered: vec![], passed_on: HashSet::new(), not_back: HashSet::new(), on_way: HashSet::new(), taken: HashSet::new(),
-            again: None, orders: vec![], answering: vec![], answered: vec![], resuming: vec![], closing: vec![], deleting: vec![], restarting: vec![], unanswered: vec![], fewer_unanswered: false, unread: false, had: vec![], records: vec![], extra: vec![], order: vec![], unfinished: vec![], tools: HashSet::new(), undone: None, wakes: 0, planned: 0, looked_before: false, allowed_here: (false, false), for_good: HashSet::new(), permissions, pid: 0, began: 0, first_turn: None, first_tool: None, last: 0, resting: false, quitting: false, told_to_end: false, ended: false, abilities: None, stir: false, timer: false, stop_given: false, for_pause: false,
+            again: None, orders: vec![], answering: vec![], answered: vec![], resuming: vec![], closing: vec![], deleting: vec![], restarting: vec![], unanswered: vec![], fewer_unanswered: false, unread: false, had: vec![], records: vec![], extra: vec![], order: vec![], unfinished: vec![], tools: HashSet::new(), undone: None, wakes: 0, planned: 0, looked_before: false, allowed_here: (false, false), for_good: HashSet::new(), permissions, pid: 0, began: 0, first_turn: None, first_tool: None, last: 0, resting: false, quitting: false, told_to_end: false, ended: false, abilities: None, stir: false, timer: false, refused: vec![],
         }
     }
 
     /// The same run from the start of its log, because something of it couldn't be saved. `saved`: up to there it is.
     fn anew(self, saved: u64) -> Self {
         let new = Self::new(self.chat, (self.agent, self.talk), self.spec, self.start.spec.log, self.start.spec.pipe, self.start.program, saved);
-        Self { shown: self.shown.max(saved), undelivered: self.undelivered, orders: self.orders.into_iter().map(|(c, o, _)| (c, o, None)).collect(), closing: self.closing, deleting: self.deleting, restarting: self.restarting, had: self.had, answering: self.answering, answered: self.answered, resuming: self.resuming, unanswered: self.unanswered, fewer_unanswered: self.fewer_unanswered, given_up: self.given_up, resting: self.resting, quitting: self.quitting, told_to_end: self.told_to_end, for_pause: self.for_pause, ..new }
+        Self { shown: self.shown.max(saved), undelivered: self.undelivered, orders: self.orders.into_iter().map(|(c, o, _)| (c, o, None)).collect(), closing: self.closing, deleting: self.deleting, restarting: self.restarting, had: self.had, answering: self.answering, answered: self.answered, resuming: self.resuming, unanswered: self.unanswered, fewer_unanswered: self.fewer_unanswered, given_up: self.given_up, resting: self.resting, quitting: self.quitting, told_to_end: self.told_to_end, ..new }
     }
 
     /// Whether the agent is still started like this one was.
@@ -258,8 +263,6 @@ impl Run {
                 let new = if self.talk == Talk::Claude { allows_only_here(line, self.permissions) } else { (false, false) };
                 self.allowed_here = (self.allowed_here.0 || new.0, self.allowed_here.1 || new.1);
                 self.passed_on.insert(id.clone());
-                // So Claude's and ACP's plug-in name it.
-                if (id.0.starts_with("stop:") || id.0.starts_with("stop-")) && (self.undone == Some(true) || !self.on_way.is_empty() || !self.taken.is_empty()) { self.stop_given = true; }
                 self.arrived(id, true);
                 self.stir |= self.not_back.remove(id);
                 let answered = &mut self.answered;
@@ -270,6 +273,7 @@ impl Run {
                 let before = self.unanswered.len();
                 self.unanswered.retain(|(id, _)| !line.contains(&id.0));
                 self.fewer_unanswered |= self.unanswered.len() < before;
+                if self.talk == Talk::Claude { self.refused.extend(refused_stop(line)); }
             }
             _ => {}
         }
@@ -338,8 +342,6 @@ impl Run {
             EventBody::MessageMoved { message, state } => {
                 self.stir |= self.on_way.remove(message);
                 if *state == MessageState::TakenUp { self.taken.insert(*message); } else { self.stir |= self.taken.remove(message); }
-                // One that was to begin the turn, and doesn't.
-                if !matches!(state, MessageState::TakenUp | MessageState::Sent) { self.stop_given = false; }
             }
             EventBody::TurnEnded { end: TurnEnd::Failed { .. }, .. } if !self.was_ready && !self.ended && !self.given_up => { self.given_up = true; self.end(); }
             _ => {}
@@ -349,7 +351,7 @@ impl Run {
             EventBody::AskAnswered { ask, answer: Answer::Choice { id, .. } } if self.for_good.contains(&(ask.clone(), id.clone())) => self.allowed_here.0 = true,
             EventBody::TurnStarted => { self.first_turn.get_or_insert(at); self.undone = Some(true); }
             EventBody::SettingChanged { setting: Setting::Permissions(p) } => (self.permissions, self.allowed_here.1) = (*p, false),
-            EventBody::TurnEnded { end, need } => (self.undone, self.stop_given) = (Some(*end == TurnEnd::CutOff || matches!(need, Some(Need::Waiting(_)))), false),
+            EventBody::TurnEnded { end, need } => self.undone = Some(*end == TurnEnd::CutOff || matches!(need, Some(Need::Waiting(_)))),
             _ => {}
         }
         match e {
@@ -481,9 +483,10 @@ impl Run {
         matches!(setting, Setting::Folders(_)) || self.was_ready && matches!(self.plugin.compose(&ToAgent::Set { command, setting: setting.clone() }), Err(Refused::NotNow(_)))
     }
     pub fn order(&mut self, command: CommandId, what: ToAgent) { self.orders.push((command, what, None)); self.stir = true; }
-    /// Its turn is being stopped, by whomever.
-    pub fn stopping(&self) -> bool { self.stop_given || self.orders.iter().any(|o| matches!(o.1, ToAgent::Stop { .. })) }
-    pub fn look_for_pause(&mut self) { (self.for_pause, self.stir) = (true, true); }
+    /// This saved stop has still to go out: it isn't in the log, nobody has ordered it here, and there is something to stop.
+    fn owes(&self, stop: CommandId) -> bool {
+        !self.orders.iter().any(|o| matches!(o.1, ToAgent::Stop { command } if command == stop)) && self.plugin.compose(&ToAgent::Stop { command: stop }).is_ok_and(|l| !l.iter().any(|l| self.passed_on.contains(&l.id)))
+    }
     pub fn close(&mut self, command: CommandId) { self.end_once(); self.closing.push(command); }
     pub fn delete(&mut self, command: CommandId) { self.end_once(); self.deleting.push(command); }
     pub fn quit(&mut self) { self.end_once(); self.quitting = true; }
@@ -556,8 +559,6 @@ impl Heart {
             for r in runs.into_iter().filter(|r| !r.ended) {
                 let mut run = Run::new(c.id, (c.agent.clone(), talk), r.spec, r.log, r.pipe, self.keeper.clone(), r.read_pos);
                 run.unanswered = unanswered.remove(&run.spec.run.to_string()).unwrap_or_default();
-                // The engine may have died before the stop got there.
-                if c.paused { run.look_for_pause(); }
                 self.connect(run, Duration::ZERO);
             }
         }
@@ -735,15 +736,14 @@ impl Heart {
                 }
             }
 
-            // Only here is it known whether the agent asks something: with a stop that would be gone, unseen.
-            if std::mem::take(&mut run.for_pause) {
-                match self.store.chat(chat) {
-                    Ok(Some(c)) if c.to_stop && !c.line.asks.is_empty() => if let Err(e) = self.store.write(|w| w.keep_turn(chat)) { run.for_pause = true; return Err(e); },
-                    Ok(Some(c)) if c.to_stop && !run.stopping() => run.order(CommandId::new(), ToAgent::Stop { command: CommandId::new() }),
-                    Ok(_) => {}
-                    Err(e) => { run.for_pause = true; return Err(e); }
+            // One of a pause, or one the engine died with before it got there. Now that the whole log is read it is known whether it did, and whether the
+            // agent asks something: with a stop for a pause that would be gone, unseen.
+            if let Some(c) = self.store.chat(chat)? && let Some(stop) = c.stop && run.owes(stop) {
+                if !c.line.asks.is_empty() && (c.to_stop || self.store.messages(MessageState::Waiting)?.iter().any(|m| m.chat == chat && m.text == GO_ON)) {
+                    self.store.write(|w| w.keep_turn(chat, stop))?;
+                    continue;
                 }
-                continue;
+                run.order(stop, ToAgent::Stop { command: stop });
             }
 
             // One at a time, so that the second answer to a question finds the first one.
@@ -935,6 +935,28 @@ mod tests {
             if !told { r.hear(Says::Up(to)); }
             assert_eq!(keeper.try_recv().is_ok(), told);
         }
+    }
+
+    /// The turn goes on, so the next pause has to stop it again.
+    #[test]
+    fn a_stop_that_claude_refuses_is_known() {
+        let agent = Launch { program: "agent".into(), args: vec![], env: Default::default(), cwd: "C:/work".into() };
+        let spec = RunSpec { run: RunId::new(), agent, resume: None, new_session: SessionId("s".into()), folders: vec![], model: None, effort: None, permissions: Permissions::default(), note: None, home: "C:/home".into() };
+        let mut r = Run::new(ChatId::new(), ("a".into(), Talk::Claude), spec, "x.log".into(), "p".into(), Err("none".into()), 0);
+        let stops = [CommandId::new(), CommandId::new()];
+        let mut pos = 0;
+        let mut record = |r: &mut Run, what| { pos += 1; r.record(Record { pos, at: 1, what }); };
+        for stop in stops {
+            let line = r.plugin.compose(&ToAgent::Stop { command: stop }).unwrap().remove(0);
+            assert!(r.owes(stop));
+            record(&mut r, Said::Out { id: line.id, line: line.line });
+            assert!(!r.owes(stop), "it is in the log");
+        }
+        for (stop, subtype) in [(format!("stop:{}", stops[0]), "success"), (format!("set:{}", stops[0]), "error"), (format!("stop:{}", stops[1]), "error")] {
+            let line = serde_json::json!({ "type": "control_response", "response": { "subtype": subtype, "request_id": stop, "error": "made up" } }).to_string();
+            record(&mut r, Said::In { line, cut: false });
+        }
+        assert_eq!(r.refused, [stops[1]]);
     }
 
     /// Two edits asked at once, and both answered with "always all edits". Claude tells of its new way of working only once.
