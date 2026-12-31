@@ -390,3 +390,20 @@ fn after_a_click_on_send_the_keyboard_is_in_the_box() {
         assert!(h.query_all_by_value("More of it").next().is_some(), "at once {at_once}");
     }
 }
+
+/// While it says "Starting" no page is there yet, so the one that comes after it has just come up.
+#[test]
+fn the_box_for_a_new_chat_has_the_keyboard_after_the_start() {
+    let mut h = fresh(Known::default());
+    h.run_steps(3);
+    let mut known = scene::known(false);
+    known.chats = Arc::default();
+    let list = Arc::make_mut(&mut known.list);
+    list.your_turn.clear();
+    for g in &mut list.projects { g.chats.clear(); }
+    h.state_mut().known = known;
+    h.run_steps(3);
+    h.event(egui::Event::Text("Fix it".into()));
+    h.run_steps(2);
+    assert!(h.query_all_by_value("Fix it").next().is_some());
+}

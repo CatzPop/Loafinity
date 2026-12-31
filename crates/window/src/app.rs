@@ -231,7 +231,8 @@ impl App {
         }
         // egui forgets it when it isn't drawn.
         if std::mem::take(&mut self.was_hidden) && let Some(id) = self.keyboard { ctx.memory_mut(|m| m.request_focus(id)); }
-        self.was = Some(page);
+        // Before that it only says "Starting".
+        if known.told { self.was = Some(page); }
         egui::CentralPanel::default().frame(egui::Frame::new().fill(BACK)).show(ctx, |ui| {
             let all = ui.max_rect();
             if !known.told { return waiting(ui, &here, all); }

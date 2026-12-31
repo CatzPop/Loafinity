@@ -273,7 +273,9 @@ impl One {
         }.max(0.0);
         let (mut other, mut toggled) = (false, None);
         let out = ScrollArea::vertical().id_salt(("chat", line.id)).auto_shrink(false).vertical_scroll_offset(wanted).show_viewport(ui, |ui, seen| {
-            let (all, before) = (ui.max_rect(), self.total());
+            let before = self.total();
+            // A chat that doesn't fill its place stands just above the box, where the next words come.
+            let all = ui.max_rect().translate(vec2(0.0, (self.high - before).max(0.0)));
             let left = all.left() + (all.width() - width) / 2.0;
             let place = |y: f32| Rect::from_min_size(pos2(left, all.top() + y), vec2(width, 10_000.0));
             if open.more { ui.new_child(UiBuilder::new().max_rect(place(2.0))).label(side("Loading older messages")); }
