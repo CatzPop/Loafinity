@@ -38,7 +38,7 @@ fn a_newer_engine_takes_over_while_chats_run_in_old_keepers() {
         std::io::Write::write_all(&mut std::fs::File::options().append(true).open(&newer).unwrap(), b"newer").unwrap();
         w.env.clear();
         let mut before = w.replace_engine(&newer);
-        assert!(before.wait().unwrap().success(), "{}", w.log());
+        assert!(ended(&mut before).success(), "{}", w.log());
         wait_for("the new one answers", || w.loaf(&["list"])["kind"] == "chats");
         // Elsewhere it runs on without its file.
         assert_eq!(copies(&w).len(), if cfg!(windows) { 2 } else { 1 }, "the old keeper still runs");
@@ -126,7 +126,7 @@ fn an_engine_that_is_not_newer_leaves_the_running_one_alone() {
         w.env = vec![("LOAF_VERSION".into(), version.into())];
         let first = w.replace_engine(&program("loaf-keeper"));
         let mut second = w.put_engine(first);
-        assert!(second.wait().unwrap().success(), "{version}: {}", w.log());
+        assert!(ended(&mut second).success(), "{version}: {}", w.log());
         assert_eq!(w.line(&chat).state, ChatState::Working, "{version}");
     }
     w.go("go");
@@ -237,7 +237,7 @@ async fn an_engine_that_starts_while_all_chats_are_being_stopped_waits_for_that(
         assert!(before.try_wait().unwrap().is_none(), "newer: {newer}: it left its agent alone");
         ends(&mut k).await;
         assert_eq!(all.await.unwrap(), Ok(Reply::Ok));
-        assert!(before.wait().unwrap().success());
+        assert!(ended(&mut before).success());
         assert!(!w.line(&chat.to_string()).running, "newer: {newer}");
     }
 }
@@ -334,7 +334,7 @@ fn an_engine_with_another_history_leaves_an_older_one_alone() {
     w.env = vec![("LOAF_DATA".into(), other.path().to_str().unwrap().into())];
     let first = w.replace_engine(&program("loaf-keeper"));
     let mut second = w.put_engine(first);
-    assert_eq!(second.wait().unwrap().code(), Some(1));
+    assert_eq!(ended(&mut second).code(), Some(1));
     assert!(std::fs::read_to_string(other.path().join("engine.log")).unwrap().contains("another engine listens"));
     assert!(!w.log().contains("makes room") && w.loaf(&["list"])["kind"] == "chats");
 }
@@ -418,6 +418,6 @@ async fn an_engine_that_cannot_run_says_why_until_one_can() {
     // The next one doesn't have to wait for it.
     std::fs::write(w.db(), good).unwrap();
     let mut before = w.replace_engine(&program("loaf-keeper"));
-    assert_eq!(before.wait().unwrap().code(), Some(1));
+    assert_eq!(ended(&mut before).code(), Some(1));
     assert_eq!(w.loaf(&["list"])["kind"], "chats");
 }

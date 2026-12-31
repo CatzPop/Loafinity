@@ -558,65 +558,75 @@ fn create(line: &str, desktop: Option<&Desktop>) -> Proc {
 }
 
 /// A desktop of its own that nobody sees. What is started there stays there, with all it starts itself, so every window that comes up on it is ours.
-struct Desktop { name: String, handle: HDESK, end: std::sync::mpsc::Sender<()>, watch: std::thread::JoinHandle<Vec<String>> }
+struct Desktop { name: String, handle: HDESK, end: std::sync::mpsc::Sender<()>, shown: std::sync::mpsc::Receiver<Vec<String>>, step: Step }
+/// What the watching thread does just now, for whoever reads why it never ended.
+type Step = Arc<std::sync::Mutex<&'static str>>;
 impl Desktop {
     fn new() -> Self {
         let name = format!("loaf-test-{}", uuid::Uuid::new_v4());
         let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
         let handle = unsafe { CreateDesktopW(wide.as_ptr(), std::ptr::null(), std::ptr::null(), 0, GENERIC_ALL, std::ptr::null()) };
         assert!(!handle.is_null(), "{}", std::io::Error::last_os_error());
-        let ((end, ended), (ready, is_ready), d) = (std::sync::mpsc::channel(), std::sync::mpsc::channel(), handle as usize);
-        let watch = std::thread::spawn(move || watch(d as HDESK, &ready, &ended));
-        is_ready.recv_timeout(SOON).expect("nobody watches");
-        Self { name, handle, end, watch }
+        let ((end, ended), (ready, is_ready), (told, shown), d) = (std::sync::mpsc::channel(), std::sync::mpsc::channel(), std::sync::mpsc::channel(), handle as usize);
+        let step = Step::default();
+        let s = step.clone();
+        std::thread::spawn(move || told.send(watch(d as HDESK, &ready, &ended, &s)));
+        if let Err(e) = is_ready.recv_timeout(SOON) { panic!("nobody watches: {e}, at: {}", step.lock().unwrap()); }
+        Self { name, handle, end, shown, step }
     }
     /// The windows that came up until now.
     fn shown(self) -> Vec<String> {
         self.end.send(()).unwrap();
-        let shown = self.watch.join().unwrap();
+        let shown = self.shown.recv_timeout(SOON).unwrap_or_else(|e| panic!("the watching never ends: {e}, at: {}", self.step.lock().unwrap()));
         unsafe { CloseDesktop(self.handle) };
         shown
     }
 }
 
-thread_local! { static SHOWN: std::cell::RefCell<Vec<(usize, (u32, String))>> = const { std::cell::RefCell::new(vec![]) }; }
+thread_local! { static SHOWN: std::cell::RefCell<Vec<(i32, String)>> = const { std::cell::RefCell::new(vec![]) }; }
+/// Which part of a window an event is of. No window has a part with this number: with it we send an event ourselves.
+const OURS: i32 = 0x10af;
 
-/// The program it belongs to, and more for whoever reads why the test failed. Nothing is known of one that is gone already.
-fn about(w: HWND) -> (u32, String) {
+/// For whoever reads why the test failed. Nothing is known of one that is gone already.
+fn about(w: HWND) -> String {
     let (mut class, mut pid) = ([0; 100], 0);
     let n = unsafe { GetWindowThreadProcessId(w, &mut pid); GetClassNameW(w, class.as_mut_ptr(), 100) };
     let mut place = RECT { left: 0, top: 0, right: 0, bottom: 0 };
     unsafe { GetWindowRect(w, &mut place) };
-    let text = format!("{} of process {pid}, visible {}, {} x {}", String::from_utf16_lossy(&class[..n as usize]), unsafe { IsWindowVisible(w) } != 0, place.right - place.left, place.bottom - place.top);
-    (pid, text)
+    format!("{} of process {pid}, visible {}, {} x {}", String::from_utf16_lossy(&class[..n as usize]), unsafe { IsWindowVisible(w) } != 0, place.right - place.left, place.bottom - place.top)
 }
 
-/// Windows tells of every window in turn, also when it is gone again by then. One of our own at the beginning shows that it does, and one at the end that
+/// Windows tells of every window in turn, also when it is gone again by then. An event of our own at the beginning shows that it does, and one at the end that
 /// it has told of all before.
-fn watch(d: HDESK, ready: &std::sync::mpsc::Sender<()>, ended: &std::sync::mpsc::Receiver<()>) -> Vec<String> {
-    unsafe extern "system" fn came_up(_: HWINEVENTHOOK, _: u32, w: HWND, object: i32, _: i32, _: u32, _: u32) { if object == OBJID_WINDOW { SHOWN.with_borrow_mut(|s| s.push((w as usize, about(w)))); } }
+///
+/// Not with a window of our own: for that one Windows puts its sign for the language of the keyboard into this program, which looks like a window of the agent,
+/// and on a busy PC `DestroyWindow` then sometimes never came back. A test run hung on that for 90 minutes.
+fn watch(d: HDESK, ready: &std::sync::mpsc::Sender<()>, ended: &std::sync::mpsc::Receiver<()>, step: &Step) -> Vec<String> {
+    unsafe extern "system" fn came_up(_: HWINEVENTHOOK, _: u32, w: HWND, object: i32, part: i32, _: u32, _: u32) { if object == OBJID_WINDOW { SHOWN.with_borrow_mut(|s| s.push((part, about(w)))); } }
+    let at = |s| *step.lock().unwrap() = s;
     let listen = || unsafe { let mut m: MSG = std::mem::zeroed(); while PeekMessageW(&mut m, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 { DispatchMessageW(&m); } };
-    let own = || {
-        let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
-        let w = unsafe { CreateWindowExW(WS_EX_NOACTIVATE, class.as_ptr(), std::ptr::null(), WS_POPUP | WS_VISIBLE, 0, 0, 1, 1, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null()) };
-        assert!(!w.is_null(), "{}", std::io::Error::last_os_error());
-        unsafe { DestroyWindow(w) };
-        assert!(wait(|| { listen(); SHOWN.with_borrow(|s| s.iter().any(|s| s.0 == w as usize)) }), "Windows doesn't tell of a window");
-        w as usize
+    // All that was told before it.
+    let until_now = || {
+        at("waiting for word of our own event");
+        unsafe { NotifyWinEvent(EVENT_OBJECT_SHOW, GetDesktopWindow(), OBJID_WINDOW, OURS) };
+        assert!(wait(|| { listen(); SHOWN.with_borrow(|s| s.iter().any(|s| s.0 == OURS)) }), "Windows doesn't tell of an event");
+        SHOWN.take().into_iter().filter(|s| s.0 != OURS).map(|s| s.1).collect()
     };
     unsafe {
+        at("going to the desktop");
         assert!(SetThreadDesktop(d) != 0, "{}", std::io::Error::last_os_error());
+        at("beginning to listen");
         let hook = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, std::ptr::null_mut(), Some(came_up), 0, 0, WINEVENT_OUTOFCONTEXT);
         assert!(!hook.is_null());
-        own();
-        SHOWN.take();
+        let _: Vec<String> = until_now();
         ready.send(()).unwrap();
+        at("listening");
         // Also when the test has failed.
         while ended.recv_timeout(Duration::from_millis(5)) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) { listen(); }
-        let last = own();
+        let shown = until_now();
+        at("no longer listening");
         UnhookWinEvent(hook);
-        // Windows sometimes gives this program its sign for the language of the keyboard, because of our own windows here.
-        SHOWN.take().into_iter().filter(|s| s.0 != last).map(|s| s.1).filter(|s| s.0 != std::process::id()).map(|s| s.1).collect()
+        shown
     }
 }
 

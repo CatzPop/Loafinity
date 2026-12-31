@@ -15,6 +15,15 @@ fn engine(data: &Path, pipe: &str) -> Engine {
     std::os::windows::process::CommandExt::creation_flags(&mut p, 0x0800_0000); // no window
     Engine(p.spawn().unwrap())
 }
+/// It ends by itself, and without an error.
+async fn ends(mut e: Engine) {
+    let by = std::time::Instant::now() + SOON;
+    loop {
+        if let Some(how) = e.0.try_wait().unwrap() { return assert!(how.success(), "{how}"); }
+        assert!(std::time::Instant::now() < by, "the engine never ends");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
 async fn hello(pipe: &str) -> (loaf_pipe::Reader, loaf_pipe::Writer) {
     let (mut r, mut w) = loaf_pipe::connect(pipe, SOON).await.unwrap();
     w.send(&ToEngine::Hello { protocol: PROTOCOL, screen: "test".into(), have_pos: None, watch: vec![] }).await.unwrap();
@@ -30,8 +39,7 @@ async fn greets_answers_and_quits() {
     let mut first = engine(dir.path(), &pipe);
     let (mut r, mut w) = hello(&pipe).await;
     // One engine at a time: the second ends by itself, and the first goes on. That is no error.
-    let mut second = engine(dir.path(), &pipe);
-    assert!(tokio::task::spawn_blocking(move || second.0.wait().unwrap()).await.unwrap().success());
+    ends(engine(dir.path(), &pipe)).await;
     let mut ask = async |command| { let id = CommandId::new(); w.send(&ToEngine::Do { id, command }).await.unwrap(); loop { match next(&mut r).await { FromEngine::Answer { id: of, result } if of == id => return result, FromEngine::Agent { .. } => {} m => panic!("{m:?}") } } };
     assert_eq!(ask(Command::List).await, Ok(Reply::Chats { chats: vec![] }));
     assert!(matches!(ask(Command::Stop { chat: ChatId::new() }).await, Err(Problem::NotThere { .. })));
@@ -44,5 +52,5 @@ async fn greets_answers_and_quits() {
     // Whether Claude and Grok are on this PC may be told first.
     let answer = loop { match next(&mut r).await { FromEngine::Agent { .. } => {} m => break m } };
     assert!(matches!(answer, FromEngine::Answer { result: Ok(Reply::Ok), .. }));
-    assert!(tokio::task::spawn_blocking(move || first.0.wait().unwrap()).await.unwrap().success());
+    ends(first).await;
 }

@@ -133,7 +133,7 @@ async fn the_same_command_twice_does_it_once() {
         let id = loaf_core::ids::CommandId::new();
         for _ in 0..2 { to.send(&ToEngine::Do { id, command: command.clone() }).await.unwrap(); }
         let mut answers = vec![];
-        while answers.len() < 2 { if let FromEngine::Answer { id: of, result } = r.next().await.unwrap().unwrap() { assert_eq!(of, id); answers.push(result.unwrap()); } }
+        while answers.len() < 2 { if let FromEngine::Answer { id: of, result } = tokio::time::timeout(SOON, r.next()).await.expect("no answer").unwrap().unwrap() { assert_eq!(of, id); answers.push(result.unwrap()); } }
         assert_eq!(answers[0], answers[1]);
         if matches!(command, Command::Send { .. }) { w.at_rest(&chat.to_string()); }
     }

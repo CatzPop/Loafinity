@@ -140,7 +140,10 @@ fn loaf_finds_the_engine_without_being_told_where() {
     let user = format!("Zoë O'Till-{}", std::process::id());
     let run = |p: std::path::PathBuf| { let mut p = Program::new(p); p.env("USERNAME", &user).env_remove("LOAF_PIPE").stdin(Stdio::null()).stderr(Stdio::null()); system::hide(&mut p); p };
     let mut engine = run(env!("CARGO_BIN_EXE_loaf-engine").into()).env("LOAF_DATA", dir.path()).env("LOAF_KEEPER", program("loaf-keeper")).stdout(Stdio::null()).spawn().unwrap();
-    let out = run(program("loaf")).args(["--json", "--wait", "120", "list"]).output().unwrap();
+    let mut out = run(program("loaf")).args(["--json", "--wait", "120", "list"]).stdout(Stdio::piped()).spawn().unwrap();
+    // It prints one line, so nobody has to read it meanwhile.
+    ended(&mut out);
+    let out = out.wait_with_output().unwrap();
     engine.kill().unwrap();
     engine.wait().unwrap();
     let log = std::fs::read_to_string(dir.path().join("engine.log")).unwrap_or_else(|e| format!("no log: {e}"));
