@@ -17,12 +17,16 @@ fn all(command: &str) -> Vec<(i32, i32)> {
     String::from_utf8_lossy(&out.stdout).lines().filter(|l| l.contains(command)).filter_map(|l| { let mut w = l.split_whitespace(); Some((w.next()?.parse().ok()?, w.next()?.parse().ok()?, w.next()?)) }).filter(|p| !p.2.starts_with('Z')).map(|p| (p.0, p.1)).collect()
 }
 
-/// Whoever has this in its command, until it is gone. `false`: nobody has. Not its child: beside a keeper is its watcher, which looks the same and ends
-/// the agent.
-pub fn end(_: &str, command: &str) -> bool {
+/// Number and parent of whoever has this in its command. Not its child: beside a keeper is its watcher, which looks the same and ends the agent.
+pub fn first(command: &str) -> Option<(i32, i32)> {
     let there = all(command);
-    let Some((pid, _)) = there.iter().find(|(_, parent)| !there.iter().any(|(pid, _)| pid == parent)) else { return false };
-    let ended = unsafe { libc::kill(*pid, libc::SIGKILL) } == 0;
+    there.iter().find(|(_, parent)| !there.iter().any(|(pid, _)| pid == parent)).copied()
+}
+
+/// Whoever has this in its command, until it is gone. `false`: nobody has.
+pub fn end(_: &str, command: &str) -> bool {
+    let Some((pid, _)) = first(command) else { return false };
+    let ended = unsafe { libc::kill(pid, libc::SIGKILL) } == 0;
     let began = Instant::now();
     while !all(command).is_empty() && began.elapsed() < Duration::from_secs(5) { std::thread::sleep(Duration::from_millis(20)); }
     ended

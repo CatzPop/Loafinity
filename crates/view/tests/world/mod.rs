@@ -62,6 +62,8 @@ impl World {
         if let Some(mut e) = self.started.lock().unwrap().pop() { let there = e.try_wait().unwrap().is_none(); e.kill().ok(); e.wait().unwrap(); return there; }
         system::end(&self.pipe, self.engine.to_str().unwrap())
     }
+    #[cfg(target_os = "linux")]
+    pub fn engine_pid(&self) -> i32 { system::first(self.engine.to_str().unwrap()).expect("no engine runs").0 }
     /// For a script with `wait_for`.
     pub fn go(&self, file: &str) { std::fs::write(self.dir.path().join("agent").join(file), "").unwrap(); }
     /// How often the agent began with a message of this text.

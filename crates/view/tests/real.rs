@@ -138,6 +138,43 @@ fn starts_the_engine_again_when_it_is_gone() {
     eye.check(true);
 }
 
+/// The window can be started by a systemd service, as with a login. A PC without systemd, as in a container, has none; on GitHub it must be there.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_engine_goes_on_when_the_service_that_started_it_ends() {
+    use std::{env, process::{Command, Stdio}};
+    const ME: &str = "the_engine_goes_on_when_the_service_that_started_it_ends";
+    fn systemctl(args: &[&str]) -> bool { Command::new("systemctl").arg("--user").args(args).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success()) }
+    struct Service(String);
+    impl Drop for Service { fn drop(&mut self) { systemctl(&["stop", &self.0]); } }
+    // This same test plays the window in there.
+    if let (Ok(pipe), Some(program)) = (env::var("LOAF_TEST_WINDOW"), env::var_os("LOAF_TEST_ENGINE")) {
+        let _eye = Eye::new(&pipe, Some(Engine { program: program.into(), env: vec![] }));
+        return std::thread::sleep(Duration::from_secs(600));
+    }
+    if !systemctl(&["show-environment"]) { assert!(env::var_os("CI").is_none(), "no systemd for this user"); eprintln!("not tested: no systemd for this user"); return; }
+
+    let w = World::new(Talk::Claude, &json!({ "turns": [{ "when": "stay", "do": [{ "half_text": "begun " }, { "wait_for": "go" }, { "text": "ended" }] }] }));
+    let (service, engine) = (Service(format!("{}.service", w.pipe)), w.engine());
+    let vars = engine.env.into_iter().chain([("LOAF_TEST_WINDOW".into(), w.pipe.clone().into()), ("LOAF_TEST_ENGINE".into(), engine.program.into())]);
+    let vars = vars.map(|(n, v)| format!("--setenv={}={}", n.to_str().unwrap(), v.to_str().unwrap()));
+    assert!(Command::new("systemd-run").args(["--user", "--quiet", "--collect", "--unit", &service.0]).args(vars).arg(env::current_exe().unwrap()).args(["--exact", ME, "--nocapture"]).status().unwrap().success());
+    let eye = Eye::new(&w.pipe, None);
+    let chat = start(&w, &eye, "stay");
+    eye.until("begun", |k| shows(k, chat, "begun"));
+    // It is taken out while it works already.
+    let place = || std::fs::read_to_string(format!("/proc/{}/cgroup", w.engine_pid())).unwrap();
+    let began = std::time::Instant::now();
+    while place().contains(&service.0) { assert!(began.elapsed() < Duration::from_secs(30), "it stays in the service: {}", place()); std::thread::sleep(Duration::from_millis(20)); }
+    let (pid, before) = (w.engine_pid(), eye.pictures().len());
+    assert!(place().contains(&format!("/loaf-engine-{pid}-")), "{}", place());
+    assert!(systemctl(&["stop", &service.0]) && !systemctl(&["is-active", &service.0]));
+    w.go("go");
+    let k = eye.until("the end", |k| eye.done(k, chat));
+    assert_eq!((shown(&k.open[&chat]).as_str(), w.engine_pid()), ("begun ended", pid));
+    assert!(eye.pictures()[before..].iter().all(|k| matches!(k.link, Link::On { .. })), "the connection was lost");
+}
+
 #[test]
 fn chats_that_are_left_and_shown_again() {
     let w = World::new(Talk::Claude, &json!({ "every_ms": 3, "turns": [{ "when": "count", "do": [{ "count": { "to": 1500, "per_block": 50 } }] }] }));
