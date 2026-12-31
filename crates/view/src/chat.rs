@@ -12,6 +12,8 @@ pub struct Writing {
     /// All there is of it until now.
     pub live: Live,
     since: Since,
+    /// Its turn is over, and whether this tool runs or was only being given what to do is told by events that aren't here yet.
+    unclear: bool,
 }
 
 /// Whether the connection was lost since, and how much of it came again.
@@ -46,6 +48,8 @@ pub struct OpenChat {
     /// Tools that run.
     tools: BTreeSet<ToolId>,
     turn_began: bool,
+    /// The start of the agent that runs is among the events, so all its tools are known.
+    run_began: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,16 +78,18 @@ impl OpenChat {
     pub(crate) fn add_older(&mut self, older: Vec<Event>, more: bool) -> bool {
         if older.last().is_some_and(|e| e.seq + 1 != self.first()) { return false; }
         self.more = more;
-        if older.is_empty() { return true; }
-        Arc::make_mut(&mut self.events).splice(0..0, older.into_iter().map(Arc::new));
-        let writing = std::mem::take(&mut self.writing);
-        self.fold_all();
-        self.writing = writing;
+        if !older.is_empty() {
+            Arc::make_mut(&mut self.events).splice(0..0, older.into_iter().map(Arc::new));
+            let writing = std::mem::take(&mut self.writing);
+            self.fold_all();
+            self.writing = writing;
+        }
+        self.drop_cut_tools();
         true
     }
 
     fn fold_all(&mut self) {
-        (self.messages, self.added, self.tools, self.turn_began) = Default::default();
+        (self.messages, self.added, self.tools, self.turn_began, self.run_began) = Default::default();
         for e in self.events.clone().iter() { self.fold(&e.body); }
     }
 
@@ -100,10 +106,24 @@ impl OpenChat {
                 if matches!(e, E::ToolStarted { .. }) { self.tools.insert(of.clone()); } else { self.tools.remove(of); }
             }
             E::TurnStarted => self.turn_began = true,
-            E::TurnEnded { .. } => { let tools = &self.tools; w.retain(|w| matches!(&w.live, Live::Tool { tool, .. } if tools.contains(tool))); }
-            E::RunEnded { .. } => { w.clear(); self.tools.clear(); }
+            E::TurnEnded { .. } => {
+                w.retain(|w| matches!(w.live, Live::Tool { .. }));
+                for w in w { w.unclear = true; }
+                self.drop_cut_tools();
+            }
+            E::RunStarted { .. } => self.run_began = true,
+            E::RunEnded { .. } => { w.clear(); self.tools.clear(); self.run_began = true; }
             _ => {}
         }
+    }
+
+    /// Of the tools whose turn is over: those that run stay, and those that were only being given what to do go, as soon as it is known which is which.
+    fn drop_cut_tools(&mut self) {
+        let (tools, all_known) = (&self.tools, self.run_began || !self.more);
+        self.writing.retain_mut(|w| {
+            if matches!(&w.live, Live::Tool { tool, .. } if tools.contains(tool)) { w.unclear = false; }
+            !w.unclear || !all_known
+        });
     }
 
     pub(crate) fn write(&mut self, live: Live) {
@@ -112,7 +132,7 @@ impl OpenChat {
             (Live::Tool { tool: a, .. }, Live::Tool { tool: b, .. }) => a == b,
             _ => false,
         };
-        let Some(w) = self.writing.iter_mut().find(same) else { return self.writing.push(Writing { live, since: Since::Whole }) };
+        let Some(w) = self.writing.iter_mut().find(same) else { return self.writing.push(Writing { live, since: Since::Whole, unclear: false }) };
         let again = match std::mem::take(&mut w.since) { Since::Whole => None, Since::Lost => Some(piece_of(&live).to_owned()), Since::Behind(came) => Some(came + piece_of(&live)) };
         if let Some(again) = again {
             let had = piece_of(&w.live);
@@ -132,12 +152,12 @@ impl OpenChat {
     /// Another connection: what is being written stays on the screen until it comes again.
     pub(crate) fn writing_is_old(&mut self) { for w in &mut self.writing { w.since = Since::Lost; } }
 
-    /// Whether something is missing that the user needs to see: the whole last turn, the text of a message that waits or is unclear, and what makes the
-    /// chat "your turn".
+    /// Whether something is missing that the user needs to see: the whole last turn, the text of a message that waits or is unclear, what makes the
+    /// chat "your turn", and whether a tool still runs.
     pub(crate) fn needs_older(&self, line: Option<&ChatLine>) -> bool {
         let open = |s: &MessageState| matches!(s, MessageState::Waiting | MessageState::Unclear);
         let unexplained = line.is_some_and(|l| l.state == ChatState::YourTurn && l.asks.is_empty() && !matches!(l.need, Some(Need::Reply(_) | Need::Decision(_)))) && !self.messages.values().any(|s| *s == MessageState::Unclear);
-        self.ready && self.more && (!self.turn_began || unexplained || self.messages.iter().any(|(m, s)| open(s) && !self.added.contains(m)))
+        self.ready && self.more && (!self.turn_began || unexplained || self.writing.iter().any(|w| w.unclear) || self.messages.iter().any(|(m, s)| open(s) && !self.added.contains(m)))
     }
 }
 
@@ -173,6 +193,41 @@ mod tests {
         assert_eq!(written(&c), [text("b", "x")]);
         c.add(event(2, EventBody::TurnEnded { end: TurnEnd::Finished, need: None }));
         assert!(c.writing.is_empty());
+    }
+
+    #[test]
+    fn a_tool_from_before_what_is_here_keeps_what_it_prints() {
+        let tool = |tool: &str, piece: &str| Live::Tool { tool: tool.into(), piece: piece.into() };
+        let started = |tool: &str| EventBody::ToolStarted { tool: tool.into(), name: "Bash".into(), what: ToolKind::Command, title: "t".into(), input: Default::default() };
+        let ended = |end| EventBody::TurnEnded { end, need: None };
+        let mut c = OpenChat::default();
+        c.begin(vec![event(50, EventBody::TurnStarted)], true);
+        // One prints since long ago, the other is only being given what to do.
+        for l in [tool("old", "one "), tool("cut", "{\"co"), text("a", "x")] { c.write(l); }
+        assert!(!c.needs_older(None), "nothing is unclear before the turn ends");
+        c.add(event(51, ended(TurnEnd::Stopped)));
+        assert_eq!(written(&c), [tool("old", "one "), tool("cut", "{\"co")], "it isn't known yet which is which");
+        assert!(c.needs_older(None));
+        c.add_older((40..50).map(|n| event(n, ended(TurnEnd::Finished))).collect(), true);
+        assert!(c.needs_older(None) && c.writing.len() == 2, "still not");
+        c.write(tool("old", "two "));
+        c.add_older(vec![event(38, EventBody::RunStarted { run: RunId::new(), resumed: false }), event(39, started("old"))], true);
+        assert_eq!(written(&c), [tool("old", "one two ")]);
+        assert!(!c.needs_older(None));
+        // From now on all tools of this run are known.
+        c.add(event(52, EventBody::TurnStarted));
+        c.write(tool("cut again", "{"));
+        c.add(event(53, ended(TurnEnd::Stopped)));
+        c.write(tool("old", "three"));
+        assert_eq!(written(&c), [tool("old", "one two three")]);
+        assert!(!c.needs_older(None));
+        // Also when there is nothing older at all.
+        c.begin(vec![event(5, EventBody::TurnStarted)], true);
+        c.write(tool("cut", "{"));
+        c.add(event(6, ended(TurnEnd::CutOff)));
+        assert_eq!(c.writing.len(), 1);
+        c.add_older(vec![], false);
+        assert!(c.writing.is_empty() && !c.needs_older(None));
     }
 
     #[test]

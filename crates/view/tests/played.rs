@@ -190,6 +190,35 @@ async fn quitting_without_an_engine_and_finishing() {
     assert!(e.state().done.contains(&setting(7)));
 }
 
+/// It began long before the events that are here, so only older ones tell that it runs and isn't just being given what to do.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tool_in_the_background_keeps_what_it_printed() {
+    let e = Engine::start();
+    let chat = e.chat(FOLDER);
+    let piece = |tool: &str, piece: &str| Live::Tool { tool: tool.into(), piece: piece.into() };
+    let ended = |end| EventBody::TurnEnded { end, need: None };
+    {
+        let mut s = e.state();
+        for n in 0..100 { s.add(chat, text(n)); }
+        s.add(chat, EventBody::RunStarted { run: RunId::new(), resumed: false });
+        s.add(chat, EventBody::ToolStarted { tool: "old".into(), name: "Bash".into(), what: ToolKind::Command, title: "t".into(), input: json!({}) });
+        for n in 100..800 { s.add(chat, text(n)); }
+        s.add(chat, ended(TurnEnd::Finished));
+        s.add(chat, EventBody::TurnStarted);
+    }
+    let eye = Eye::new(&e.pipe, None);
+    eye.show(&[chat]);
+    e.until("watched", |s| Engine::watched(s, chat)).await;
+    for l in [piece("old", "one "), piece("cut", "{")] { e.state().live(chat, l); }
+    eye.until("both are there", |k| k.open[&chat].writing.len() == 2);
+    e.state().add(chat, ended(TurnEnd::Stopped));
+    e.state().live(chat, piece("old", "two"));
+    let k = eye.until("it is known what they are", |k| k.open[&chat].writing.len() == 1);
+    assert_eq!(k.open[&chat].writing[0].live, piece("old", "one two"));
+    assert!(k.open[&chat].more, "no more is read than has to be");
+    eye.check(true);
+}
+
 /// Without a connection it isn't known yet whether an engine runs, so it must not be said that it has quit.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_engine_is_told_to_quit_also_while_the_connection_is_made() {
