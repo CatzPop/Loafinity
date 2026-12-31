@@ -80,7 +80,7 @@ fn dashes(rect: Rect, corner: f32) -> Vec<Shape> {
     let mut path = Vec::new();
     egui::epaint::tessellator::path::rounded_rectangle(&mut path, rect, CornerRadius::same(corner as u8).into());
     path.extend(path.first().copied());
-    Shape::dashed_line(&path, thin(EDGE), 2.0, 1.0)
+    Shape::dashed_line(&path, thin(EDGE), 3.0, 2.0)
 }
 
 /// Steps the agent took, folded into one grey line. A click opens or closes them.
