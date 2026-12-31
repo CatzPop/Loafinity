@@ -27,6 +27,9 @@ struct Cli {
     /// Pixels for each point: 2 for a sharp screen
     #[arg(long, default_value_t = Shot::default().scale, requires = "shot")]
     scale: f32,
+    /// Started with the computer: stay in the tray, if there is one
+    #[arg(long, conflicts_with = "shot")]
+    at_login: bool,
 }
 
 fn main() -> ExitCode {
@@ -37,16 +40,17 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: Cli) -> Result<()> {
-    let Some(file) = cli.shot else { return window() };
+    let Some(file) = cli.shot else { return window(cli.at_login) };
     let (mut app, known) = scene::open(&cli.scene).context("there is no such scene")?;
     let ctx = egui::Context::default();
     loaf_look::apply(&ctx);
     shot::save(&Shot { width: cli.width, height: cli.height, scale: cli.scale, ..Shot::default() }, &ctx, &file, |ctx| app.frame(ctx, &known, scene::NOW))
 }
 
-fn window() -> Result<()> {
+fn window(at_login: bool) -> Result<()> {
     tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::try_from_env("LOAF_LOG").unwrap_or_else(|_| "warn".into())).with_writer(std::io::stderr).init();
-    let options = eframe::NativeOptions { viewport: egui::ViewportBuilder::default().with_title("Loafinity").with_app_id("loafinity").with_inner_size([1280.0, 800.0]).with_min_inner_size([640.0, 400.0]), ..Default::default() };
+    if !loaf_window::begin(at_login)? { return Ok(()); }
+    let options = eframe::NativeOptions { viewport: egui::ViewportBuilder::default().with_title("Loafinity").with_app_id("loafinity").with_inner_size([1280.0, 800.0]).with_min_inner_size([640.0, 400.0]).with_active(!at_login), ..Default::default() };
     eframe::run_native("Loafinity", options, Box::new(|c| {
         let ctx = c.egui_ctx.clone();
         loaf_look::apply(&ctx);

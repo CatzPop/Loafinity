@@ -21,18 +21,11 @@ mod system;
 
 pub use app::{App, SCREEN};
 pub use here::{Engine, Go, Here, Page, Tab, mark, word};
+pub use system::begin;
 
 // For the screens to come. Without this cargo calls them unused; a line goes when its library is used, or turns out not to be needed.
-use auto_launch as _;
-use dirs as _;
-use jiff as _;
-#[cfg(target_os = "linux")]
-use ksni as _;
 use pulldown_cmark as _;
 use rfd as _;
-use rodio as _;
-#[cfg(any(windows, target_os = "macos"))]
-use tray_icon as _;
 // Of the program.
 use tracing_subscriber as _;
 use eframe as _;
