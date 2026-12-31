@@ -148,11 +148,12 @@ impl Drop for World {
             }
         }
         if let Some(mut e) = self.engine.take() { e.kill().ok(); e.wait().ok(); }
-        // A keeper stays a few seconds after its agent, and its program lies in the folder.
+        // A keeper stays a few seconds after its agent, and its program lies in the folder. One that lets nobody in any more isn't found here, but ends soon.
         for log in std::fs::read_dir(self.runs()).into_iter().flatten().flatten().map(|f| f.path()).filter(|p| p.extension().is_some_and(|e| e == "log")) {
             if let Some(run) = log.file_stem().and_then(|s| s.to_str()) { system::end_keeper(run); }
         }
-        for _ in 0..100 { if std::fs::remove_dir_all(self.dir.path()).is_ok() { return; } std::thread::sleep(Duration::from_millis(20)); }
+        let by = Instant::now() + Duration::from_secs(20);
+        while std::fs::remove_dir_all(self.dir.path()).is_err() && Instant::now() < by { std::thread::sleep(Duration::from_millis(20)); }
     }
 }
 
@@ -217,9 +218,11 @@ pub fn said(mut p: Program, within: Duration) -> Option<String> {
     all_of(child, from, within)
 }
 fn all_of(mut child: Child, mut from: impl Read + Send + 'static, within: Duration) -> Option<String> {
-    let text = std::thread::spawn(move || { let mut text = String::new(); from.read_to_string(&mut text).map(|_| text) });
+    let (tx, text) = channel();
+    std::thread::spawn(move || { let mut text = String::new(); tx.send(from.read_to_string(&mut text).map(|_| text)).ok(); });
     ended_within(&mut child, within)?;
-    text.join().ok()?.ok()
+    // Longer than a moment only when something it started holds on to its output.
+    text.recv_timeout(SOON).ok()?.ok()
 }
 
 /// By force, and its agent with it.
