@@ -38,7 +38,8 @@ struct One {
     /// How high the part under the rows was, and what the rows are seen in.
     tail: f32,
     high: f32,
-    /// Left free above the first row. A chat that doesn't fill its place stands just above the box, where the next words come.
+    /// Left free above the first row. A chat that doesn't fill its place stands just above the box, where the next words come: what is opened in it
+    /// moves up what is above, as below it a question could go out of sight.
     space: f32,
     /// By the number of any step in it: folded steps that are open.
     unfolded: BTreeSet<u64>,
@@ -271,6 +272,8 @@ impl One {
         let width = (ui.available_width() - 2.0 * EDGES).clamp(0.0, COLUMN);
         if self.width != width { self.width = width; for r in &mut self.built.rows { r.high = None; } }
         self.high = ui.available_height();
+        self.space = 0.0;
+        self.space = (self.high - self.total()).max(0.0);
         if let Some(key) = self.opened && let n = self.row(key) && let Some(high) = self.built.rows.get(n).and_then(|r| r.high) {
             self.opened = None;
             // What was clicked stays where it is, unless what it opened wouldn't be seen.
@@ -280,14 +283,9 @@ impl One {
             }
         }
         let wanted = match self.at {
-            At::End => { self.space = 0.0; self.space = (self.high - self.total()).max(0.0); self.total() - self.high }
-            At::Row(key, down) => {
-                let y = self.top(self.row(key)) + down;
-                // What is free above is for who sees it: once out of sight it is gone.
-                let gone = self.space.min(y.max(0.0));
-                self.space -= gone;
-                y - gone
-            }
+            _ if self.space > 0.0 => 0.0,
+            At::End => self.total() - self.high,
+            At::Row(key, down) => self.top(self.row(key)) + down,
         }.max(0.0);
         let (mut other, mut toggled) = (false, None);
         let out = ScrollArea::vertical().id_salt(("chat", line.id)).auto_shrink(false).vertical_scroll_offset(wanted).show_viewport(ui, |ui, seen| {
@@ -321,10 +319,7 @@ impl One {
         let (offset, end) = (out.state.offset.y, self.total() - out.inner_rect.height());
         self.high = out.inner_rect.height();
         // After a click that opens something it is held by a row, also at the end.
-        if offset >= end - 1.0 && toggled.is_none() || self.at == At::End && offset >= wanted - 0.5 && toggled.is_none() {
-            other |= self.at != At::End && self.space > 0.0;
-            self.at = At::End;
-        }
+        if offset >= end - 1.0 && toggled.is_none() || self.at == At::End && offset >= wanted - 0.5 && toggled.is_none() { self.at = At::End; }
         // Held by the same row until the user scrolls: another one may still get its height.
         else if self.at == At::End || toggled.is_some() || (offset - wanted).abs() > 0.5 {
             let mut y = self.top(0);
@@ -851,18 +846,19 @@ mod tests {
             let (line, end) = (y(&h, "Ran 3 commands"), y(&h, "The end"));
             assert!(line > 200.0, "it all stands just above the box: {line}");
             click(&mut h, "Ran 3 commands");
-            assert!(has(&h, "Command 2") && (y(&h, "Ran 3 commands") - line).abs() < 1.0, "there is room: {line}, then {}", y(&h, "Ran 3 commands"));
+            let then = (y(&h, "Ran 3 commands"), y(&h, "The end"));
+            assert!(has(&h, "Command 2") && if long { (then.0 - line).abs() < 1.0 } else { then.0 > 0.0 && (then.1 - end).abs() < 1.0 }, "{line} and {end}, then {then:?}");
             click(&mut h, "Ran 3 commands");
             assert!((y(&h, "Ran 3 commands") - line).abs() < 1.0 && (y(&h, "The end") - end).abs() < 1.0, "folded again");
-            // To the end, and followed from there on. Nothing empty is above that could be scrolled to.
             click(&mut h, "Ran 3 commands");
             wheel(&mut h, -500.0);
             assert!((y(&h, "The end") - end).abs() < 1.0, "{end}, then {}", y(&h, "The end"));
-            if !long { let first = y(&h, "Do it"); wheel(&mut h, 500.0); assert!((y(&h, "Do it") - first).abs() < 1.0 || first < 0.0, "{first}, then {}", y(&h, "Do it")); wheel(&mut h, -500.0); }
             now(&mut h, events(1, [all(12), vec![EventBody::Text { block: "more".into(), text: "More of it".into() }]].concat()), false);
             assert!((530.0..580.0).contains(&y(&h, "More of it")), "{}", y(&h, "More of it"));
 
             let mut h = shown(know(events(1, all(0)), ChatState::Done, vec![]));
+            // Found by a search: a short chat stands where it stood, in that very frame.
+            if !long { let stood = y(&h, "The end"); h.state_mut().place = Some((id(), 1)); h.step(); assert!((y(&h, "The end") - stood).abs() < 1.0); h.run_steps(2); }
             click(&mut h, "Ran 3 commands");
             let last = h.get_all_by_label_contains("Command").map(|n| n.rect().bottom()).fold(0.0, f32::max);
             assert!(last < 600.0 && y(&h, "Ran 3 commands") > 0.0, "all of it is seen: {last}");
