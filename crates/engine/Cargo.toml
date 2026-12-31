@@ -49,6 +49,7 @@ path = "../fake-agent/src/main.rs"
 [dev-dependencies]
 clap.workspace = true
 loaf-fake-agent = { path = "../fake-agent" }
+loaf-view.workspace = true
 rusqlite.workspace = true
 tempfile.workspace = true
 

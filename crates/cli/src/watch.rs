@@ -1,8 +1,9 @@
 //! Follows one chat, and picks up where it left off after a lost connection.
 
-use crate::{client::Client, show::Printer};
+use crate::show::Printer;
 use anyhow::{Result, bail, ensure};
 use loaf_core::{command::*, event::*, ids::*, status::{ChatState, Status}};
+use loaf_view::Client;
 use std::{collections::HashSet, io::{self, Write}, time::Duration};
 
 pub struct Options { pub after: u64, /** Skip what is there already. */ pub only_new: bool, /** End when the chat comes to rest. */ pub until_rest: bool, pub json: bool }

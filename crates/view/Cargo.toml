@@ -11,18 +11,35 @@ workspace = true
 
 [dependencies]
 anyhow.workspace = true
-dirs.workspace = true
 loaf-core.workspace = true
 loaf-pipe.workspace = true
-serde.workspace = true
 serde_json.workspace = true
-thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
-uuid.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+# The real programs, for the tests. Names of their own, because the engine's tests build the same ones in the same folder.
+[[example]]
+name = "view-engine"
+path = "../engine/src/main.rs"
+
+[[example]]
+name = "view-keeper"
+path = "../keeper/src/main.rs"
+
+[[example]]
+name = "view-agent"
+path = "../fake-agent/src/main.rs"
+
 [dev-dependencies]
+loaf-engine.workspace = true
+loaf-fake-agent = { path = "../fake-agent" }
+loaf-keeper.workspace = true
+loaf-store.workspace = true
 tempfile.workspace = true
+tracing-subscriber.workspace = true

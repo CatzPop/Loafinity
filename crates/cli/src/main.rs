@@ -6,15 +6,14 @@
 //! Ends with 0 = done, 1 = the engine said no, 2 = a mistake in the command, 3 = no engine.
 
 mod check;
-mod client;
 mod find;
 mod show;
 mod watch;
 
 use anyhow::{Result, bail, ensure};
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use client::{Client, NoEngine};
 use loaf_core::{command::*, event::*, ids::*};
+use loaf_view::{Client, NoEngine, default_pipe};
 use serde_json::json;
 use std::{io::{self, Read, Write}, path::PathBuf, process::ExitCode, time::Duration};
 
@@ -350,7 +349,7 @@ fn main() -> ExitCode {
 
 async fn run(cli: Cli) -> Result<()> {
     let as_json = cli.json;
-    let mut c = Client::connect(cli.pipe.or_else(|| std::env::var("LOAF_PIPE").ok()).unwrap_or_else(client::default_pipe), cli.wait.map(|s| Duration::from_secs(s.into()))).await?;
+    let mut c = Client::connect(cli.pipe.or_else(|| std::env::var("LOAF_PIPE").ok()).unwrap_or_else(default_pipe), cli.wait.map(|s| Duration::from_secs(s.into())), concat!("loaf ", env!("CARGO_PKG_VERSION")), |what| eprintln!("loaf: {what}")).await?;
     let command = match cli.what {
         What::Watch { chat, after, new, until_rest } => {
             let chat = find::chat(&c.picture, &chat)?;

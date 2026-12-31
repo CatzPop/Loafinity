@@ -53,6 +53,7 @@ path = "../fake-agent/src/main.rs"
 [dev-dependencies]
 loaf-engine.workspace = true
 loaf-pipe.workspace = true
+loaf-view.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

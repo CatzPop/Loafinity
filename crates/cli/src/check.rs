@@ -2,9 +2,10 @@
 //!
 //! The words it sends are fixed, so what is allowed is known: only the one command it asked for gets a yes.
 
-use crate::{client::Client, find, show};
+use crate::{find, show};
 use anyhow::{Result, anyhow, bail, ensure};
 use loaf_core::{command::*, event::*, ids::*};
+use loaf_view::Client;
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, path::PathBuf, time::Duration};
 use tokio::time::{Instant, timeout_at};
