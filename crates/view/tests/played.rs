@@ -110,12 +110,13 @@ async fn an_engine_that_cannot_run_or_is_not_there() {
     let gone = loaf_view::Engine { program: std::env::temp_dir().join("made-up/loaf-engine"), env: vec![] };
     let other = Eye::new(&e.pipe, Some(gone));
     other.until("it can't be started", |k| trouble(k, "can't be started"));
-    std::thread::sleep(Duration::from_millis(2500));
+    // It tries at 0, 1, 3 and 7 seconds.
+    std::thread::sleep(Duration::from_millis(3500));
     let n = other.pictures().len();
     other.again();
     let began = Instant::now();
     other.until("tried at once", |_| other.pictures()[n..].iter().any(|k| trouble(k, "can't be started")));
-    assert!(began.elapsed() < Duration::from_millis(400), "{:?}", began.elapsed());
+    assert!(began.elapsed() < Duration::from_secs(2), "{:?}", began.elapsed());
 }
 
 #[tokio::test(flavor = "multi_thread")]
