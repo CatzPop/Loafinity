@@ -295,7 +295,7 @@ impl State {
         for w in &w.words { ui.painter().galley(at, w.clone(), TEXT); at.y += w.size().y; }
         let r = ui.interact(words, all.id.with("words"), Sense::hover());
         r.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, all_words(chat)));
-        r.on_hover_text(text(all_words(chat)));
+        r.on_hover_ui(|ui| { ui.label(text(all_words(chat))); });
 
         let mut ui = ui.new_child(UiBuilder::new().id_salt("button").max_rect(place));
         if let Does::Allow { ask, .. } = &w.does && (self.answered.iter().any(|a| a.0 == *ask) || here.known.answering(chat.id, ask).is_some_and(|(id, _)| on_its_way(here.known, id))) {
@@ -492,8 +492,11 @@ fn wants(ui: &Ui, c: &ChatLine) -> Wants {
     let once = options.iter().find(|o| o.what == ChoiceKind::AllowOnce);
     let (title, details) = (ask.title.trim(), ask.details.trim_end());
     let bare = details.trim().is_empty();
-    // The words above a command add nothing to it. All else is read with its title: a file alone doesn't say that it will be deleted.
-    let command = !bare && (title.starts_with("Run ") || details.contains(title.trim_matches('`')));
+    // Nothing says what is done with it: a file alone doesn't tell that it will be deleted.
+    let nameless = title.is_empty() || title == details.trim();
+    // An agent may write any title, so one is left out only when it surely says no more than the command below it.
+    let command = !bare && (title == "Run a command" || ticked(title) == Some(details.trim()));
+    if !bare && nameless || title.len() + details.len() > LONG { return one(if title.is_empty() { details.trim_start() } else { title }, "Open"); }
     let all = format!("{}\n{details}", if command { "" } else { title });
     let whole = all.trim_matches('\n');
     // Hidden signs and what an agent gives as JSON are read in the chat.
@@ -506,6 +509,11 @@ fn wants(ui: &Ui, c: &ChatLine) -> Wants {
     one(&ask.title, "Open")
 }
 
+/// The command in a title such as "Run `npm test`", when there is nothing else in it.
+fn ticked(title: &str) -> Option<&str> {
+    ["Run ", "Execute "].into_iter().find_map(|w| title.strip_prefix(w)).unwrap_or(title).strip_prefix('`')?.strip_suffix('`').filter(|c| !c.contains('`'))
+}
+
 const UNCLEAR: &str = "A message may not have arrived";
 
 fn question(c: &ChatLine) -> &str {
@@ -514,16 +522,22 @@ fn question(c: &ChatLine) -> &str {
 
 /// What a chat wants, whole but for something endless.
 fn all_words(c: &ChatLine) -> String {
-    let all = match (c.asks.first(), &c.need) {
-        (Some(a), _) if !a.details.trim().is_empty() => format!("{}\n{}", question(c), a.details.trim_end()),
-        (None, Some(Need::Reply(t) | Need::Decision(t))) => t.clone(),
-        _ => question(c).to_owned(),
+    let (first, then) = match (c.asks.first(), &c.need) {
+        (Some(a), _) => (question(c), a.details.trim_end()),
+        (None, Some(Need::Reply(t) | Need::Decision(t))) => (t.as_str(), ""),
+        _ => (question(c), ""),
     };
-    let all = clean(&all);
-    let mut lines: Vec<&str> = all.lines().take(20).collect();
-    if all.lines().count() > lines.len() { lines.push("…"); }
-    let some = lines.join("\n");
-    match some.char_indices().nth(1500) { Some((n, _)) => format!("{}…", &some[..n]), None => some }
+    // Cut before anything else is done with it: a question can hold a whole file.
+    let mut lines = first.lines().chain(then.lines());
+    let mut some = String::new();
+    for l in lines.by_ref().take(20) {
+        if !some.is_empty() { some.push('\n'); }
+        let room = 1500_usize.saturating_sub(some.chars().count());
+        if let Some((n, _)) = l.char_indices().nth(room) { some += &l[..n]; return clean(&some) + "…"; }
+        some += l;
+    }
+    if lines.next().is_some() { some += "\n…"; }
+    clean(&some)
 }
 
 fn on_its_way(known: &Known, id: CommandId) -> bool { known.asked.get(&id).is_some_and(|a| matches!(a.how, How::OnItsWay | How::Saved(_))) }
@@ -651,7 +665,7 @@ mod tests {
         let picture = loaf_core::command::Picture { projects, chats, agents: old.agents.to_vec(), ..Default::default() };
         Known { git: old.git.clone(), open: old.open.clone(), ..Known::made_up(picture, []) }
     }
-    fn asks(c: &mut ChatLine, id: &str, details: &str) { c.state = ChatState::YourTurn; let mut a = scene::known(false).chats[&chat(0)].asks[0].clone(); (a.id, a.details) = (id.into(), details.into()); c.asks = vec![a]; }
+    fn asks(c: &mut ChatLine, id: &str, details: &str) { c.state = ChatState::YourTurn; let mut a = scene::known(false).chats[&chat(0)].asks[0].clone(); (a.id, a.title, a.details) = (id.into(), "Run a command".into(), details.into()); c.asks = vec![a]; }
 
     #[test]
     fn allow_answers_from_the_list_and_a_double_click_answers_nothing_else() {
@@ -685,6 +699,11 @@ mod tests {
         // A file alone doesn't say what is done with it.
         let h = window(with(|n, c| if n == 0 { asks(c, "a", "src/main.rs"); c.asks[0].title = "Delete a file".into(); }), true);
         assert_eq!((find(&h, "Allow").is_some(), wants_high(&h)), (true, 2 * 21), "with its title");
+        // An agent writes any title, so it is left out only when it says no more than the command.
+        let says = |title: &str, details: &str| { let h = window(with(|n, c| match n { 0 => { asks(c, "a", details); c.asks[0].title = title.into(); } 1 => c.state = ChatState::Done, _ => {} }), true); find(&h, "Allow").map(|_| at(&h, details).height().round() as i32 / 21) };
+        assert_eq!([says("Run a command", "npm test"), says("Run `npm test`", "npm test"), says("`npm test`", "npm test")], [Some(1); 3]);
+        assert_eq!([says("Run it on the server", "npm test"), says("delete", "shop/delete-me.txt"), says("Delete `a.txt`", "a.txt")], [Some(2); 3]);
+        assert_eq!([says("", "src/main.rs"), says("src/main.rs", "src/main.rs")], [None; 2], "nobody says what is done with it");
         // An agent that has no plain "yes" is answered in the chat.
         let h = window(with(|n, c| if n == 0 && let AskWhat::Approval { options, .. } = &mut c.asks[0].what { options.remove(0); }), true);
         assert!(find(&h, "Allow").is_none());
@@ -718,6 +737,16 @@ mod tests {
         h.run_steps(6);
         click_at(&mut h, under);
         assert_eq!(told(&h).len(), 2);
+    }
+
+    #[test]
+    fn a_question_as_long_as_a_file_is_cut_before_it_is_shown() {
+        let words = |details: &str| { let known = with(|n, c| if n == 0 { asks(c, "a", details) }); all_words(&known.chats[&chat(0)]) };
+        assert_eq!(words("npm test"), "Run a command\nnpm test");
+        assert_eq!(words(&"line\n".repeat(300_000)).lines().count(), 21);
+        let one = words(&"é".repeat(1_000_000));
+        assert!(one.chars().count() == 1501 && one.ends_with("é…"), "{}", one.chars().count());
+        assert_eq!(words(&"line\n".repeat(19)).lines().count(), 20, "whole, so nothing is cut");
     }
 
     #[test]
@@ -773,7 +802,7 @@ mod tests {
 
     #[test]
     fn closed_chats_and_projects_without_chats_are_shown_when_asked_for() {
-        let mut h = window(with(|n, c| if matches!(n, 4 | 7 | 8) { c.state = ChatState::Closed }), true);
+        let mut h = window(with(|n, c| match n { 0 => asks(c, "a", "npm run migrate"), 4 | 7 | 8 => c.state = ChatState::Closed, _ => {} }), true);
         assert!(find(&h, "Rename the old pages").is_none() && find(&h, "Home server").is_none());
         click(&mut h, "1 project without chats");
         assert!(find(&h, "Home server").is_some() && find(&h, "Back up every night").is_none());
