@@ -509,7 +509,11 @@ fn refusals(ui: &mut Ui, here: &Here, line: &ChatLine, changes: &mut BTreeMap<Co
             How::NoAnswer => "the engine didn't answer, so it may still happen".into(),
             _ => continue,
         };
-        if notice(ui, &format!("{what}: {why}."), &[(Kind::Normal, "OK")]).is_some() { here.forget(*id); }
+        if notice(ui, &format!("{what}: {why}."), &[(Kind::Normal, "OK")]).is_some() {
+            here.forget(*id);
+            // Such an end is over with this, and a next time the folder is asked about anew.
+            trust.retain(|t, _| t.0 != chat);
+        }
     }
 }
 
@@ -902,6 +906,22 @@ mod tests {
             assert_eq!(new.iter().filter(|c| **c == trust).count(), trusts);
             assert_eq!(new.last(), Some(&Command::Set { chat: chat(0), setting: Setting::Folders([then, vec!["near".into()]].concat()) }));
         }
+    }
+
+    #[test]
+    fn a_folder_is_asked_about_anew_after_an_engine_that_did_not_answer() {
+        let mut h = harness(scene::known(false), 0);
+        let set = Command::Set { chat: chat(0), setting: Setting::Folders(vec!["far".into()]) };
+        let mut known = h.state().known.clone();
+        let id = known.ask_made_up(Command::TrustFolder { folder: "far".into() }, How::NoAnswer);
+        h.state_mut().state.trust.insert((chat(0), "far".into()), id);
+        h.state_mut().known = known.clone();
+        h.state_mut().known.ask_made_up(set.clone(), How::NoAnswer);
+        h.run_steps(2);
+        click(&mut h, "OK");
+        h.state_mut().known = known.refused(CommandId::new(), set, Problem::NotTrusted { folder: "far".into() });
+        h.run_steps(2);
+        h.get_by_label_contains("Do you trust far?");
     }
 
     #[test]
