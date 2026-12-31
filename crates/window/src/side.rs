@@ -6,12 +6,12 @@
 //! measures it.
 //!
 //! Two things guard the user's answers. "Allow" is only offered when all that would be allowed can be read right there, else the button opens the chat. And
-//! it does nothing in the first half second at a place, so the second click of a double click never allows what came there meanwhile.
+//! it does nothing in the first half second at a place on the screen, so the second click of a double click never allows what came there meanwhile.
 
-use crate::here::*;
+use crate::{chat::clean, here::*};
 use egui::{Align, CursorIcon, Galley, Id, Key as Press, Layout, Rect, Sense, TextWrapMode, Ui, UiBuilder, WidgetInfo, WidgetText, WidgetType, pos2, vec2};
 use jiff::{Timestamp, tz::TimeZone};
-use loaf_core::{Millis, command::{ChatLine, Command, Problem, Project}, event::{Answer, AskWhat, ChoiceKind, Need}, ids::*, status::ChatState};
+use loaf_core::{Millis, command::{ChatLine, Command, Problem, Project, Reply}, event::{Answer, AskWhat, ChoiceKind, Need}, ids::*, status::ChatState};
 use loaf_look::*;
 use loaf_view::{GitLine, Group, How, Known};
 use std::{collections::HashMap, path::PathBuf, sync::{Arc, mpsc::{Receiver, TryRecvError, channel}}, time::Duration};
@@ -58,7 +58,9 @@ struct Was {
     /// When it came in this state.
     since: Option<f64>,
     ask: Option<AskId>,
-    asked: f64,
+    /// Where it is on the screen, and since when the same question is there.
+    on_screen: f32,
+    still: f64,
     frame: u64,
 }
 
@@ -106,7 +108,7 @@ enum Item<'a> {
 struct Placed<'a> { key: Key, y: f32, high: f32, item: Item<'a> }
 
 /// What a chat wants of the user, below its line.
-struct Wants { words: Arc<Galley>, button: &'static str, does: Does }
+struct Wants { words: Vec<Arc<Galley>>, button: &'static str, does: Does }
 #[derive(Clone)]
 enum Does { Allow { ask: AskId, choice: String }, Open }
 
@@ -135,7 +137,14 @@ impl State {
     }
 
     fn tell(&mut self, here: &Here, command: Command, time: f64) -> CommandId {
-        let id = here.tell(command);
+        // Tried again: how it went the last time is of no use any more.
+        self.told.retain(|(id, _)| {
+            let again = failed(here.known, *id) && here.known.asked.get(id).is_some_and(|a| same(&a.command, &command));
+            if again { here.forget(*id); }
+            !again
+        });
+        // Of these the answer says which chats it didn't work for.
+        let id = if matches!(command, Command::PauseAll | Command::GoOn) { here.ask(command) } else { here.tell(command) };
         self.told.push((id, time));
         id
     }
@@ -146,7 +155,7 @@ impl State {
         let known = here.known;
         if self.only.is_some_and(|p| known.projects.get(&p).is_none_or(|p| p.removed)) { self.only = None; }
         if self.rename.as_ref().is_some_and(|r| !known.projects.contains_key(&r.project)) { self.rename = None; }
-        if self.order.as_ref().is_some_and(|o| in_order(known) == o.all || time - o.since > TOLD && !on_its_way(known, o.command)) { self.order = None; }
+        if self.order.as_ref().is_some_and(|o| in_order(known) == o.all || failed(known, o.command) || time - o.since > TOLD && !on_its_way(known, o.command)) { self.order = None; }
         self.answered.retain(|a| time - a.1 < TOLD);
 
         let (items, high) = self.items(ui, known);
@@ -169,10 +178,12 @@ impl State {
         for i in &items {
             let now = if let Item::Chat(c, _) = &i.item { Some(mark(c)) } else { None };
             let ask = if let Item::Chat(c, _) = &i.item { c.asks.first().map(|a| &a.id) } else { None };
-            let w = self.was.entry(i.key).or_insert_with(|| Was { y: i.y, from: i.y, moved: f64::NEG_INFINITY, drawn: false, mark: now, since: None, ask: ask.cloned(), asked: time, frame: 0 });
+            let w = self.was.entry(i.key).or_insert_with(|| Was { y: i.y, from: i.y, moved: f64::NEG_INFINITY, drawn: false, mark: now, since: None, ask: ask.cloned(), on_screen: top.y + i.y, still: time, frame: 0 });
             if w.y != i.y { (w.from, w.y, w.moved) = (w.y, i.y, time); }
             if w.mark != now { (w.mark, w.since) = (now, Some(time)); }
-            if w.ask.as_ref() != ask { (w.ask, w.asked) = (ask.cloned(), time); }
+            if w.ask.as_ref() != ask { (w.ask, w.still) = (ask.cloned(), time); }
+            // Also when the list was scrolled, or became shorter and slid down.
+            if w.on_screen != top.y + i.y { (w.on_screen, w.still) = (top.y + i.y, time); }
             w.frame = self.frame;
             let gliding = time - w.moved < GLIDES && seen(w.from, i.high);
             let held = matches!(i.key, Key::Project(p) if self.drag == Some(p));
@@ -186,7 +197,7 @@ impl State {
                 glide(&mut ui.new_child(UiBuilder::new().id(id.with("from")).max_rect(place(i.y, i.high))), id, from, |_| ());
             }
             w.drawn = true;
-            let (since, steady) = (w.since, time - w.moved.max(w.asked) >= STEADY);
+            let (since, steady) = (w.since, time - w.still >= STEADY);
             let mut child = ui.new_child(UiBuilder::new().id(id).max_rect(place(i.y, i.high)).layout(Layout::top_down(Align::Min)));
             glide(&mut child, id, i.y, |ui| match &i.item {
                 Item::YourTurn { any } => { your_turn(ui, *any); }
@@ -230,7 +241,7 @@ impl State {
         self.dragging(ui, here, top.y, &ordered, below, time);
         // "2 min" becomes "3 min" also when nothing else happens.
         if let Some(left) = next { ui.ctx().request_repaint_after(Duration::from_millis(left)); }
-        if !self.answered.is_empty() { ui.ctx().request_repaint_after(Duration::from_secs_f64(TOLD)); }
+        if !self.answered.is_empty() || self.order.is_some() { ui.ctx().request_repaint_after(Duration::from_secs_f64(TOLD)); }
     }
 
     /// All of it from top to bottom, and how high it is.
@@ -283,8 +294,9 @@ impl State {
         let size = button_size(ui, w.button);
         let middle = rect.top() + 5.0 + (rect.height() - 13.0) / 2.0;
         let place = Rect::from_min_size(pos2(rect.right() - SIDES - size.x, middle - size.y / 2.0), size);
-        let words = Rect::from_min_size(pos2(rect.left() + TEXT_AT, middle - w.words.size().y / 2.0), w.words.size());
-        ui.painter().galley(words.min, w.words.clone(), TEXT);
+        let words = Rect::from_min_size(pos2(rect.left() + TEXT_AT, middle - w.size().y / 2.0), w.size());
+        let mut at = words.min;
+        for w in &w.words { ui.painter().galley(at, w.clone(), TEXT); at.y += w.size().y; }
         let r = ui.interact(words, all.id.with("words"), Sense::hover());
         r.widget_info(|| WidgetInfo::labeled(WidgetType::Label, true, all_words(chat)));
         r.on_hover_text(text(all_words(chat)));
@@ -348,6 +360,8 @@ impl State {
         let Some(project) = self.drag else { return };
         let (at, down, dt) = ui.input(|i| (i.pointer.latest_pos(), i.pointer.primary_down(), i.stable_dt.min(0.1)));
         if ui.input(|i| i.key_pressed(Press::Escape)) || !ordered.iter().any(|o| o.0 == project) { self.drag = None; return; }
+        // Escape means "back" on a page, and doesn't come here then; egui has let go of it all the same.
+        if down && ui.ctx().dragged_id().is_none() { self.drag = None; return; }
         // Outside the window there is no place: it stays where it was.
         let Some(at) = at else { if !down { self.drag = None; } return };
         let places: Vec<f32> = ordered.iter().map(|o| o.1).chain([below]).collect();
@@ -396,7 +410,7 @@ impl State {
             Ok(folder) => {
                 self.picking = None;
                 // It has no chat yet, so it is among the folded ones.
-                if let Some(folder) = folder { self.folded = true; self.tell(here, Command::AddProject { folder }, time); }
+                if let Some(folder) = folder { (self.folded, self.only, self.filter) = (true, None, Filter::All); self.tell(here, Command::AddProject { folder }, time); }
             }
             Err(TryRecvError::Disconnected) => self.picking = None,
             Err(TryRecvError::Empty) => {}
@@ -436,10 +450,12 @@ impl State {
             None => time - at < TOLD,
             // Answered on another screen, or the agent went on without it: the line shows that itself.
             Some(a) if matches!(a.how, How::Refused(Problem::AlreadyAnswered | Problem::AskGone)) => { here.forget(*id); false }
+            Some(a) if matches!(&a.how, How::Done(r) if !matches!(r, Reply::Did { left, .. } if !left.is_empty())) => { here.forget(*id); false }
             Some(_) => true,
         });
         let wrong = self.told.iter().find_map(|(id, _)| {
             let a = here.known.asked.get(id)?;
+            if let How::Done(Reply::Did { left, .. }) = &a.how { return Some((*id, left_words(here.known, &a.command, left))); }
             let why = match &a.how { How::Refused(p) => p.to_string(), How::NoAnswer => "the engine didn't say whether it is done".into(), _ => return None };
             Some((*id, format!("{}: {why}.", didnt(&a.command))))
         });
@@ -465,22 +481,31 @@ fn amber(ui: &mut Ui, words: &str) -> bool {
 fn button_size(ui: &Ui, words: &str) -> egui::Vec2 { lay(ui, small(words), TextWrapMode::Extend, f32::INFINITY).size() + vec2(22.0, 6.0) }
 fn lay(ui: &Ui, words: egui::RichText, how: TextWrapMode, width: f32) -> Arc<Galley> { WidgetText::from(words).into_galley(ui, Some(how), width.max(0.0), egui::TextStyle::Body) }
 
-impl Wants { fn high(&self) -> f32 { 5.0 + self.words.size().y.max(SMALL * LINES + 6.0) + 8.0 } }
+impl Wants {
+    fn size(&self) -> egui::Vec2 { self.words.iter().fold(egui::Vec2::ZERO, |all, w| vec2(all.x.max(w.size().x), all.y + w.size().y)) }
+    fn high(&self) -> f32 { 5.0 + self.size().y.max(SMALL * LINES + 6.0) + 8.0 }
+}
 
 fn wants(ui: &Ui, c: &ChatLine) -> Wants {
     let room = |button| ui.available_width() - TEXT_AT - GAP - button_size(ui, button).x - SIDES;
-    let one = |words: &str, button| Wants { words: lay(ui, side(words.lines().next().unwrap_or_default()), TextWrapMode::Truncate, room(button)), button, does: Does::Open };
+    let one = |words: &str, button| Wants { words: vec![lay(ui, side(clean(words.lines().next().unwrap_or_default())), TextWrapMode::Truncate, room(button))], button, does: Does::Open };
     let Some(ask) = c.asks.first() else {
         return match &c.need { Some(Need::Reply(t)) => one(t, "Reply"), Some(Need::Decision(t)) => one(t, "Answer"), _ => one(UNCLEAR, "Open") };
     };
     let AskWhat::Approval { options, .. } = &ask.what else { return one(question(c), "Answer") };
     let once = options.iter().find(|o| o.what == ChoiceKind::AllowOnce);
-    // A command says it all by itself. What an agent gives as JSON is read with its title, and in the chat.
-    let whole = if ask.details.trim().is_empty() { &ask.title } else { &ask.details }.trim_end();
-    let short = !whole.trim().is_empty() && whole.len() <= LONG && whole.lines().count() <= LINES_MOST && !whole.trim_start().starts_with(['{', '[']) && !whole.chars().any(|c| c.is_control() && c != '\n' && c != '\t');
+    let (title, details) = (ask.title.trim(), ask.details.trim_end());
+    let bare = details.trim().is_empty();
+    // The words above a command add nothing to it. All else is read with its title: a file alone doesn't say that it will be deleted.
+    let command = !bare && (title.starts_with("Run ") || details.contains(title.trim_matches('`')));
+    let all = format!("{}\n{details}", if command { "" } else { title });
+    let whole = all.trim_matches('\n');
+    // Hidden signs and what an agent gives as JSON are read in the chat.
+    let short = !whole.trim().is_empty() && whole.len() <= LONG && whole.lines().count() <= LINES_MOST && !details.trim_start().starts_with(['{', '[']) && clean(whole) == whole;
     if let Some(once) = once.filter(|_| short) {
-        let words = lay(ui, if ask.details.trim().is_empty() { side(whole) } else { mono(whole) }, TextWrapMode::Wrap, room("Allow"));
-        if words.rows.len() <= LINES_MOST { return Wants { words, button: "Allow", does: Does::Allow { ask: ask.id.clone(), choice: once.id.clone() } }; }
+        let wrap = |t| lay(ui, t, TextWrapMode::Wrap, room("Allow"));
+        let words: Vec<_> = (!command).then(|| wrap(side(title))).into_iter().chain((!bare).then(|| wrap(mono(details)))).collect();
+        if words.iter().map(|w| w.rows.len()).sum::<usize>() <= LINES_MOST { return Wants { words, button: "Allow", does: Does::Allow { ask: ask.id.clone(), choice: once.id.clone() } }; }
     }
     one(&ask.title, "Open")
 }
@@ -498,6 +523,7 @@ fn all_words(c: &ChatLine) -> String {
         (None, Some(Need::Reply(t) | Need::Decision(t))) => t.clone(),
         _ => question(c).to_owned(),
     };
+    let all = clean(&all);
     let mut lines: Vec<&str> = all.lines().take(20).collect();
     if all.lines().count() > lines.len() { lines.push("…"); }
     let some = lines.join("\n");
@@ -511,6 +537,28 @@ fn in_order(known: &Known) -> Vec<ProjectId> {
     let mut all: Vec<_> = known.projects.values().map(|p| (p.place, p.id)).collect();
     all.sort_unstable();
     all.into_iter().map(|p| p.1).collect()
+}
+
+/// It was refused or not wholly done, or nobody knows how it went.
+fn failed(known: &Known, id: CommandId) -> bool { known.asked.get(&id).is_some_and(|a| matches!(a.how, How::Refused(_) | How::NoAnswer | How::Done(_))) }
+
+/// Whether the second one is the user trying the first again, or the other way round.
+fn same(a: &Command, b: &Command) -> bool {
+    use Command as C;
+    match (a, b) {
+        (C::Answer { chat: a, ask: x, .. }, C::Answer { chat: b, ask: y, .. }) => a == b && x == y,
+        (C::RenameProject { project: a, .. }, C::RenameProject { project: b, .. }) | (C::RemoveProject { project: a }, C::RemoveProject { project: b }) => a == b,
+        (C::AddProject { folder: a }, C::AddProject { folder: b }) => a == b,
+        (C::OrderProjects { .. }, C::OrderProjects { .. }) | (C::PauseAll | C::GoOn, C::PauseAll | C::GoOn) => true,
+        _ => false,
+    }
+}
+
+/// Those a pause or its end didn't work for.
+fn left_words(known: &Known, c: &Command, left: &[ChatId]) -> String {
+    let mut names: Vec<_> = left.iter().take(3).map(|c| known.chats.get(c).map_or("a chat", |c| &c.title).to_owned()).collect();
+    if left.len() > names.len() { names.push(format!("{} more", left.len() - names.len())); }
+    format!("{}: {}.", if *c == Command::PauseAll { "Can still go on by itself" } else { "Still paused" }, names.join(", "))
 }
 
 fn didnt(c: &Command) -> &'static str {
@@ -638,10 +686,43 @@ mod tests {
     fn only_what_can_be_read_whole_is_allowed_from_the_list() {
         let button = |details: &str| { let h = window(with(|n, c| match n { 0 => asks(c, "a", details), 1 => c.state = ChatState::Done, _ => {} }), true); (find(&h, "Allow").is_some(), h.query_all_by_label("Open").count()) };
         for whole in ["npm run migrate", "cd shop\nnpm run migrate -- --all --to the-newest-one"] { assert_eq!(button(whole), (true, 0), "{whole}"); }
-        for part in ["{\n  \"file_path\": \"a\"\n}", "a\nb\nc\nd\ne", &"echo and so on ".repeat(20), "echo \u{1b}[2K"] { assert_eq!(button(part), (false, 1), "{part}"); }
+        for part in ["{\n  \"file_path\": \"a\"\n}", "a\nb\nc\nd\ne", &"echo and so on ".repeat(20), "echo \u{1b}[2K", "rm -rf build\u{200b}", "echo \u{202e}olleh"] { assert_eq!(button(part), (false, 1), "{part}"); }
+        // A file alone doesn't say what is done with it.
+        let h = window(with(|n, c| if n == 0 { asks(c, "a", "src/main.rs"); c.asks[0].title = "Delete a file".into(); }), true);
+        assert_eq!((find(&h, "Allow").is_some(), wants_high(&h)), (true, 2 * 21), "with its title");
         // An agent that has no plain "yes" is answered in the chat.
         let h = window(with(|n, c| if n == 0 && let AskWhat::Approval { options, .. } = &mut c.asks[0].what { options.remove(0); }), true);
         assert!(find(&h, "Allow").is_none());
+    }
+
+    /// How high the words are that say what the first chat wants.
+    fn wants_high(h: &H) -> i32 { at(h, "src/main.rs").height().round() as i32 }
+
+    #[test]
+    fn a_second_click_allows_nothing_when_the_list_slides_down() {
+        let many = |n: usize| {
+            let old = scene::known(false);
+            let chats = (0..n).map(|n| { let mut c = ChatLine { id: chat(100 + n), changed: scene::NOW - n as u64 * MINUTE, ..(*old.chats[&chat(0)]).clone() }; asks(&mut c, &format!("ask-{n}"), &format!("npm run {n}")); c }).collect();
+            known(old.projects.values().map(|p| (**p).clone()).collect(), chats, &old)
+        };
+        let mut h = window(many(20), true);
+        pick(&mut h, "Needs me");
+        h.hover_at(pos2(150.0, 400.0));
+        h.event(egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, -5000.0), modifiers: Modifiers::NONE });
+        h.run_steps(20);
+        let last = |h: &H| h.query_all_by_label("Allow").map(|n| n.rect().center()).max_by(|a, b| a.y.total_cmp(&b.y)).unwrap();
+        let p = last(&h);
+        click_at(&mut h, p);
+        assert!(matches!(&told(&h)[..], [Command::Answer { ask, .. }] if ask.0 == "ask-19"), "{:?}", told(&h));
+        h.state_mut().known = many(19);
+        h.run_steps(2);
+        let under = last(&h);
+        assert!((under - p).length() < 40.0, "the one before it is there now: {p} {under}");
+        click_at(&mut h, under);
+        assert_eq!(told(&h).len(), 1);
+        h.run_steps(6);
+        click_at(&mut h, under);
+        assert_eq!(told(&h).len(), 2);
     }
 
     #[test]
@@ -685,6 +766,10 @@ mod tests {
             if escape { h.key_press_modifiers(Modifiers::NONE, Press::Escape); h.run_steps(2); }
             h.drop_at(to); h.run_steps(2);
         };
+        drag(&mut h, true);
+        assert_eq!(told(&h).len(), 3);
+        // On a page Escape means "back" as well.
+        h.key_press_modifiers(Modifiers::COMMAND, Press::Comma); h.run_steps(2);
         drag(&mut h, true);
         assert_eq!(told(&h).len(), 3);
         drag(&mut h, false);

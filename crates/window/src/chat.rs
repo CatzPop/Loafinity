@@ -158,7 +158,7 @@ fn answered(ask: &Ask, answer: &Answer) -> String {
 }
 
 /// Signs that show nothing, or turn the line around, are written out: the user decides on what is really run.
-fn clean(s: &str) -> String {
+pub(crate) fn clean(s: &str) -> String {
     let hidden = |c: char| c.is_control() && !matches!(c, '\n' | '\t') || matches!(c, '\u{ad}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{3164}' | '\u{feff}' | '\u{ffa0}' | '\u{e0000}'..='\u{e0fff}');
     s.replace("\r\n", "\n").chars().fold(String::new(), |mut out, c| { if hidden(c) { out.extend(c.escape_unicode()); } else { out.push(c); } out })
 }
