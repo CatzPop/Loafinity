@@ -453,6 +453,16 @@ fn a_stop_is_kept_until_the_turn_it_was_meant_for_is_over() {
     assert_eq!(after(vec![EventBody::RunEnded { run: RunId::new(), end: RunEnd::Lost }], &nothing).0, None);
 }
 
+/// One turn was stopped for the pause, the agent began the next one by itself, and the user stops that.
+#[test]
+fn the_users_stop_is_the_last_word_in_a_paused_chat() {
+    let (_dir, mut s) = store();
+    let c = chat(&mut s);
+    s.write(|w| { w.add_events(c, 1, vec![EventBody::TurnStarted])?; w.pause(c, true)?; w.add_events(c, 1, vec![EventBody::TurnEnded { end: TurnEnd::Stopped, need: None }, EventBody::TurnStarted])?; w.stop(c, CommandId::new()) }).unwrap();
+    let now = s.chat(c).unwrap().unwrap();
+    assert_eq!((now.line.paused, now.cut, now.to_stop), (true, false, false));
+}
+
 #[test]
 fn the_end_of_an_agent_is_new_only_when_something_ended_with_it() {
     let (died, asked) = (|| EventBody::RunEnded { run: RunId::new(), end: RunEnd::Died { code: None } }, || EventBody::RunEnded { run: RunId::new(), end: RunEnd::Asked });

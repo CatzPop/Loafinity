@@ -1,6 +1,6 @@
 //! What a screen can ask. The answer to a command that changes something is saved together with the change, so the same id twice does it once.
 
-use crate::{heart::{Heart, mark_costs, now}, runs::{Run, Want, busy, next_run, no_answer, sent_in, trusted}, screens::Seen};
+use crate::{heart::{Heart, mark_costs, now}, pause::GO_ON, runs::{Run, Want, busy, next_run, no_answer, sent_in, trusted}, screens::Seen};
 use loaf_core::{command::*, event::*, ids::*, keeper::MAX_LINE, plugin::{Abilities, ImageData, ToAgent}, status::ChatState};
 use loaf_store::{After, AskState, NewChat, Writer};
 use serde_json::Value;
@@ -301,7 +301,12 @@ impl Heart {
         } else if self.run_of(chat).is_some() {
             // First saved: a pause, and an engine that is started before the turn has ended, know then that it is the user's. Not a stop that only takes away
             // a question from the background: there is no turn it is meant for.
-            if c.status.works() { self.store.write(|w| w.stop(chat, id))?; }
+            if c.status.works() {
+                // And it is the last word: what the engine still has to say after a pause isn't said.
+                let gone = self.store.messages(MessageState::Waiting)?.into_iter().filter(|m| m.chat == chat && m.text == GO_ON).map(|m| EventBody::MessageMoved { message: m.id, state: MessageState::TakenBack }).collect();
+                let events = self.store.write(|w| { w.stop(chat, id)?; w.add_events(chat, now(), gone) })?;
+                self.saved(chat, events);
+            }
             if let Some(r) = self.run_of(chat) { r.order(id, ToAgent::Stop { command: id }); }
             return Ok(false);
         }

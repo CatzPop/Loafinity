@@ -174,9 +174,18 @@ impl Heart {
         for id in self.runs.keys().copied().collect::<Vec<_>>() {
             self.save(id);
             if self.runs.get(&id).is_some_and(|r| r.stir) { self.advance(id); }
-            for (c, result) in self.runs.get_mut(&id).map(Run::had).unwrap_or_default() { self.finish(c, result); }
+            for (c, result) in self.runs.get_mut(&id).map(Run::had).unwrap_or_default() { self.still_stops(id, c); self.finish(c, result); }
             for c in self.runs.get_mut(&id).map(Run::answered).unwrap_or_default() { self.answer(c, Ok(Reply::Ok)); }
         }
+    }
+
+    /// The turn that the user stopped with this command may have ended by itself just before the stop got there. Then it meets the next one, if that has begun.
+    fn still_stops(&mut self, id: RunId, command: CommandId) {
+        // Somebody waits for it, so it is none of a pause.
+        let Some(run) = self.runs.get(&id).filter(|r| r.given.contains(&command) && self.asking.contains_key(&command)) else { return };
+        let chat = run.chat;
+        let saved = self.store.chat(chat).and_then(|c| match c { Some(c) if c.stop.is_none() && c.status.works() => self.store.write(|w| w.stop(chat, command)), _ => Ok(()) });
+        if let Err(e) = saved { tracing::warn!(%chat, "whose stop it is isn't kept: {e}"); }
     }
 
     fn save(&mut self, id: RunId) {
@@ -214,12 +223,17 @@ impl Heart {
         let mut resumed = if go_on { Ok(Reply::Ok) } else { Err(Problem::Failed { text: "the agent of this chat was just being ended".into() }) };
         let to_save = !new.records.is_empty() || !new.extra.is_empty();
         // Known again each time the log is played, so nothing is lost when this can't be saved now.
-        let refused = std::mem::take(&mut run.refused);
+        let (refused, given) = (std::mem::take(&mut run.refused), run.given.last().copied());
         if to_save || abilities.is_some() || key.is_some() || !refused.is_empty() {
             let (folder, keeper) = (&self.folder, &self.keeper);
             let saved = self.store.write(|w| {
                 // First, because its turn may have ended by itself right behind.
-                for stop in &refused { w.keep_turn(chat, *stop)?; }
+                for (stop, no) in &refused {
+                    let was = w.chat(chat)?.is_some_and(|c| c.stop == Some(*stop) && !c.to_stop);
+                    if *no { w.keep_turn(chat, *stop)?; } else { w.stopped_nothing(chat, *stop)?; }
+                    // The user stopped it more than once, and an earlier one holds.
+                    if was && let Some(earlier) = given { w.stop(chat, earlier)?; }
+                }
                 let mut events = w.add_records(id, new.records)?;
                 // With the records it came from: those are not looked at again after a restart. An agent the user has removed keeps nothing.
                 if let Some(a) = &abilities && let Err(e) = w.set_abilities(&agent, a) && !matches!(e, loaf_store::Error::NotThere(_)) { return Err(e); }

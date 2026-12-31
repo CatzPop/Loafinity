@@ -133,8 +133,13 @@ impl<'a> Writer<'a> {
     pub fn pause(&self, chat: ChatId, cut: bool) -> Result<()> {
         self.change("chat", "UPDATE chats SET paused = CASE WHEN NOT ?1 THEN max(paused, 1) WHEN paused IN (2, 4) THEN 4 ELSE 3 END, stop = CASE WHEN ?1 THEN coalesce(stop, ?2) ELSE stop END WHERE id = ?3", params![cut, CommandId::new().0.as_bytes(), chat.0.as_bytes()])
     }
-    /// The user stops its turn, with this command: then it isn't stopped for a pause.
-    pub fn stop(&self, chat: ChatId, stop: CommandId) -> Result<()> { self.change("chat", "UPDATE chats SET stop = ?, paused = CASE paused WHEN 4 THEN 2 WHEN 3 THEN 1 ELSE paused END WHERE id = ?", params![stop.0.as_bytes(), chat.0.as_bytes()]) }
+    /// The user stops its turn, with this command. That is the last word: nothing in this chat counts as stopped for a pause any more. Messages are still held.
+    pub fn stop(&self, chat: ChatId, stop: CommandId) -> Result<()> { self.change("chat", "UPDATE chats SET stop = ?, paused = min(paused, 1) WHERE id = ?", params![stop.0.as_bytes(), chat.0.as_bytes()]) }
+    /// This stop came when there was nothing to stop, as far as can be told. So the next pause gives another one. The turn still counts as stopped for this
+    /// pause: a word too much is better than work that is never gone on with.
+    pub fn stopped_nothing(&self, chat: ChatId, stop: CommandId) -> Result<()> {
+        self.run("UPDATE chats SET stop = NULL, paused = min(paused, 2) WHERE id = ? AND stop = ?", params![chat.0.as_bytes(), stop.0.as_bytes()]).map(|_| ())
+    }
     /// The turn that this stop was meant for goes on after all. Messages are still held. Nothing changes when that turn is over, or another stop is meant for it.
     pub fn keep_turn(&self, chat: ChatId, stop: CommandId) -> Result<()> {
         self.run("UPDATE chats SET stop = NULL, paused = CASE paused WHEN 4 THEN 2 WHEN 3 THEN 1 ELSE paused END WHERE id = ? AND stop = ?", params![chat.0.as_bytes(), stop.0.as_bytes()]).map(|_| ())

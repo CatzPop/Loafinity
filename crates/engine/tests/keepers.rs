@@ -113,6 +113,84 @@ async fn a_stop_after_a_restart_comes_behind_its_message_and_outlives_a_lost_con
     wait_for("the end is saved", || !w.line(&chat).running);
 }
 
+/// The engine died before the stop got there, and gives it again by itself. So does the screen, with the same command. Then the agent ends.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_that_is_given_again_from_two_sides_is_one() {
+    let mut w = World::asleep(Talk::Claude, json!({}));
+    let (chat, run, _) = w.half_started(&w.setup(), "hello", true);
+    let stop = CommandId::new();
+    w.store().write(|w| w.stop(chat, stop)).unwrap();
+    let mut l = loaf_pipe::Listener::bind(&format!("loaf-keeper-{run}")).unwrap();
+    w.start_engine();
+    let (mut r, mut to, _) = engine(&mut l).await;
+    begins(&mut to, run, chat).await;
+    let (id, line) = deliver(&mut r).await;
+    to.send(&record(4, Said::Out { id, line })).await.unwrap();
+    assert_eq!(deliver(&mut r).await.0.0, format!("stop:{stop}"));
+    let (mut screen, mut say) = connect(&w, vec![]).await;
+    say.send(&ToEngine::Do { id: stop, command: Command::Stop { chat } }).await.unwrap();
+    // Answered behind it, so the engine has the stop.
+    let list = tell(&mut say, Command::List).await;
+    assert_eq!(answered(&mut screen).await.0, list);
+    to.send(&record(5, Said::Ended { code: Some(0), asked: false })).await.unwrap();
+    assert_eq!(answered(&mut screen).await, (stop, Ok(Reply::Ok)), "{}", w.log());
+    assert!(!w.line(&chat.to_string()).running);
+}
+
+/// Claude says no, or has nothing to stop yet and begins the turn right after. Then the next pause stops it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_that_stopped_nothing_does_not_hold_for_the_turn() {
+    for how in ["error", "success"] {
+        let mut w = World::asleep(Talk::Claude, json!({}));
+        let (chat, run, message) = w.half_started(&w.setup(), "hello", true);
+        let mut l = loaf_pipe::Listener::bind(&format!("loaf-keeper-{run}")).unwrap();
+        w.start_engine();
+        let (mut r, mut to, _) = engine(&mut l).await;
+        let (mut screen, mut say) = connect(&w, vec![]).await;
+        begins(&mut to, run, chat).await;
+        let (id, line) = deliver(&mut r).await;
+        to.send(&record(4, Said::Out { id, line })).await.unwrap();
+        let stop = tell(&mut say, Command::Stop { chat }).await;
+        let (id, line) = deliver(&mut r).await;
+        assert_eq!(id.0, format!("stop:{stop}"));
+        to.send(&record(5, Said::Out { id, line })).await.unwrap();
+        assert_eq!(answered(&mut screen).await, (stop, Ok(Reply::Ok)));
+        let reply = json!({ "type": "control_response", "response": { "subtype": how, "request_id": format!("stop:{stop}"), "error": "made up" } });
+        play(&mut to, [says(6, reply), says(7, json!({ "type": "command_lifecycle", "command_uuid": message, "state": "started" }))]).await;
+        wait_for("its turn begins", || count(&w.history(&chat.to_string()), |e| matches!(e, EventBody::TurnStarted)) == 1);
+        let pause = tell(&mut say, Command::PauseAll).await;
+        assert_eq!(answered(&mut screen).await, (pause, Ok(Reply::Did { chats: vec![chat], left: vec![] })), "{how}");
+        let again = deliver(&mut r).await.0.0;
+        assert!(again.starts_with("stop:") && again != format!("stop:{stop}"), "{how}: {again}");
+    }
+}
+
+/// The first turn ends just as the user stops it, and the stop meets the next one. That is the user's too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_that_meets_the_next_turn_is_still_the_users() {
+    let mut w = World::asleep(Talk::Claude, json!({}));
+    let (chat, run, message) = w.half_started(&w.setup(), "hello", true);
+    let mut l = loaf_pipe::Listener::bind(&format!("loaf-keeper-{run}")).unwrap();
+    w.start_engine();
+    let (mut r, mut to, _) = engine(&mut l).await;
+    let (mut screen, mut say) = connect(&w, vec![]).await;
+    begins(&mut to, run, chat).await;
+    let (id, line) = deliver(&mut r).await;
+    let moved = |m: MessageId, state: &str| json!({ "type": "command_lifecycle", "command_uuid": m, "state": state });
+    play(&mut to, [record(4, Said::Out { id, line }), says(5, moved(message, "started"))]).await;
+    tell(&mut say, Command::Send { chat, text: "two".into(), attachments: vec![], when: When::Soon }).await;
+    let (_, Ok(Reply::Accepted { message: second })) = answered(&mut screen).await else { panic!("not accepted") };
+    let (id, line) = deliver(&mut r).await;
+    to.send(&record(6, Said::Out { id, line })).await.unwrap();
+    let stop = tell(&mut say, Command::Stop { chat }).await;
+    let (id, line) = deliver(&mut r).await;
+    assert_eq!(id.0, format!("stop:{stop}"));
+    play(&mut to, [says(7, json!({ "type": "result", "subtype": "success" })), says(8, moved(message, "completed")), says(9, moved(second, "started")), record(10, Said::Out { id, line })]).await;
+    assert_eq!(answered(&mut screen).await, (stop, Ok(Reply::Ok)));
+    let pause = tell(&mut say, Command::PauseAll).await;
+    assert_eq!(answered(&mut screen).await, (pause, Ok(Reply::Did { chats: vec![], left: vec![chat] })));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_message_for_an_idle_agent_that_turns_out_dead_starts_the_next_one() {
     let mut w = World::asleep(Talk::Claude, json!({}));

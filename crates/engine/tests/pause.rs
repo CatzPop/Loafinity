@@ -234,6 +234,25 @@ async fn going_on_before_the_stop_went_out_stops_and_goes_on_once() {
     }
 }
 
+/// All goes on, but the last word in this chat is the user's stop.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_of_the_user_takes_back_the_word_to_go_on_that_still_waits() {
+    for (talk, grok) in ALL {
+        let w = World::new(talk, script(grok));
+        let chat = w.start("deaf one");
+        wait_for("it is at work", || count(&w.history(&chat), |e| matches!(e, EventBody::ToolEnded { .. })) == 1);
+        let mut s = Screen::new(&w, vec![]).await;
+        for c in [Command::PauseAll, Command::GoOn] { assert_eq!(did(s.ask(c).await), (vec![chat.parse().unwrap()], vec![])); }
+        let taken_back = || count(&w.history(&chat), |e| matches!(e, EventBody::MessageMoved { state: MessageState::TakenBack, .. }));
+        assert_eq!(taken_back(), 0);
+        w.loaf(&["stop", &chat]);
+        assert_eq!(taken_back(), 1);
+        // And it stays the user's.
+        assert_eq!(did(s.ask(Command::PauseAll).await), (vec![], vec![chat.parse().unwrap()]));
+        w.loaf(&["close", &chat]);
+    }
+}
+
 /// The user resumes one chat of those that are paused: what waits in it goes, and nothing else is said to its agent.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_resume_takes_the_pause_away() {

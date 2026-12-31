@@ -41,12 +41,12 @@ fn allows_only_here(line: &str, now: Permissions) -> (bool, bool) {
     let (mode, rules): (Vec<_>, Vec<_>) = v["response"]["response"]["updatedPermissions"].as_array().into_iter().flatten().partition(|p| p["type"] == "setMode");
     (rules.iter().any(|p| !matches!(p["destination"].as_str(), Some("userSettings" | "projectSettings" | "localSettings"))), mode.iter().any(|p| !(now == Permissions::EditsOk && p["mode"] == "acceptEdits")))
 }
-/// The stop that Claude says no to with this line.
-fn refused_stop(line: &str) -> Option<CommandId> {
+/// The stop that Claude answers with this line. `true`: with a no.
+fn stop_answered(line: &str) -> Option<(CommandId, bool)> {
     if !line.contains("\"stop:") { return None; }
     let v: Value = serde_json::from_str(line).ok()?;
-    if v["type"] != "control_response" || v["response"]["subtype"] != "error" { return None; }
-    v["response"]["request_id"].as_str()?.strip_prefix("stop:")?.parse().ok()
+    if v["type"] != "control_response" { return None; }
+    Some((v["response"]["request_id"].as_str()?.strip_prefix("stop:")?.parse().ok()?, v["response"]["subtype"] == "error"))
 }
 /// How long an agent gets to end by itself.
 const END_WITHIN_MS: u64 = 5000;
@@ -152,8 +152,11 @@ pub(crate) struct Run {
     /// Something changed that may let a line go out.
     pub stir: bool,
     timer: bool,
-    /// Stops the agent said no to, so their turn goes on.
-    pub refused: Vec<CommandId>,
+    in_turn: bool,
+    /// The stops in the log behind which no turn has ended yet.
+    pub given: Vec<CommandId>,
+    /// Stops that did nothing, so their turn goes on. `true`: the agent said no. Else it had nothing to stop yet.
+    pub refused: Vec<(CommandId, bool)>,
 }
 
 /// What to do after something the keeper said.
@@ -174,7 +177,7 @@ impl Run {
         let start = Start { program, spec: KeeperSpec { run: spec.run, chat, launch: plugin.launch(), log, pipe }, file, fresh: saved == 0 };
         Self {
             chat, agent, talk, spec, start, plugin, link: 0, to: None, goal: None, open: false, lost: 0, at: 0, saved, shown: saved, ready: Readiness::No, was_ready: false, history_has: (HashSet::new(), false), looked_back: false, given_up: false, undelivered: vec![], passed_on: HashSet::new(), not_back: HashSet::new(), on_way: HashSet::new(), taken: HashSet::new(),
-            again: None, orders: vec![], answering: vec![], answered: vec![], resuming: vec![], closing: vec![], deleting: vec![], restarting: vec![], unanswered: vec![], fewer_unanswered: false, unread: false, had: vec![], records: vec![], extra: vec![], order: vec![], unfinished: vec![], tools: HashSet::new(), undone: None, wakes: 0, planned: 0, looked_before: false, allowed_here: (false, false), for_good: HashSet::new(), permissions, pid: 0, began: 0, first_turn: None, first_tool: None, last: 0, resting: false, quitting: false, told_to_end: false, ended: false, abilities: None, stir: false, timer: false, refused: vec![],
+            again: None, orders: vec![], answering: vec![], answered: vec![], resuming: vec![], closing: vec![], deleting: vec![], restarting: vec![], unanswered: vec![], fewer_unanswered: false, unread: false, had: vec![], records: vec![], extra: vec![], order: vec![], unfinished: vec![], tools: HashSet::new(), undone: None, wakes: 0, planned: 0, looked_before: false, allowed_here: (false, false), for_good: HashSet::new(), permissions, pid: 0, began: 0, first_turn: None, first_tool: None, last: 0, resting: false, quitting: false, told_to_end: false, ended: false, abilities: None, stir: false, timer: false, in_turn: false, given: vec![], refused: vec![],
         }
     }
 
@@ -263,6 +266,8 @@ impl Run {
                 let new = if self.talk == Talk::Claude { allows_only_here(line, self.permissions) } else { (false, false) };
                 self.allowed_here = (self.allowed_here.0 || new.0, self.allowed_here.1 || new.1);
                 self.passed_on.insert(id.clone());
+                // So Claude's and ACP's plug-in name it.
+                self.given.extend(id.0.strip_prefix("stop").and_then(|i| i.get(1..)?.parse::<CommandId>().ok()));
                 self.arrived(id, true);
                 self.stir |= self.not_back.remove(id);
                 let answered = &mut self.answered;
@@ -273,7 +278,10 @@ impl Run {
                 let before = self.unanswered.len();
                 self.unanswered.retain(|(id, _)| !line.contains(&id.0));
                 self.fewer_unanswered |= self.unanswered.len() < before;
-                if self.talk == Talk::Claude { self.refused.extend(refused_stop(line)); }
+                if self.talk == Talk::Claude && let Some((stop, no)) = stop_answered(line) && (no || !self.in_turn && self.given.contains(&stop)) {
+                    self.given.retain(|g| *g != stop);
+                    self.refused.push((stop, no));
+                }
             }
             _ => {}
         }
@@ -349,9 +357,13 @@ impl Run {
         match e {
             EventBody::Asked { ask } if self.talk == Talk::Acp => if let AskWhat::Approval { options, .. } = &ask.what { self.for_good.extend(options.iter().filter(|o| o.what == ChoiceKind::AllowAlways).map(|o| (ask.id.clone(), o.id.clone()))); },
             EventBody::AskAnswered { ask, answer: Answer::Choice { id, .. } } if self.for_good.contains(&(ask.clone(), id.clone())) => self.allowed_here.0 = true,
-            EventBody::TurnStarted => { self.first_turn.get_or_insert(at); self.undone = Some(true); }
+            EventBody::TurnStarted => { self.first_turn.get_or_insert(at); (self.undone, self.in_turn) = (Some(true), true); }
             EventBody::SettingChanged { setting: Setting::Permissions(p) } => (self.permissions, self.allowed_here.1) = (*p, false),
-            EventBody::TurnEnded { end, need } => self.undone = Some(*end == TurnEnd::CutOff || matches!(need, Some(Need::Waiting(_)))),
+            EventBody::TurnEnded { end, need } => {
+                self.undone = Some(*end == TurnEnd::CutOff || matches!(need, Some(Need::Waiting(_))));
+                // Not when the last end is told again.
+                if std::mem::take(&mut self.in_turn) { self.given.clear(); }
+            }
             _ => {}
         }
         match e {
@@ -482,7 +494,8 @@ impl Run {
         // Before it is ready, "not now" means something else.
         matches!(setting, Setting::Folders(_)) || self.was_ready && matches!(self.plugin.compose(&ToAgent::Set { command, setting: setting.clone() }), Err(Refused::NotNow(_)))
     }
-    pub fn order(&mut self, command: CommandId, what: ToAgent) { self.orders.push((command, what, None)); self.stir = true; }
+    /// Once: after a restart a saved stop is ordered here, and by a screen that asks again.
+    pub fn order(&mut self, command: CommandId, what: ToAgent) { if !self.orders.iter().any(|o| o.0 == command) { self.orders.push((command, what, None)); self.stir = true; } }
     /// This saved stop has still to go out: it isn't in the log, nobody has ordered it here, and there is something to stop.
     fn owes(&self, stop: CommandId) -> bool {
         !self.orders.iter().any(|o| matches!(o.1, ToAgent::Stop { command } if command == stop)) && self.plugin.compose(&ToAgent::Stop { command: stop }).is_ok_and(|l| !l.iter().any(|l| self.passed_on.contains(&l.id)))
@@ -781,7 +794,12 @@ impl Heart {
                 match composed {
                     Ok(lines) => for l in lines {
                         // It was on its way before a restart.
-                        if run.passed_on.contains(&l.id) { run.had.push((command, Ok(Reply::Ok))); continue; }
+                        if run.passed_on.contains(&l.id) {
+                            // A stop for a turn that is over isn't one of the turn that goes on now.
+                            if matches!(what, ToAgent::Stop { .. }) && !run.given.contains(&command) && let Err(e) = self.store.write(|w| w.stopped_nothing(chat, command)) { failed = Some(e); break 'orders; }
+                            run.had.push((command, Ok(Reply::Ok)));
+                            continue;
+                        }
                         if let ToAgent::Set { setting, .. } = &what && !run.unanswered.iter().any(|u| u.0 == l.id) {
                             let mut list = run.unanswered.clone();
                             list.push((l.id.clone(), setting.clone()));
@@ -956,7 +974,26 @@ mod tests {
             let line = serde_json::json!({ "type": "control_response", "response": { "subtype": subtype, "request_id": stop, "error": "made up" } }).to_string();
             record(&mut r, Said::In { line, cut: false });
         }
-        assert_eq!(r.refused, [stops[1]]);
+        assert_eq!(r.refused, [(stops[0], false), (stops[1], true)], "no turn runs, so a yes stopped nothing");
+
+        // In a turn a yes is one, also when it comes behind the end.
+        let stop = CommandId::new();
+        let line = r.plugin.compose(&ToAgent::Stop { command: stop }).unwrap().remove(0);
+        let yes = || Said::In { line: serde_json::json!({ "type": "control_response", "response": { "subtype": "success", "request_id": format!("stop:{stop}") } }).to_string(), cut: false };
+        let mut record = |r: &mut Run, what| { pos += 1; r.record(Record { pos, at: 1, what }); };
+        r.refused.clear();
+        record(&mut r, Said::In { line: serde_json::json!({ "type": "command_lifecycle", "command_uuid": MessageId::new(), "state": "started" }).to_string(), cut: false });
+        record(&mut r, Said::Out { id: line.id, line: line.line });
+        assert_eq!(r.given, [stop]);
+        record(&mut r, yes());
+        assert_eq!((&r.given[..], r.refused.len()), (&[stop][..], 0));
+        record(&mut r, Said::In { line: serde_json::json!({ "type": "result", "subtype": "error_during_execution" }).to_string(), cut: false });
+        record(&mut r, yes());
+        assert_eq!((r.given.len(), r.refused.len()), (0, 0));
+
+        // Given again by a screen, it is one.
+        for _ in 0..2 { r.order(stop, ToAgent::Stop { command: stop }); }
+        assert_eq!(r.orders.len(), 1);
     }
 
     /// Two edits asked at once, and both answered with "always all edits". Claude tells of its new way of working only once.
