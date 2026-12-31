@@ -2,6 +2,7 @@
 //!
 //! A graphics card can be lost: it is full, its driver starts again, or it is taken out. eframe then draws on with what is gone, and that panics. So the
 //! window is made anew, and what it shows ([`App`]) goes on in the new one: first with the card, and drawn by the processor when that doesn't hold.
+//! The panic is caught before it reaches `winit` ([`Guarded`]): on Linux its loop would go on as if there still was a window, and never make another.
 //!
 //! `--shot <file> --scene <name>`: a picture of it as a PNG with made-up chats, without opening one.
 
@@ -15,11 +16,12 @@ mod log_file;
 use anyhow::{Context as _, Result, anyhow};
 use clap::Parser;
 use loaf_view::{Options, View};
-use eframe::egui_wgpu::{SurfaceErrorAction, WgpuConfiguration, WgpuSetupCreateNew, wgpu};
+use eframe::{EframeWinitApplication, UserEvent, egui_wgpu::{SurfaceErrorAction, WgpuConfiguration, WgpuSetupCreateNew, wgpu}};
 use loaf_window::{App, Engine, SCREEN, scene, shot::{self, Shot}};
 use serde::{Deserialize, Serialize};
-use std::{any::Any, cell::{Cell, RefCell}, env, panic::{AssertUnwindSafe, catch_unwind, resume_unwind}, path::{Path, PathBuf}, process::ExitCode, sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}}, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
-use tracing_subscriber::fmt::writer::MakeWriterExt;
+use std::{any::Any, cell::{Cell, RefCell}, env, panic::{AssertUnwindSafe, catch_unwind, resume_unwind}, path::{Path, PathBuf}, process::ExitCode, sync::{Arc, Mutex, PoisonError, atomic::{AtomicBool, Ordering}}, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
+use tracing_subscriber::{Layer, filter::LevelFilter, fmt::writer::{BoxMakeWriter, MakeWriterExt}, layer::SubscriberExt, util::SubscriberInitExt};
+use winit::{application::ApplicationHandler, event::{DeviceEvent, DeviceId, StartCause, WindowEvent}, event_loop::{ActiveEventLoop, EventLoop}, platform::run_on_demand::EventLoopExtRunOnDemand, window::WindowId};
 
 #[derive(Parser)]
 #[command(name = "loaf-window", version, about = "The window of Loafinity")]
@@ -50,10 +52,10 @@ fn main() -> ExitCode {
     let (shot, at_login, goes) = (cli.shot.is_some(), cli.at_login, Goes::default());
     let Err(e) = run(cli, &goes) else { return ExitCode::SUCCESS };
     eprintln!("{e:#}");
-    // The box can stay for long, and the user may start it again meanwhile.
-    loaf_window::give_up();
+    // The box can stay for long, and the user may start it again meanwhile. One who did so before this was told that a window comes.
+    let asked = loaf_window::give_up();
     // The program has no console that shows it.
-    if !shot && (!at_login || goes.came.get()) { rfd::MessageDialog::new().set_level(rfd::MessageLevel::Error).set_title("Loafinity").set_description(format!("Loafinity can't show its window: {e:#}\n\nYour chats go on.")).show(); }
+    if !shot && (!at_login || asked || goes.came.get()) { rfd::MessageDialog::new().set_level(rfd::MessageLevel::Error).set_title("Loafinity").set_description(format!("Loafinity can't show its window: {e:#}\n\nYour chats go on.")).show(); }
     ExitCode::FAILURE
 }
 
@@ -80,12 +82,28 @@ struct Goes {
     focused: Cell<bool>,
     /// Of the last frame. The next window goes on from here, as what is shown counts with it.
     time: Cell<f64>,
+    /// Why there can be no window at all, whatever draws it.
+    failed: RefCell<Option<anyhow::Error>>,
+    /// Of this window, and before it those of the windows that were lost: work that began there, as a file picker, still asks them for a frame.
+    windows: RefCell<Vec<egui::Context>>,
 }
 
 impl Goes {
     fn ours<T>(&self, f: impl FnOnce() -> T) -> T { self.ours.set(true); let t = f(); self.ours.set(false); t }
     fn end(&self) { let app = self.app.borrow_mut().take(); if let Some(app) = app { app.end(); } }
+    fn another(&self, ctx: &egui::Context) {
+        let mut all = self.windows.borrow_mut();
+        if let Some(old) = all.last() { pass_on(old, loaf_window::wake); }
+        all.push(ctx.clone());
+    }
+    /// Before a frame, which shows what they were asked for.
+    fn hear_the_old(&self) { let all = self.windows.borrow(); all.iter().rev().skip(1).for_each(heard); }
 }
+
+/// A frame that is asked of `old` is one for the window there is now.
+fn pass_on(old: &egui::Context, wake: impl Fn() + Send + Sync + 'static) { old.set_request_repaint_callback(move |_| wake()); }
+/// It tells only the first wish until it had its frame. The first one after a wish wants another.
+fn heard(old: &egui::Context) { for _ in 0..3 { if !old.has_requested_repaint() { return; } let _ = old.run(egui::RawInput::default(), |_| {}); } }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Draws { Card, Processor }
@@ -109,20 +127,22 @@ fn window(at_login: bool, goes: &Goes) -> Result<()> {
     log(&folder);
     let pipe = var("LOAF_PIPE").and_then(|p| p.into_string().ok()).unwrap_or_else(loaf_view::default_pipe);
     if !loaf_window::begin(at_login, &folder, &pipe)? { return Ok(()); }
+    // One for all windows: the system gives a program no second one.
+    let mut events = EventLoop::<UserEvent>::with_user_event().build()?;
     let (mut by, mut tried) = (Draws::Card, false);
     loop {
         // One that comes back doesn't push itself in front.
         let quiet = if goes.came.get() { !goes.focused.get() } else { at_login };
         let (began, came) = (Instant::now(), goes.came.replace(false));
-        let done = catch_unwind(AssertUnwindSafe(|| one_window(goes, &folder, &pipe, by, quiet, came)));
+        let done = one_window(&mut events, goes, &folder, &pipe, by, quiet, came);
         let up = goes.came.replace(came || goes.came.get());
+        if let Some(e) = goes.failed.take() { return Err(e); }
         let e = match done {
-            Ok(Ok(())) if goes.ended.get() => return Ok(()),
-            Ok(Ok(())) => anyhow!("the graphics card was lost"),
-            Ok(Err(eframe::Error::AppCreation(e))) => return Err(anyhow!("{e}")),
-            Ok(Err(e)) => anyhow!("{e}"),
-            Err(p) if goes.ours.get() => resume_unwind(p),
-            Err(p) => anyhow!("{}", words(&*p)),
+            Ok(()) if goes.ended.get() => return Ok(()),
+            Ok(()) => anyhow!("the graphics card was lost"),
+            Err(Over::Trouble(e)) => e,
+            Err(Over::Broke(p)) if goes.ours.get() => resume_unwind(p),
+            Err(Over::Broke(p)) => anyhow!("{}", words(&*p)),
         };
         // Closed already; only its end went wrong.
         if loaf_window::leaves() { tracing::warn!("while it closed: {e:#}"); goes.end(); return Ok(()); }
@@ -135,34 +155,73 @@ fn window(at_login: bool, goes: &Goes) -> Result<()> {
 
 fn words(panic: &(dyn Any + Send)) -> &str { panic.downcast_ref::<String>().map(String::as_str).or_else(|| panic.downcast_ref::<&str>().copied()).unwrap_or("it broke off") }
 
+enum Over { Trouble(anyhow::Error), Broke(Box<dyn Any + Send>) }
+
+/// The window as eframe runs it, ended when that panics.
+struct Guarded<'a> { window: Option<EframeWinitApplication<'a>>, broke: Option<Box<dyn Any + Send>> }
+
+impl<'a> Guarded<'a> {
+    fn does(&mut self, events: &ActiveEventLoop, f: impl FnOnce(&mut EframeWinitApplication<'a>)) {
+        let Some(window) = &mut self.window else { return };
+        let Err(p) = catch_unwind(AssertUnwindSafe(|| f(window))) else { return };
+        self.broke = Some(p);
+        // What is left of it may break off too. That is in the log.
+        let window = self.window.take();
+        catch_unwind(AssertUnwindSafe(|| drop(window))).ok();
+        events.exit();
+    }
+}
+
+impl ApplicationHandler<UserEvent> for Guarded<'_> {
+    fn new_events(&mut self, events: &ActiveEventLoop, cause: StartCause) { self.does(events, |w| w.new_events(events, cause)); }
+    fn resumed(&mut self, events: &ActiveEventLoop) { self.does(events, |w| w.resumed(events)); }
+    fn user_event(&mut self, events: &ActiveEventLoop, e: UserEvent) { self.does(events, |w| w.user_event(events, e)); }
+    fn window_event(&mut self, events: &ActiveEventLoop, id: WindowId, e: WindowEvent) { self.does(events, |w| w.window_event(events, id, e)); }
+    fn device_event(&mut self, events: &ActiveEventLoop, id: DeviceId, e: DeviceEvent) { self.does(events, |w| w.device_event(events, id, e)); }
+    fn about_to_wait(&mut self, events: &ActiveEventLoop) { self.does(events, |w| w.about_to_wait(events)); }
+    fn suspended(&mut self, events: &ActiveEventLoop) { self.does(events, |w| w.suspended(events)); }
+    fn exiting(&mut self, events: &ActiveEventLoop) { self.does(events, |w| w.exiting(events)); }
+    fn memory_warning(&mut self, events: &ActiveEventLoop) { self.does(events, |w| w.memory_warning(events)); }
+}
+
 /// Until it is closed, or can't go on. `again`: there was one before it.
-fn one_window(goes: &Goes, folder: &Path, pipe: &str, by: Draws, quiet: bool, again: bool) -> eframe::Result {
+fn one_window(events: &mut EventLoop<UserEvent>, goes: &Goes, folder: &Path, pipe: &str, by: Draws, quiet: bool, again: bool) -> Result<(), Over> {
     let lost = Arc::new(AtomicBool::new(false));
     let viewport = egui::ViewportBuilder::default().with_title("Loafinity").with_app_id("loafinity").with_inner_size([1280.0, 800.0]).with_min_inner_size([640.0, 400.0]).with_active(!quiet);
     let options = eframe::NativeOptions { persistence_path: Some(folder.join("window.ron")), window_builder: (quiet || cfg!(windows)).then_some(Box::new(small) as _), viewport, wgpu_options: graphics(by, &lost), ..Default::default() };
-    eframe::run_native("Loafinity", options, Box::new(|c| goes.ours(|| {
+    let window = eframe::create_native("Loafinity", options, Box::new(|c| goes.ours(|| {
         let ctx = c.egui_ctx.clone();
         loaf_look::apply(&ctx);
         loaf_window::drawn_by(&ctx);
+        goes.another(&ctx);
         if let Some(r) = &c.wgpu_render_state {
             let lost = lost.clone();
             r.device.set_device_lost_callback(move |why, words| { tracing::warn!("the graphics card was lost ({why:?}): {words}"); lost.store(true, Ordering::Relaxed); loaf_window::wake(); });
         }
         if goes.app.borrow().is_none() {
-            let options = Options { pipe: pipe.into(), screen: SCREEN.into(), engine: Some(loaf_view::Engine::beside()?) };
-            *goes.app.borrow_mut() = Some(App::new(Engine::Real(View::start(options, loaf_window::wake)?)));
+            let start = || anyhow::Ok(View::start(Options { pipe: pipe.into(), screen: SCREEN.into(), engine: Some(loaf_view::Engine::beside()?) }, loaf_window::wake)?);
+            match start() {
+                Ok(view) => *goes.app.borrow_mut() = Some(App::new(Engine::Real(view))),
+                Err(e) => { let words = format!("{e:#}"); *goes.failed.borrow_mut() = Some(e); return Err(words.into()); }
+            }
         }
         let place: Option<Place> = c.storage.and_then(|s| eframe::get_value(s, PLACE));
         #[cfg(windows)]
         {
-            if let Some((p, at)) = place.as_ref().and_then(|p| Some((p, p.pixels?))) { loaf_window::place::put(at, p.maximized); }
+            if let Some(at) = place.as_ref().and_then(|p| p.pixels) { loaf_window::place::put(at); }
             if again && quiet { loaf_window::place::below(); }
         }
         #[cfg(not(windows))]
         let _ = again;
         goes.came.set(true);
-        Ok(Box::new(Window { goes, lost, focused: false, ctx, from: goes.time.get(), asked: !quiet, to_fill: (quiet || cfg!(windows)) && place.as_ref().is_some_and(|p| p.maximized), place, seen: None, moved: false }) as _)
-    })))
+        Ok(Box::new(Window { goes, lost, focused: false, ctx, from: goes.time.get(), asked: !quiet, to_fill: (quiet || cfg!(windows)) && place.as_ref().is_some_and(|p| p.maximized), place, seen: None, moved: false, gone: false }) as _)
+    })), events);
+    TROUBLE.lock().unwrap_or_else(PoisonError::into_inner).take();
+    let mut window = Guarded { window: Some(window), broke: None };
+    let done = events.run_app_on_demand(&mut window);
+    if let Some(p) = window.broke { return Err(Over::Broke(p)); }
+    done.map_err(|e| Over::Trouble(e.into()))?;
+    TROUBLE.lock().unwrap_or_else(PoisonError::into_inner).take().map_or(Ok(()), |why| Err(Over::Trouble(anyhow!(why))))
 }
 
 /// `lost` is set when the card can't go on.
@@ -192,13 +251,32 @@ fn graphics(by: Draws, lost: &Arc<AtomicBool>) -> WgpuConfiguration {
 /// To the file and to a console, if there is one. A window without a log is better than none.
 fn log(folder: &std::path::Path) {
     let level = tracing_subscriber::EnvFilter::try_from_env("LOAF_LOG").unwrap_or_else(|_| "warn".into());
-    let to = tracing_subscriber::fmt().with_env_filter(level).with_ansi(false);
-    match std::fs::create_dir_all(folder).and_then(|()| log_file::LogFile::open(folder.join("window.log"))) {
-        Ok(file) => to.with_writer(Mutex::new(file).and(std::io::stderr)).init(),
-        Err(e) => { to.with_writer(std::io::stderr).init(); tracing::warn!("no log file: {e}"); }
-    }
+    let (to, none) = match std::fs::create_dir_all(folder).and_then(|()| log_file::LogFile::open(folder.join("window.log"))) {
+        Ok(file) => (BoxMakeWriter::new(Mutex::new(file).and(std::io::stderr)), None),
+        Err(e) => (BoxMakeWriter::new(std::io::stderr), Some(e)),
+    };
+    let lines = tracing_subscriber::fmt::layer().with_ansi(false).with_writer(to).with_filter(level);
+    tracing_subscriber::registry().with(lines).with(Trouble.with_filter(LevelFilter::ERROR)).init();
+    if let Some(e) = none { tracing::warn!("no log file: {e}"); }
     let usual = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |p| { tracing::error!("{p}"); usual(p); }));
+}
+
+/// Why eframe ended the window. It tells that only the log, when it doesn't have the loop of events for itself.
+static TROUBLE: Mutex<Option<String>> = Mutex::new(None);
+struct Trouble;
+impl<S: tracing::Subscriber> Layer<S> for Trouble {
+    fn on_event(&self, e: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        #[derive(Default)]
+        struct Said { by: String, what: String }
+        impl tracing::field::Visit for Said {
+            fn record_str(&mut self, f: &tracing::field::Field, v: &str) { if f.name() == "log.target" { self.by = v.into(); } }
+            fn record_debug(&mut self, f: &tracing::field::Field, v: &dyn std::fmt::Debug) { if f.name() == "message" { self.what = format!("{v:?}"); } }
+        }
+        let mut said = Said::default();
+        e.record(&mut said);
+        if said.by == "eframe::native::run" { *TROUBLE.lock().unwrap_or_else(PoisonError::into_inner) = Some(said.what.trim_start_matches("Exiting because of error: ").into()); }
+    }
 }
 
 /// Windows brings a window that is made this big to the front, also a hidden one. One nobody asked for gets big when the user goes to it.
@@ -225,7 +303,7 @@ impl Place {
 /// `place`: as it was kept last. `seen`: where the window stood in the last frame, and `moved`: that isn't kept yet. `to_fill`: it filled the
 /// screen, and does so again when the user opens it. `from`: its clock begins here. `asked`: the user started it.
 /// On Windows it always fills the screen only now: one that is made so doesn't always keep the place to go back to.
-struct Window<'a> { goes: &'a Goes, lost: Arc<AtomicBool>, from: f64, asked: bool, focused: bool, ctx: egui::Context, place: Option<Place>, seen: Option<Seen>, moved: bool, to_fill: bool }
+struct Window<'a> { goes: &'a Goes, lost: Arc<AtomicBool>, from: f64, asked: bool, focused: bool, ctx: egui::Context, place: Option<Place>, seen: Option<Seen>, moved: bool, to_fill: bool, /** The card is lost, and it closes itself. */ gone: bool }
 /// On Wayland no window knows where it is.
 type Seen = (Option<egui::Rect>, egui::Vec2, Option<bool>);
 
@@ -258,13 +336,22 @@ impl eframe::App for Window<'_> {
         #[cfg(debug_assertions)]
         lose_for_a_test(frame);
         let _ = frame;
-        // Nothing is drawn any more: that would panic.
-        if self.lost.load(Ordering::Relaxed) { ctx.send_viewport_cmd(egui::ViewportCommand::Close); return ctx.request_repaint(); }
+        // Nothing is drawn any more: that would panic. But the user can close it just now, and then it must not come back.
+        if self.lost.load(Ordering::Relaxed) {
+            let closes = ctx.input(|i| i.viewport().events.iter().filter(|e| **e == egui::ViewportEvent::Close).count());
+            if closes <= usize::from(self.gone) {
+                self.gone = true;
+                // Its end can take seconds, in which nobody should click on it.
+                ctx.send_viewport_cmd(if closes == 0 { egui::ViewportCommand::Close } else { egui::ViewportCommand::Visible(false) });
+                return ctx.request_repaint();
+            }
+        }
+        goes.hear_the_old();
         goes.ours(|| self.show(ctx));
     }
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        // Also when the card is lost: eframe wrote its own over what was kept.
         self.moved = false;
-        if self.lost.load(Ordering::Relaxed) { return; }
         let Some(now) = eframe::get_value::<Place>(storage, PLACE) else { return };
         let mut place = now.keep(self.place.as_ref(), self.ctx.zoom_factor());
         place.maximized |= self.to_fill;
@@ -286,11 +373,19 @@ impl eframe::App for Window<'_> {
 }
 
 /// When the file `LOAF_LOSE_CARD` names is there. With `seen` in it the window is told, as mostly; else it finds out while it draws.
+/// With `removed` Windows takes the card from it, as when its driver starts again.
 #[cfg(debug_assertions)]
 fn lose_for_a_test(frame: &eframe::Frame) {
     let Some(file) = var("LOAF_LOSE_CARD") else { return };
     let (Ok(how), Some(r)) = (std::fs::read_to_string(&file), frame.wgpu_render_state()) else { return };
     if std::fs::remove_file(&file).is_err() { return; }
+    #[cfg(windows)]
+    if how == "removed" {
+        use windows::{Win32::Graphics::Direct3D12::ID3D12Device5, core::Interface as _};
+        // SAFETY: as when the driver starts again, only for the device of this window. It stays its own.
+        unsafe { r.device.as_hal::<wgpu::hal::api::Dx12>().expect("not drawn with Direct3D").raw_device().cast::<ID3D12Device5>().expect("too old a Windows").RemoveDevice(); }
+        return;
+    }
     r.device.destroy();
     if how == "seen" { r.device.poll(wgpu::PollType::wait_indefinitely()).ok(); }
 }
@@ -299,6 +394,7 @@ fn lose_for_a_test(frame: &eframe::Frame) {
 mod tests {
     use super::*;
     use egui::{pos2, vec2};
+    use std::sync::atomic::AtomicUsize;
 
     #[test]
     fn a_card_that_is_lost_is_tried_once_more_and_then_the_processor_draws() {
@@ -308,6 +404,22 @@ mod tests {
         assert_eq!(next(Draws::Card, None, false), Some(Draws::Processor), "it never worked");
         assert_eq!((next(Draws::Processor, short, true), next(Draws::Processor, None, true)), (None, None));
         assert_eq!((next(Draws::Card, long, true), next(Draws::Processor, long, true)), (Some(Draws::Card), Some(Draws::Card)));
+    }
+
+    #[test]
+    fn work_that_began_in_a_lost_window_wakes_the_next() {
+        let (old, woken) = (egui::Context::default(), Arc::new(AtomicUsize::new(0)));
+        // As the lost one was left: it wanted a frame that never came.
+        old.request_repaint();
+        pass_on(&old, { let w = woken.clone(); move || { w.fetch_add(1, Ordering::Relaxed); } });
+        heard(&old);
+        for _ in 0..3 {
+            assert!(!old.has_requested_repaint());
+            let before = woken.load(Ordering::Relaxed);
+            old.request_repaint();
+            assert!(woken.load(Ordering::Relaxed) > before);
+            heard(&old);
+        }
     }
 
     #[test]

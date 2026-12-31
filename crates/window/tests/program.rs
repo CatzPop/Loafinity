@@ -134,6 +134,9 @@ fn fills(window: HWND) -> bool { unsafe { IsZoomed(window) != 0 } }
 /// The place of one that fills the screen goes by where it would go back to.
 fn before_it_filled(window: HWND) -> [i32; 4] { unsafe { let mut p = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..std::mem::zeroed() }; GetWindowPlacement(window, &mut p); let r = p.rcNormalPosition; [r.left, r.top, r.right, r.bottom] } }
 
+/// See `lose_for_a_test` in `main.rs`. All of it at once: the program may look at any moment.
+fn take_card(lose: &std::path::Path, how: &str) { let new = lose.with_extension("new"); std::fs::write(&new, how).unwrap(); std::fs::rename(new, lose).unwrap(); }
+
 /// Another screen of the same kind, for a look at what the engine has. It starts none.
 fn asks<T>(w: &World, what: &str, tell: Vec<Command>, f: impl Fn(&Known) -> Option<T>) -> T {
     until(what, || {
@@ -204,6 +207,17 @@ fn a_start_that_fails_says_why() {
 }
 
 #[test]
+fn one_that_fails_at_login_says_so_when_the_user_starts_it_meanwhile() {
+    let w = World::new(Talk::Claude, &json!({}));
+    let desk = Desktop::new();
+    let p = desk.start_with(&w, &[("WGPU_BACKEND", "none")], "--at-login");
+    until("its second try", || { assert!(p.runs(), "it gave up already"); std::fs::read_to_string(log(&w)).ok().filter(|l| l.contains("made anew")) });
+    // It is told that the first one comes forward, and ends. On a slow PC it comes too late for that, and has a box of its own.
+    let second = desk.start(&w, &[("WGPU_BACKEND", "none")]);
+    until("a box of one of them", || { assert!(p.runs() || second.runs(), "both ended without a word"); p.find(Some("#32770")).or_else(|| second.find(Some("#32770"))) });
+}
+
+#[test]
 fn a_window_that_filled_the_screen_does_so_again_and_goes_back_to_its_place() {
     let w = World::new(Talk::Claude, &json!({}));
     let desk = Desktop::new();
@@ -247,20 +261,85 @@ fn a_lost_graphics_card_gives_a_new_window() {
     std::thread::sleep(Duration::from_secs(4));
     // It finds out while it draws, which panics; then it is told. The second time the card isn't trusted any more.
     for (how, by) in [("", "drawn by the Card"), ("seen", "drawn by the Processor")] {
-        std::fs::write(&lose, how).unwrap();
+        take_card(&lose, how);
         press(window, F6);
         window = p.next_window(window, true);
         assert_eq!(place(window), stood);
         assert!(log().contains(by), "{by}\n{}", log());
     }
 
-    // In the tray. Losing it there shows nothing, and a second start still opens the window.
+    // In the tray, where a second start still opens the window.
     unsafe { PostMessageW(window, WM_CLOSE, 0, 0); }
     until("it is hidden", || p.find(None).is_none().then_some(()));
     assert!(p.runs());
     let second = desk.start(&w, &env);
     until("it is open again", || p.find(None));
     until("the second one ends", || (!second.runs()).then_some(()));
+}
+
+/// Not `wgpu`'s own end of a card, but the one of Windows, as when the driver starts again. No other program notices.
+#[test]
+fn a_card_that_windows_takes_away_gives_a_new_window() {
+    let w = World::new(Talk::Claude, &json!({}));
+    let desk = Desktop::new();
+    let lose = w.shop().join("lose");
+    let p = desk.start(&w, &[("LOAF_LOSE_CARD", lose.to_str().unwrap()), ("WGPU_BACKEND", "dx12")]);
+    let mut window = p.window();
+    for by in ["drawn by the Card", "drawn by the Processor"] {
+        take_card(&lose, "removed");
+        press(window, F6);
+        window = p.next_window(window, true);
+        let log = std::fs::read_to_string(log(&w)).unwrap();
+        assert!(log.contains(by), "{by}\n{log}");
+    }
+    p.close(window);
+}
+
+/// The window can stand there for seconds after the card was lost, and be closed.
+#[test]
+fn a_window_that_is_closed_as_the_card_is_lost_stays_closed() {
+    let w = World::new(Talk::Claude, &json!({}));
+    let desk = Desktop::new();
+    let lose = w.shop().join("lose");
+    let p = desk.start(&w, &[("LOAF_LOSE_CARD", lose.to_str().unwrap()), ("LOAF_TRAY", "unseen")]);
+    let window = p.window();
+    take_card(&lose, "seen");
+    unsafe { PostMessageW(window, WM_CLOSE, 0, 0); }
+    let next = until("another window", || { assert!(p.runs(), "it ended"); [true, false].into_iter().find_map(|v| p.find_one(None, v).filter(|w| *w != window)) });
+    until("it is in the tray", || { assert!(p.find(None).is_none_or(|w| w == next)); p.find(None).is_none().then_some(()) });
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(p.find(None).is_none() && p.runs(), "it stays in the tray");
+    drop(p);
+
+    // Without a tray it ends.
+    let p = desk.start(&w, &[("LOAF_LOSE_CARD", lose.to_str().unwrap())]);
+    let window = p.window();
+    take_card(&lose, "seen");
+    p.close(window);
+}
+
+#[test]
+fn a_window_that_filled_the_screen_does_so_again_after_a_lost_card() {
+    let w = World::new(Talk::Claude, &json!({}));
+    let desk = Desktop::new();
+    let lose = w.shop().join("lose");
+    let p = desk.start(&w, &[("LOAF_LOSE_CARD", lose.to_str().unwrap())]);
+    let mut window = p.window();
+    unsafe { SetWindowPos(window, null_mut(), 90, 70, 930, 650, SWP_NOZORDER | SWP_NOACTIVATE); ShowWindow(window, SW_MAXIMIZE); }
+    until("it fills the screen", || fills(window).then_some(()));
+    let stood = before_it_filled(window);
+    // The second time it doesn't fill it yet: the user didn't go to it.
+    for _ in 0..2 {
+        take_card(&lose, "seen");
+        press(window, F6);
+        window = p.next_window(window, true);
+        std::thread::sleep(Duration::from_secs(1));
+        assert_eq!((place(window), fills(window)), (stood, false));
+    }
+    come_to(window);
+    until("it fills the screen for the user", || fills(window).then_some(()));
+    assert_eq!(before_it_filled(window), stood);
+    p.close(window);
 }
 
 #[test]
@@ -275,7 +354,7 @@ fn a_card_lost_in_the_tray_leaves_the_window_there() {
     until("it is hidden", || { let there = p.find(None).is_none() && p.find_one(None, false).is_some() && std::fs::read_to_string(log(&w)).is_ok(); there.then_some(()) });
     std::thread::sleep(Duration::from_secs(3));
     assert!(p.find(None).is_none(), "it stays in the tray");
-    std::fs::write(&lose, "").unwrap();
+    take_card(&lose, "");
     // Only what the engine tells gives a hidden window a frame.
     asks(&w, "something new", vec![Command::Rename { chat, title: "Another name".into() }], |_| Some(()));
     p.next_window(window, false);

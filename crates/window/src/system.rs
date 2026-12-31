@@ -30,7 +30,7 @@ enum Want { Open, Quit { stop_chats: bool } }
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Login { #[default] NotKnown, Is(bool), Trouble(String) }
 
-struct Outside { /** Held as long as there is a window, or one may come. */ lock: Option<File>, at_login: bool, ctx: Mutex<Option<Context>>, wants: Mutex<Vec<Want>>, login: Mutex<Login>, /** From here on another copy may start. */ leaving: AtomicBool }
+struct Outside { /** Held as long as there is a window, or one may come. */ lock: Option<File>, at_login: bool, ctx: Mutex<Option<Context>>, wants: Mutex<Vec<Want>>, login: Mutex<Login>, /** From here on another copy may start. */ leaving: AtomicBool, /** The next copy listens instead of this one. */ given_up: tokio::sync::Notify }
 static OUTSIDE: OnceLock<Outside> = OnceLock::new();
 
 fn held<T>(m: &Mutex<T>) -> MutexGuard<'_, T> { m.lock().unwrap_or_else(PoisonError::into_inner) }
@@ -52,9 +52,9 @@ pub fn begin(at_login: bool, folder: &std::path::Path, pipe: &str) -> Result<boo
         Err(NoLock::Cannot(e)) => { tracing::warn!("can't see whether another copy runs: {e}"); None }
         Err(NoLock::Silent) => bail!("Loafinity runs already, and doesn't answer"),
     };
-    OUTSIDE.set(Outside { lock, at_login, ctx: Mutex::default(), wants: Mutex::default(), login: Mutex::default(), leaving: AtomicBool::new(false) }).ok().context("begun twice")?;
+    OUTSIDE.set(Outside { lock, at_login, ctx: Mutex::default(), wants: Mutex::default(), login: Mutex::default(), leaving: AtomicBool::new(false), given_up: tokio::sync::Notify::new() }).ok().context("begun twice")?;
     let outside = OUTSIDE.get().context("not begun")?;
-    std::thread::Builder::new().name("one copy".into()).spawn(move || if let Err(e) = runtime.block_on(listen(&pipe, || !outside.leaving.load(Ordering::Relaxed), || outside.want(Want::Open))) { tracing::warn!("another copy can't call this one: {e}"); })?;
+    std::thread::Builder::new().name("one copy".into()).spawn(move || if let Err(e) = runtime.block_on(listen(&pipe, || !outside.leaving.load(Ordering::Relaxed), || outside.want(Want::Open), &outside.given_up)) { tracing::warn!("another copy can't call this one: {e}"); })?;
     login(None);
     Ok(true)
 }
@@ -83,10 +83,15 @@ async fn call(pipe: &str) -> bool {
     tokio::time::timeout(Duration::from_secs(2), ask).await.ok().flatten() == Some(true)
 }
 
-async fn listen(pipe: &str, stays: impl Fn() -> bool, show: impl Fn()) -> std::io::Result<()> {
-    let mut l = loaf_pipe::Listener::bind(pipe)?;
+async fn listen(pipe: &str, stays: impl Fn() -> bool, show: impl Fn(), given_up: &tokio::sync::Notify) -> std::io::Result<()> {
+    let since = Instant::now();
+    // The copy before this one may not be done with it yet.
+    let mut l = loop {
+        match loaf_pipe::Listener::bind(pipe) { Ok(l) => break l, Err(e) if since.elapsed() > Duration::from_secs(10) => return Err(e), Err(_) => tokio::time::sleep(Duration::from_millis(100)).await }
+    };
     loop {
-        let Ok((mut from, mut to)) = l.accept().await else { tokio::time::sleep(Duration::from_millis(100)).await; continue };
+        let next = tokio::select! { n = l.accept() => n, () = given_up.notified() => return Ok(()) };
+        let Ok((mut from, mut to)) = next else { tokio::time::sleep(Duration::from_millis(100)).await; continue };
         let one = async {
             if !matches!(from.next::<String>().await, Ok(Some(w)) if w == SHOW) { return; }
             let stays = stays();
@@ -132,11 +137,13 @@ pub fn wake() { if let Some(o) = OUTSIDE.get() { o.wake(); } }
 /// The user closed the window, or quit.
 pub fn leaves() -> bool { OUTSIDE.get().is_some_and(|o| o.leaving.load(Ordering::Relaxed)) }
 
-/// There will be no window: from here on another copy may try it.
-pub fn give_up() {
-    let Some(o) = OUTSIDE.get() else { return };
+/// There will be no window: from here on another copy may try it. Gives whether the user asked for it meanwhile, and was told that it comes.
+pub fn give_up() -> bool {
+    let Some(o) = OUTSIDE.get() else { return false };
     o.leaving.store(true, Ordering::Relaxed);
+    o.given_up.notify_one();
     if let Some(Err(e)) = o.lock.as_ref().map(File::unlock) { tracing::warn!("another copy can't start yet: {e}"); }
+    held(&o.wants).contains(&Want::Open)
 }
 
 /// Ends the program, whatever the engine says.
@@ -175,7 +182,7 @@ impl State {
                 // For tests: also from a desktop nobody sees it would be in the tray of the user.
                 match std::env::var_os("LOAF_TRAY") { Some(t) if t == "off" => {} Some(t) if t == "unseen" => self.no_icon = true, _ => self.tray.begin(o) }
             }
-            self.to_hide = if first { o.at_login } else { self.hidden };
+            self.to_hide = if first { o.at_login } else { self.hidden || self.to_hide };
         }
         self.tray.show(here.known.list.your_turn.len());
 
@@ -449,7 +456,24 @@ mod frames { pub fn keep(_on: bool) {} }
 #[cfg(windows)]
 pub mod place {
     use super::frames::mine;
-    use windows_sys::Win32::{Foundation::RECT, Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromRect}, UI::WindowsAndMessaging::*};
+    use windows_sys::Win32::{Foundation::RECT, Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromRect}, UI::WindowsAndMessaging::*};
+
+    /// The screen that has most of `r`: all of it, and without the taskbar.
+    fn screen(r: &RECT, or: u32) -> Option<(RECT, RECT)> {
+        // SAFETY: plain questions; the struct is as big as it says.
+        unsafe {
+            let mut i = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..std::mem::zeroed() };
+            let m = MonitorFromRect(r, or);
+            (!m.is_null() && GetMonitorInfoW(m, &mut i) != 0).then_some((i.rcMonitor, i.rcWork))
+        }
+    }
+
+    /// Whether the user can take hold of the title of a window at `to`. Windows counts a border of about 8 pixels with it that nobody sees.
+    fn in_reach(to: &RECT, work: &RECT) -> bool {
+        let wide = (to.right - 8).min(work.right) - (to.left + 8).max(work.left);
+        let high = (to.top + 24).min(work.bottom) - to.top.max(work.top);
+        wide >= 100 && high >= 12
+    }
 
     /// Left, top, right, bottom; of a window that fills the screen: where it stood before. `None`: it is minimized.
     pub fn of() -> Option<[i32; 4]> {
@@ -460,7 +484,12 @@ pub mod place {
             if IsZoomed(window) != 0 {
                 let mut p = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..std::mem::zeroed() };
                 if GetWindowPlacement(window, &mut p) == 0 { return None; }
-                p.rcNormalPosition
+                // This one counts from the corner of the screen the taskbar leaves free.
+                let mut r = p.rcNormalPosition;
+                let (all, work) = screen(&r, MONITOR_DEFAULTTONEAREST)?;
+                let (x, y) = (work.left - all.left, work.top - all.top);
+                (r.left, r.top, r.right, r.bottom) = (r.left + x, r.top + y, r.right + x, r.bottom + y);
+                r
             } else {
                 let mut r: RECT = std::mem::zeroed();
                 if GetWindowRect(window, &mut r) == 0 { return None; }
@@ -470,23 +499,15 @@ pub mod place {
         (r.right > r.left && r.bottom > r.top).then_some([r.left, r.top, r.right, r.bottom])
     }
 
-    /// Puts it there, as [`of`] gave it. `filled`: it filled the screen then. Nothing happens when its title would be on no screen.
-    pub fn put([left, top, right, bottom]: [i32; 4], filled: bool) {
+    /// Puts it there, as [`of`] gave it; one that has to fill the screen does so after this. Nothing happens when its title would be out of reach, as of
+    /// a screen that is gone: eframe has put it on one that is there.
+    pub fn put([left, top, right, bottom]: [i32; 4]) {
         let Some(window) = mine() else { return };
         let to = RECT { left, top, right, bottom };
-        // SAFETY: only moves a window of this thread; the structs are as big as they say.
-        unsafe {
-            if MonitorFromRect(&RECT { bottom: top + 24, ..to }, MONITOR_DEFAULTTONULL).is_null() { return; }
-            // Twice: on a screen with another scale it gets another size on the way.
-            for _ in 0..2 {
-                if filled {
-                    let mut p = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..std::mem::zeroed() };
-                    if GetWindowPlacement(window, &mut p) == 0 { return; }
-                    (p.rcNormalPosition, p.flags, p.showCmd) = (to, 0, SW_HIDE as u32);
-                    SetWindowPlacement(window, &p);
-                } else { SetWindowPos(window, std::ptr::null_mut(), left, top, right - left, bottom - top, SWP_NOZORDER | SWP_NOACTIVATE); }
-            }
-        }
+        if !screen(&RECT { bottom: top + 24, ..to }, MONITOR_DEFAULTTONULL).is_some_and(|(_, work)| in_reach(&to, &work)) { return; }
+        // Twice: on a screen with another scale it gets another size on the way.
+        // SAFETY: only moves a window of this thread.
+        for _ in 0..2 { unsafe { SetWindowPos(window, std::ptr::null_mut(), left, top, right - left, bottom - top, SWP_NOZORDER | SWP_NOACTIVATE); } }
     }
 
     /// Below the windows of other programs.
@@ -494,6 +515,16 @@ pub mod place {
         let Some(window) = mine() else { return };
         // SAFETY: only the order of a window of this thread.
         unsafe { SetWindowPos(window, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); }
+    }
+
+    #[test]
+    fn a_window_is_in_reach_when_its_title_can_be_taken_hold_of() {
+        let r = |left, top, right, bottom| RECT { left, top, right, bottom };
+        let work = r(0, 0, 1920, 1032);
+        assert!(in_reach(&r(100, 50, 1000, 700), &work) && in_reach(&r(-7, 0, 967, 1039), &work), "also at the edge");
+        assert!(in_reach(&r(1800, 50, 2700, 700), &work), "partly on a screen that is gone");
+        assert!(!in_reach(&r(1913, 0, 2887, 1039), &work), "only the border nobody sees");
+        assert!(!in_reach(&r(100, 1030, 1000, 1700), &work), "below the taskbar");
     }
 }
 
@@ -547,7 +578,7 @@ mod tests {
         let first = only_one(folder.path(), || panic!("nobody to call")).unwrap().expect("the first one has it");
         let (shown, stays) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(true)));
         let runtime = || tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        std::thread::spawn({ let (p, n, s) = (pipe.clone(), shown.clone(), stays.clone()); move || runtime().block_on(listen(&p, || s.load(Ordering::Relaxed), || { n.fetch_add(1, Ordering::Relaxed); })) });
+        std::thread::spawn({ let (p, n, s) = (pipe.clone(), shown.clone(), stays.clone()); move || runtime().block_on(listen(&p, || s.load(Ordering::Relaxed), || { n.fetch_add(1, Ordering::Relaxed); }, &tokio::sync::Notify::new())) });
         let here = runtime();
         for n in 1..=3 {
             assert!(only_one(folder.path(), || here.block_on(call(&pipe))).unwrap().is_none());
@@ -560,6 +591,24 @@ mod tests {
         let lock = only_one(folder.path(), || { let called = here.block_on(call(&pipe)); tries += 1; if tries == 2 { first.take(); } called }).unwrap();
         assert!(lock.is_some() && tries == 2);
         assert_eq!(shown.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn a_copy_that_gave_up_lets_the_next_one_answer() {
+        let pipe = format!("loaf-test-{}", uuid::Uuid::new_v4());
+        let runtime = || tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let given_up = Arc::new(tokio::sync::Notify::new());
+        // The box with the error is still there, but nobody listens to it any more.
+        let first = std::thread::spawn({ let (p, g) = (pipe.clone(), given_up.clone()); move || runtime().block_on(listen(&p, || false, || {}, &g)) });
+        let here = runtime();
+        let since = Instant::now();
+        let calls = |wanted| while here.block_on(call(&pipe)) != wanted { assert!(since.elapsed() < Duration::from_secs(30)); std::thread::sleep(Duration::from_millis(20)); };
+        calls(false);
+        std::thread::spawn({ let p = pipe.clone(); move || runtime().block_on(listen(&p, || true, || {}, &tokio::sync::Notify::new())) });
+        std::thread::sleep(Duration::from_millis(300));
+        given_up.notify_one();
+        first.join().unwrap().unwrap();
+        calls(true);
     }
 
     #[test]

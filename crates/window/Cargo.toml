@@ -52,16 +52,19 @@ tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
+# Its usual features too: without them a window on GNOME has no title bar.
+winit.workspace = true
 
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 tray-icon.workspace = true
 
-# A tray over D-Bus, without GTK. `winit` only for its usual features: without them a window on GNOME has no title bar.
+# A tray over D-Bus, without GTK.
 [target.'cfg(target_os = "linux")'.dependencies]
 ksni.workspace = true
-winit.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+# Only to take the card from the window in a test.
+windows = { workspace = true, features = ["Win32_Graphics_Direct3D12"] }
 windows-sys = { workspace = true, features = ["Win32_Graphics_Gdi", "Win32_UI_Accessibility", "Win32_UI_WindowsAndMessaging"] }
 
 [dev-dependencies]

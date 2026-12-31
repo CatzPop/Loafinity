@@ -55,6 +55,8 @@ pulldown-cmark = { version = "0.13", default-features = false }
 rfd = "0.17"
 rodio = { version = "0.23", default-features = false, features = ["playback"] }
 tray-icon = { version = "0.24", default-features = false }
+# The version `wgpu` has.
+windows = { version = "0.58", default-features = false }
 winit = "0.30"
 
 [workspace.lints.rust]
