@@ -6,6 +6,9 @@ use std::{collections::{BTreeMap, BTreeSet}, sync::Arc};
 /// Of a running tool only the last part is kept: all of it comes with its end.
 const TOOL: usize = 256 << 10;
 
+/// So many events are looked through for the beginning of a tool; it is hardly ever further back, and a run can have a hundred times as many.
+const FAR: usize = 2000;
+
 /// A piece that is being written, from its beginning.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Writing {
@@ -119,7 +122,7 @@ impl OpenChat {
 
     /// Of the tools whose turn is over: those that run stay, and those that were only being given what to do go, as soon as it is known which is which.
     fn drop_cut_tools(&mut self) {
-        let (tools, all_known) = (&self.tools, self.run_began || !self.more);
+        let (tools, all_known) = (&self.tools, self.run_began || !self.more || self.events.len() >= FAR);
         self.writing.retain_mut(|w| {
             if matches!(&w.live, Live::Tool { tool, .. } if tools.contains(tool)) { w.unclear = false; }
             !w.unclear || !all_known
@@ -221,6 +224,13 @@ mod tests {
         c.write(tool("old", "three"));
         assert_eq!(written(&c), [tool("old", "one two three")]);
         assert!(!c.needs_older(None));
+        // For that not all of a long run is read.
+        c.begin(vec![event(9000, EventBody::TurnStarted)], true);
+        c.write(tool("cut", "{"));
+        c.add(event(9001, ended(TurnEnd::Stopped)));
+        let mut pages = 0;
+        while c.needs_older(None) { let first = c.first(); pages += 1; c.add_older((first - 200..first).map(|n| event(n, EventBody::TurnStarted)).collect(), true); }
+        assert!(pages == 10 && c.writing.is_empty(), "{pages}");
         // Also when there is nothing older at all.
         c.begin(vec![event(5, EventBody::TurnStarted)], true);
         c.write(tool("cut", "{"));

@@ -154,9 +154,8 @@ impl Worker {
             if self.known.link == Link::Ended { continue; }
             let pause = match greeted {
                 Greeted::Here { link, engine, picture } => { self.hello(engine, *picture); return Some((link.from, link.to, link.early)); }
-                // It ends, or can't run.
-                Greeted::HungUp(Some(_)) if self.quit() => continue,
-                Greeted::HungUp(Some(why)) => { self.trouble(why); 1000 }
+                // It ends, can't run, or only can't tell this screen how things are. Which one is seen by whether it is still there, so it was one that listens.
+                Greeted::HungUp(Some(why)) => { self.started = None; self.trouble(why); 1000 }
                 Greeted::HungUp(None) => { if silent.get_or_insert_with(Instant::now).elapsed() > PATIENCE { self.trouble("the engine hangs up at once".into()); } 100 }
                 Greeted::Failed(e) => { self.trouble(format!("{e:#}")); 2000 }
                 Greeted::CannotReach(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -302,7 +301,7 @@ impl Worker {
 
     /// This screen told the engine to quit, and it did.
     fn end(&mut self) {
-        self.known.link = Link::Ended;
+        (self.known.link, self.told_to_quit) = (Link::Ended, false);
         for id in self.known.asked.iter().filter(|(_, a)| a.how == How::OnItsWay).map(|(id, _)| *id).collect::<Vec<_>>() { self.set_how(id, How::NoAnswer); }
         self.dirty = true;
     }
@@ -444,7 +443,8 @@ impl Worker {
     fn landed(&mut self, chat: ChatId, message: MessageId, text: &str, attachments: &[Attachment]) {
         let is_this = |a: &Asked| matches!(&a.command, Command::Send { chat: c, text: t, attachments: x, .. } if *c == chat && t == text && x == attachments);
         if let Some(id) = self.known.asked.iter().find(|(_, a)| a.how == How::Saved(message)).map(|(id, _)| *id) { return self.saved(id, message); }
-        let first = self.known.asked.iter().find(|(_, a)| matches!(a.how, How::OnItsWay | How::NoAnswer) && !a.landed && is_this(a)).map(|(id, _)| *id);
+        // One without an answer may never have got there, so one that is on its way goes first.
+        let first = [How::OnItsWay, How::NoAnswer].iter().find_map(|how| self.known.asked.iter().find(|(_, a)| a.how == *how && !a.landed && is_this(a)).map(|(id, _)| *id));
         if let Some(a) = first.and_then(|id| Arc::make_mut(&mut self.known.asked).get_mut(&id)) { Arc::make_mut(a).landed = true; }
     }
     /// The engine has this message, and it is among the events that are here, or its chat isn't shown.

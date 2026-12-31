@@ -190,6 +190,53 @@ async fn quitting_without_an_engine_and_finishing() {
     assert!(e.state().done.contains(&setting(7)));
 }
 
+/// It says one also to a screen it can't tell how things are, and goes on. Only one that is gone has quit.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_goodbye_does_not_say_that_the_engine_has_quit() {
+    let quits = |e: &Engine| e.state().done.iter().filter(|c| matches!(c, Command::Quit { .. })).count();
+    let on_its_way = |k: &loaf_view::Known, id| k.link != Link::Ended && k.asked.get(&id).is_some_and(|a| a.how == How::OnItsWay);
+    let mut e = Engine::start();
+    e.state().bye = Some("can't be read now".into());
+    let eye = Eye::new(&e.pipe, None);
+    eye.until("the goodbye", |k| trouble(k, "can't be read now"));
+    let id = eye.tell(Command::Quit { stop_chats: false });
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(on_its_way(&eye.known(), id), "{:?}", eye.known().link);
+    // Its answer is lost, and then it is gone.
+    { let mut s = e.state(); (s.bye, s.hang_up_before_answer, s.bye_after_command) = (None, true, Some("it ends".into())); }
+    e.until("told", |s| s.bye.is_some()).await;
+    e.down().await;
+    eye.until("quit", |k| k.link == Link::Ended && k.asked.is_empty());
+    // The next one was not told anything yet.
+    eye.again();
+    let id = eye.tell(Command::Quit { stop_chats: true });
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(on_its_way(&eye.known(), id), "{:?}", eye.known().link);
+    e.state().bye = None;
+    e.up();
+    eye.until("all are stopped", |k| k.link == Link::Ended && k.asked.is_empty());
+    assert_eq!(quits(&e), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_same_text_again_does_not_hide_the_one_without_an_answer() {
+    let mut e = Engine::start();
+    let (chat, eye) = shown(&e).await;
+    let send = || Command::Send { chat, text: "go on".into(), attachments: vec![], when: When::Soon };
+    e.down().await;
+    eye.until("the loss", |k| !matches!(k.link, Link::On { .. }));
+    let first = eye.tell(send());
+    eye.tell(Command::Quit { stop_chats: false });
+    eye.until("quit", |k| k.link == Link::Ended);
+    e.up();
+    eye.again();
+    eye.on();
+    let second = eye.tell(send());
+    let k = eye.until("the second one", |k| events(k, chat) == 2 && !k.asked.contains_key(&second));
+    assert_eq!(k.sending(chat).map(|s| s.0).collect::<Vec<_>>(), [first], "it never got there");
+    for k in eye.pictures() { assert!(events(&k, chat) < 2 || k.sending(chat).all(|s| s.0 != second), "it is shown twice"); }
+}
+
 /// It began long before the events that are here, so only older ones tell that it runs and isn't just being given what to do.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_tool_in_the_background_keeps_what_it_printed() {
@@ -249,9 +296,9 @@ async fn a_message_without_an_answer_that_turns_up_is_not_shown_twice() {
     eye.say(chat, "saved", When::Soon);
     e.until("saved", |s| s.events.len() == 2).await;
     eye.tell(Command::Quit { stop_chats: false });
+    e.down().await;
     let k = eye.until("quit", |k| k.link == Link::Ended);
     assert_eq!(k.sending(chat).count(), 1);
-    e.down().await;
     e.state().bye = None;
     e.up();
     eye.again();
