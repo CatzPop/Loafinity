@@ -134,10 +134,14 @@ pub struct Abilities {
 
 impl Abilities {
     /// The model of the list with this name, or with this real name. Its own choice (`default`) may stand for the same model as another one: then
-    /// it is the other, which says more.
+    /// it is the other, which says more. What stands behind a name in `[]`, as in `x[1m]`, counts only when both are listed.
     pub fn model(&self, name: &str) -> Option<&Model> {
-        let real = |own: bool| self.models.iter().find(|m| m.real.as_deref() == Some(name) && (m.id == "default") == own);
-        self.models.iter().find(|m| m.id == name).or_else(|| real(false)).or_else(|| real(true))
+        let bare = |n: &str| n.split('[').next().map(String::from);
+        let find = |is: &dyn Fn(&str) -> bool| {
+            let of = |own: bool| self.models.iter().find(|m| (m.id == "default") == own && m.real.as_deref().is_some_and(is));
+            of(false).or_else(|| of(true))
+        };
+        self.models.iter().find(|m| m.id == name).or_else(|| find(&|r| r == name)).or_else(|| find(&|r| bare(r) == bare(name)))
     }
 
     /// Whether a model is paid on top of the user's plan. One that isn't in the list, because it is new or gone from it, goes by its name. `None`: not known.
@@ -247,6 +251,9 @@ mod tests {
         let found = |a: &Abilities, name: &str| a.model(name).map(|m| m.id.clone());
         assert_eq!(["big-2", "big", "default", "own", "big-1"].map(|n| found(&a, n)), [Some("big".into()), Some("big".into()), Some("default".into()), Some("own".into()), None]);
         assert_eq!(a.costs_extra("big-2"), Some(true));
+        assert_eq!(found(&a, "big-2[1m]"), Some("big".into()), "the same model with more room");
+        a.models.push(listed("big[1m]", Some("big-2[1m]")));
+        assert_eq!(["big-2[1m]", "big-2"].map(|n| found(&a, n)), [Some("big[1m]".into()), Some("big".into())]);
         a.models.remove(1);
         assert_eq!(found(&a, "big-2"), Some("default".into()), "better than none");
     }
