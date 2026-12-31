@@ -2322,9 +2322,12 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "eframe",
  "egui",
+ "egui_kittest",
  "fontdb",
  "loaf-window",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]

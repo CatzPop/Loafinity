@@ -1,8 +1,22 @@
-//! How the window looks: colours, sizes and parts, all in this one place. The drawing to build from is `docs/look/mockup.html`.
+//! How the window looks: colours, sizes, movement and parts, all in this one place. The drawing to build from is `docs/look/mockup.html`; every part in
+//! every state is in the gallery (`cargo run -p loaf-look --example gallery -- --shot <file>`).
+//!
+//! Call [`apply`] once, before the first frame. After that nothing lies between two parts by itself: say the distance with `ui.add_space`.
+//! A part draws and says what was clicked. It knows no chat, no engine and no file.
 
-use egui::Color32;
-// To find the fonts of the system. Goes when it is used, or turns out not to be needed; until then cargo calls it unused.
-use fontdb as _;
+mod chat;
+mod code;
+mod controls;
+mod fonts;
+mod list;
+mod marks;
+mod motion;
+mod theme;
 
-pub const BACK: Color32 = Color32::from_rgb(0x0d, 0x0d, 0x0d);
-pub const TEXT: Color32 = Color32::from_rgb(0xf5, 0xf5, 0xf5);
+pub use chat::*;
+pub use code::*;
+pub use controls::*;
+pub use list::*;
+pub use marks::*;
+pub use motion::*;
+pub use theme::*;

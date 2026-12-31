@@ -13,8 +13,14 @@ workspace = true
 egui.workspace = true
 fontdb.workspace = true
 
-# For pictures of the gallery: `loaf_window::shot`. The window stands on this crate, so only examples and tests may use it here.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_UI_WindowsAndMessaging"] }
+
+# For the gallery: pictures of it with `loaf_window::shot`, and a window with `eframe`. The window stands on this crate, so only examples and tests may
+# use it here.
 [dev-dependencies]
 anyhow.workspace = true
 clap.workspace = true
+eframe.workspace = true
+egui_kittest.workspace = true
 loaf-window.workspace = true
