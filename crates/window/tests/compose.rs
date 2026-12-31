@@ -249,21 +249,25 @@ mod system {
     ///
     /// OK takes the folder the picker is in when the box for a name is empty, as it is until it is ready. With the path of a folder it goes there, puts the name of
     /// the folder in the box, and OK takes it. One more OK on the way there leaves the path in the box, and then OK only goes there again, for ever.
+    /// One that comes before it is quite there brings a message that there is no such folder.
     fn answer(h: &mut H, window: HWND, title: &str, typed: Option<&str>) -> bool {
         let folder = typed.map(Path::new).filter(|t| t.is_dir()).and_then(|t| t.file_name()?.to_str());
-        let (began, mut said, mut went_wrong) = (Instant::now(), None::<(bool, Instant)>, false);
+        let (began, mut said, mut went_wrong, mut arrived) = (Instant::now(), None::<(bool, Instant)>, false, false);
         while picker(title).is_some() {
             assert!(began.elapsed() < Duration::from_secs(120), "it stays: {:?}\n{:?}", windows(), within(Some(window)).into_iter().map(|w| (class(w), unsafe { GetDlgCtrlID(w) }, words(w))).collect::<Vec<_>>());
             let name = within(Some(window)).into_iter().find(|w| class(*w) == "Edit" && unsafe { IsWindowVisible(*w) } != 0);
-            // While it shows a message it can't be answered, and each OK would bring one more.
-            if unsafe { IsWindowEnabled(window) } == 0 {}
+            // While it shows a message it can't be answered, and each OK would bring one more. The message has one button.
+            if unsafe { IsWindowEnabled(window) } == 0 {
+                for w in within(None).into_iter().filter(|w| unsafe { GetWindow(*w, GW_OWNER) == window && IsWindowVisible(*w) != 0 }) { println!("a message: {:?}", words(w)); went_wrong = true; unsafe { PostMessageW(w, TDM_CLICK_BUTTON, IDOK as WPARAM, 0); } }
+            }
             else if let Some(typed) = typed && !went_wrong {
                 let now = name.map(words).unwrap_or_default();
                 let there = folder.is_some() && within(Some(window)).into_iter().any(|w| class(w) == "ToolbarWindow32" && words(w).ends_with(typed));
                 // For when it fails.
                 println!("{title}, {:?}: {now:?} in the box, there: {there}, OK was said: {said:?}", began.elapsed());
                 let waits = said.is_some_and(|(_, at)| at.elapsed() < Duration::from_secs(10));
-                if there && Some(&*now) == folder { if !waits || said.is_some_and(|s| !s.0) { say(window, IDOK); said = Some((true, Instant::now())); } }
+                let settled = std::mem::replace(&mut arrived, there && Some(&*now) == folder) && arrived;
+                if arrived { if settled && (!waits || said.is_some_and(|s| !s.0)) { say(window, IDOK); said = Some((true, Instant::now())); } }
                 else if waits {}
                 else if there { went_wrong = true; }
                 // What is typed before it is ready is gone again, so OK comes a round later.
@@ -274,6 +278,7 @@ mod system {
         }
         !went_wrong
     }
+    const TDM_CLICK_BUTTON: u32 = WM_USER + 102;
     fn say(window: HWND, what: i32) { unsafe { PostMessageW(window, WM_COMMAND, what as WPARAM, 0); } }
     fn same(a: impl AsRef<Path>, b: &Path) -> bool { a.as_ref().canonicalize().unwrap() == b.canonicalize().unwrap() }
 
