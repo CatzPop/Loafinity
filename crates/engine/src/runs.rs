@@ -545,8 +545,8 @@ impl Heart {
             for r in runs.into_iter().filter(|r| !r.ended) {
                 let mut run = Run::new(c.id, (c.agent.clone(), talk), r.spec, r.log, r.pipe, self.keeper.clone(), r.read_pos);
                 run.unanswered = unanswered.remove(&run.spec.run.to_string()).unwrap_or_default();
-                // The engine may have died before the stop got there. One that has stopped already has nothing to stop.
-                if c.paused { run.order(CommandId::new(), ToAgent::Stop { command: CommandId::new() }); }
+                // The engine may have died before the stop got there. A question that came first stays: with a stop it would be gone, unseen.
+                if c.paused && c.asks.is_empty() && self.store.chat(c.id).is_ok_and(|c| c.is_some_and(|c| in_turn(&c))) { run.order(CommandId::new(), ToAgent::Stop { command: CommandId::new() }); }
                 self.connect(run, Duration::ZERO);
             }
         }
@@ -875,6 +875,9 @@ pub(crate) fn sent_in(store: &loaf_store::Store, chat: ChatId, run: RunId) -> lo
 pub(crate) fn no_answer(state: Option<AskState>) -> Problem {
     match state { None => Problem::NotThere { what: "question".into() }, Some(AskState::Gone) => Problem::AskGone, Some(_) => Problem::AlreadyAnswered }
 }
+
+/// In a turn, or about to begin one. Also when the list says "your turn", for a message of which nobody knows whether it arrived.
+pub(crate) fn in_turn(c: &SavedChat) -> bool { c.status.in_turn() || c.line.state == loaf_core::status::ChatState::Working }
 
 /// Whether a stop has anything to stop.
 pub(crate) fn busy(s: &Status) -> bool { s.in_turn() || s.open_asks().next().is_some() || matches!(s.state(), loaf_core::status::ChatState::Working | loaf_core::status::ChatState::Waiting) }

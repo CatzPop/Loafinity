@@ -171,6 +171,56 @@ async fn areas() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn projects() {
+    let e = Engine::start();
+    let (chat, garden) = (e.chat(FOLDER), at!("garden"));
+    let project = e.state().line(chat).project;
+    assert_eq!(e.does(&["project", "add", garden]).await, Command::AddProject { folder: garden.into() });
+    let added = e.state().picture.projects[1].id;
+    assert_eq!(e.does(&["project", "rename", garden, "Green"]).await, Command::RenameProject { project: added, name: "Green".into() });
+    assert_eq!(e.does(&["project", "order", "green", FOLDER]).await, Command::OrderProjects { projects: vec![added, project] });
+    let (areas, short) = (e.loaf(&["areas"]).await.out, chat.to_string()[28..].to_string());
+    assert!(areas.find("Green") < areas.find("shop"), "{areas}");
+    assert_eq!(e.does(&["project", "remove", "shop"]).await, Command::RemoveProject { project });
+    let hidden = e.loaf(&["list"]).await.out;
+    assert!(!hidden.contains(&short) && hidden.contains("1 in projects that were taken out of the list"), "{hidden}");
+    let all = e.loaf(&["list", "--all"]).await.out;
+    assert!(all.contains(&short) && all.contains("(taken out of the list)") && e.loaf(&["areas"]).await.out.contains("(taken out of the list)"), "{all}");
+    // What wants the user is never hidden.
+    e.state().add(chat, EventBody::Asked { ask: approval("r:1") });
+    assert!(e.loaf(&["list"]).await.out.contains("--allow"));
+    for wrong in [&["project", "order"][..], &["project", "remove", "nowhere"]] { assert_eq!(e.loaf(wrong).await.code, 2, "{wrong:?}"); }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn looked_pause_and_settings() {
+    let e = Engine::start();
+    let (chat, asks) = (e.chat(FOLDER), e.chat(FOLDER));
+    let (id, short) = (chat.to_string(), |c: ChatId| c.to_string()[28..].to_string());
+    e.state().line(chat).unseen = true;
+    e.state().add(asks, EventBody::Asked { ask: approval("r:1") });
+    assert!(e.loaf(&["list"]).await.out.contains("NOT LOOKED AT"));
+    assert_eq!(e.does(&["looked", &id, "--up-to", "3"]).await, Command::Looked { chat, seq: Some(3) });
+    assert_eq!(e.does(&["looked", &id]).await, Command::Looked { chat, seq: None });
+    assert!(!e.loaf(&["list"]).await.out.contains("NOT LOOKED AT"));
+
+    assert_eq!(e.loaf(&["pause"]).await.out, format!("done: {}\nleft as it is: {}\n", short(chat), short(asks)));
+    assert!(e.loaf(&["list"]).await.out.contains("PAUSED"));
+    // A message that is held until the user goes on is nothing to wait for.
+    e.state().add(chat, EventBody::MessageAdded { message: MessageId::new(), text: "later".into(), attachments: vec![] });
+    assert_eq!(e.loaf(&["watch", &id, "--until-rest"]).await.out, "you: later\n");
+    assert_eq!(e.loaf(&["go-on"]).await.out, format!("done: {}\nleft as it is: none\n", short(chat)));
+
+    let keep = |name: &str, value| Command::KeepSetting { screen: "window".into(), name: name.into(), value };
+    assert_eq!(e.does(&["settings", "window", "width", "280.5"]).await, keep("width", Some(json!(280.5))));
+    assert_eq!(e.does(&["settings", "window", "text", "large"]).await, keep("text", Some(json!("large"))));
+    assert_eq!(e.loaf(&["settings", "window"]).await.out, "text = \"large\"\nwidth = 280.5\n");
+    assert_eq!(e.does(&["settings", "window", "text", "--forget"]).await, keep("text", None));
+    assert_eq!(e.json(&["settings", "window"]).await, [json!({ "kind": "screen_settings", "settings": { "width": 280.5 } })]);
+    for wrong in [&["settings", "window", "text"][..], &["settings", "window", "--forget"], &["settings", "window", "text", "1", "--forget"]] { assert_eq!(e.loaf(wrong).await.code, 2, "{wrong:?}"); }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn list_history_and_search() {
     let e = Engine::start();
     let (chat, closed) = (e.chat(FOLDER), e.chat(FOLDER));

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 /// A chat with what only the engine needs.
 #[derive(Clone, Debug, PartialEq)]
-pub struct SavedChat { pub line: ChatLine, pub status: Status, /** Needed to resume it. */ pub session: Option<SessionId>, pub agent_version: Option<String> }
+pub struct SavedChat { pub line: ChatLine, pub status: Status, /** Needed to resume it. */ pub session: Option<SessionId>, pub agent_version: Option<String>, /** It is paused, and its turn was stopped for that. */ pub cut: bool }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct SavedAgent { pub setup: AgentSetup, pub tested: bool, pub abilities: Abilities, pub limits: Vec<Limit> }
@@ -90,11 +90,12 @@ impl Store {
         let id = ChatId(uuid(r, 0)?);
         let area: Option<[u8; 16]> = r.get(2)?;
         let l = line::read(&self.conn, id, &r.get::<_, String>(7)?)?;
+        let paused: i64 = r.get(9)?;
         let line = ChatLine {
             id, project: ProjectId(uuid(r, 1)?), area: area.map(|a| AreaId(uuid::Uuid::from_bytes(a))), agent: AgentId(r.get(3)?), title: l.title, state: l.status.state(), need: l.need, asks: l.asks,
-            running: l.status.running, model: l.model, effort: l.effort, permissions: l.permissions, folders: l.folders, tokens: l.tokens, costs_extra: r.get(6)?, unseen: r.get(8)?, paused: r.get(9)?, made: u(r.get(4)?), changed: u(r.get(5)?),
+            running: l.status.running, model: l.model, effort: l.effort, permissions: l.permissions, folders: l.folders, tokens: l.tokens, costs_extra: r.get(6)?, unseen: r.get(8)?, paused: paused > 0, made: u(r.get(4)?), changed: u(r.get(5)?),
         };
-        Ok(SavedChat { line, status: l.status, session: l.session, agent_version: l.agent_version })
+        Ok(SavedChat { line, status: l.status, session: l.session, agent_version: l.agent_version, cut: paused > 1 })
     }
 
     pub fn run(&self, run: RunId) -> Result<Option<Run>> { self.one(&format!("{RUN} WHERE id = ?"), [run.0.as_bytes()], saved_run) }

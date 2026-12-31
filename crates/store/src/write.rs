@@ -129,8 +129,9 @@ impl<'a> Writer<'a> {
     pub fn set_costs_extra(&self, chat: ChatId, extra: bool) -> Result<()> { self.change("chat", "UPDATE chats SET costs_extra = ? WHERE id = ?", params![extra, chat.0.as_bytes()]) }
     /// The user has seen it up to this event, or all of it. What isn't there yet can't have been seen.
     pub fn looked(&self, chat: ChatId, seq: Option<u64>) -> Result<()> { self.change("chat", "UPDATE chats SET seen_seq = max(seen_seq, min(last_seq, ?)) WHERE id = ?", params![seq.map_or(i64::MAX, n), chat.0.as_bytes()]) }
-    /// A message of the user, or closing it, takes this away by itself.
-    pub fn set_paused(&self, chat: ChatId, paused: bool) -> Result<()> { self.change("chat", "UPDATE chats SET paused = ? WHERE id = ?", params![paused, chat.0.as_bytes()]) }
+    /// `cut`: a turn is stopped for it, see [`crate::SavedChat::cut`]. A message of the user, or closing it, takes this away by itself.
+    pub fn pause(&self, chat: ChatId, cut: bool) -> Result<()> { self.change("chat", "UPDATE chats SET paused = max(paused, ?) WHERE id = ?", params![1 + i64::from(cut), chat.0.as_bytes()]) }
+    pub fn unpause(&self, chat: ChatId) -> Result<()> { self.change("chat", "UPDATE chats SET paused = 0 WHERE id = ?", [chat.0.as_bytes()]) }
     /// Its whole history goes, and pictures no other chat uses. How many tokens it used stays in the total.
     pub fn delete_chat(&self, chat: ChatId) -> Result<()> {
         let id = chat.0.as_bytes();

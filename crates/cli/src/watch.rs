@@ -9,7 +9,7 @@ pub struct Options { pub after: u64, /** Skip what is there already. */ pub only
 
 /// Whether anything more is to be expected without the user.
 #[derive(Default)]
-struct Rest { status: Status, /** Held by the engine, not given to the agent yet. */ held: HashSet<MessageId>, /** The agent ended while something is held. What comes of that is told right behind: the next agent, or a notice. */ ended: bool, /** Nothing goes out before the chat is resumed. */ paused: bool, /** Taken up by the agent, and the turn has not started yet. */ starting: HashSet<MessageId>, unclear: HashSet<MessageId> }
+struct Rest { status: Status, /** Held by the engine, not given to the agent yet. */ held: HashSet<MessageId>, /** The agent ended while something is held. What comes of that is told right behind: the next agent, or a notice. */ ended: bool, /** Nothing goes out before the chat is resumed. */ paused: bool, /** With all chats: the engine keeps what is held until the user wants it to go on. */ all_paused: bool, /** Taken up by the agent, and the turn has not started yet. */ starting: HashSet<MessageId>, unclear: HashSet<MessageId> }
 
 impl Rest {
     fn apply(&mut self, e: &EventBody) {
@@ -35,7 +35,7 @@ impl Rest {
             ChatState::Closed => true,
             // Waiting: work of its own goes on in the background, and then so does the chat.
             ChatState::Working | ChatState::Waiting => false,
-            _ => self.starting.is_empty() && !self.ended && (self.held.is_empty() || self.paused),
+            _ => self.starting.is_empty() && !self.ended && (self.held.is_empty() || self.paused || self.all_paused),
         }
     }
 }
@@ -67,6 +67,7 @@ pub async fn run(client: &mut Client, chat: ChatId, o: Options) -> Result<()> {
                 match client.ask_once(CommandId::new(), &Command::Watch { chat, after_seq: have }).await? { Some(r) => { r?; true } None => false }
             };
             if watching {
+                rest.all_paused = client.picture.chats.iter().any(|c| c.id == chat && c.paused);
                 if o.until_rest && have >= known && rest.reached() { return Ok(printer.break_line()?); }
                 while let Some(m) = client.next().await? {
                     match &m {
@@ -80,6 +81,10 @@ pub async fn run(client: &mut Client, chat: ChatId, o: Options) -> Result<()> {
                             if o.until_rest && e.seq >= known && rest.reached() { return Ok(printer.break_line()?); }
                         }
                         FromEngine::Live { chat: of, live } if *of == chat => if o.json { json(&m)?; } else { printer.live(live)?; },
+                        FromEngine::Chat { chat: line } if line.id == chat => {
+                            rest.all_paused = line.paused;
+                            if o.until_rest && last.unwrap_or(0) >= known && rest.reached() { return Ok(printer.break_line()?); }
+                        }
                         FromEngine::ChatDeleted { chat: of } if *of == chat => return gone(&mut printer, chat, o.json),
                         _ => {}
                     }

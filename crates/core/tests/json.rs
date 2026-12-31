@@ -145,7 +145,7 @@ fn screen_language() {
     for m in [FromEngine::AgentRemoved { agent: "x".into() }, FromEngine::Hello { protocol: 1, engine: "0.1.0".into(), picture: Box::new(picture) }, FromEngine::Event { event }, FromEngine::Live { chat, live: Live::Text { block: "b".into(), piece: "p".into() } }, FromEngine::Chat { chat: Box::new(line(ChatState::New)) }, FromEngine::ChatDeleted { chat }, FromEngine::Project { project }, FromEngine::AreaRemoved { area: area.id }, FromEngine::Area { area }, FromEngine::Agent { agent: Box::new(agent) }, FromEngine::Bye { reason: "r".into() }] { same(m); }
 }
 
-/// What an engine from before these fields said, and what a program from before them reads.
+/// What an engine from before these fields said.
 #[test]
 fn a_project_and_a_chat_as_they_were_before() {
     let id = ProjectId::new();
@@ -153,4 +153,30 @@ fn a_project_and_a_chat_as_they_were_before() {
     assert_eq!((old.place, old.removed), (0, false));
     let chat: ChatLine = serde_json::from_value(json!({ "id": ChatId::new(), "project": id, "agent": "x", "title": "T", "state": "done", "running": false, "made": 1, "changed": 2 })).unwrap();
     assert_eq!((chat.unseen, chat.paused), (false, false));
+}
+
+/// The other way round: a program from before these fields reads what an engine says now, and one of now what a later one says.
+#[test]
+fn a_field_that_is_new_doesnt_bother_an_older_program() {
+    /// A project and a chat as they were, those fields that were always there.
+    #[derive(serde::Deserialize)]
+    #[serde(tag = "kind", rename_all = "snake_case")]
+    enum Before { Project { project: OldProject }, Chat { chat: Box<OldChat> } }
+    #[derive(serde::Deserialize)]
+    struct OldProject { name: String, trusted: bool }
+    #[derive(serde::Deserialize)]
+    struct OldChat { title: String, state: ChatState, running: bool }
+    let id = ProjectId::new();
+    let project = Project { id, name: "P".into(), folder: "p".into(), trusted: true, place: 2, removed: true };
+    let chat = ChatLine { id: ChatId::new(), project: id, area: None, agent: "x".into(), title: "T".into(), state: ChatState::Done, need: None, asks: vec![], running: true, model: None, effort: None, permissions: Permissions::AskFirst, folders: vec![], tokens: tokens(), costs_extra: false, unseen: true, paused: true, made: 1, changed: 2 };
+    for now in [FromEngine::Project { project }, FromEngine::Chat { chat: Box::new(chat) }] {
+        let mut said = serde_json::to_value(&now).unwrap();
+        match serde_json::from_value(said.clone()).unwrap() {
+            Before::Project { project: p } => assert_eq!((p.name.as_str(), p.trusted), ("P", true)),
+            Before::Chat { chat: c } => assert_eq!((c.title.as_str(), c.state, c.running), ("T", ChatState::Done, true)),
+        }
+        let what = said["kind"].as_str().unwrap().to_string();
+        said[what]["from_later"] = json!({ "a": 1 });
+        assert_eq!(serde_json::from_value::<FromEngine>(said).unwrap(), now);
+    }
 }

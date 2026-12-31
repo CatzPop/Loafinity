@@ -85,16 +85,21 @@ pub fn chats(p: &Picture, mut all: Vec<ChatLine>, closed_too: bool) -> String {
     let before = all.len();
     all.retain(|c| closed_too || c.state != ChatState::Closed);
     let hidden = before - all.len();
+    // One in which something goes on is shown whatever the list says.
+    let removed = |c: &ChatLine| p.projects.iter().any(|x| x.id == c.project && x.removed);
+    let before = all.len();
+    all.retain(|c| closed_too || c.state.is_open() || !removed(c));
+    let out_of_list = before - all.len();
     let project = |c: &ChatLine| p.projects.iter().position(|x| x.id == c.project).unwrap_or(usize::MAX);
     all.sort_by_cached_key(|c| (project(c), area_path(p, c.area), std::cmp::Reverse(c.changed)));
     let (mut out, mut last) = (String::new(), None);
     for c in &all {
         let here = (project(c), area_path(p, c.area));
         if last.as_ref().is_none_or(|(x, _)| *x != here.0) {
-            out += &p.projects.get(here.0).map_or("? (a project this program doesn't know)\n".into(), |x| format!("{}  {}\n", one_line(&x.name), x.folder.display()));
+            out += &p.projects.get(here.0).map_or("? (a project this program doesn't know)\n".into(), |x| format!("{}  {}{}\n", one_line(&x.name), x.folder.display(), out_of(x)));
         }
         if !here.1.is_empty() && last.as_ref() != Some(&here) { out += &format!("  [{}]\n", here.1); }
-        let about: Vec<String> = [Some(c.agent.to_string()), c.model.clone(), c.effort.clone(), Some(permissions(c.permissions).into()), c.costs_extra.then(|| "COSTS EXTRA".into()), Some(ago(c.changed))].into_iter().flatten().collect();
+        let about: Vec<String> = [Some(c.agent.to_string()), c.model.clone(), c.effort.clone(), Some(permissions(c.permissions).into()), c.costs_extra.then(|| "COSTS EXTRA".into()), c.unseen.then(|| "NOT LOOKED AT".into()), c.paused.then(|| "PAUSED".into()), Some(ago(c.changed))].into_iter().flatten().collect();
         out += &format!("  {}  {:9}  {}  ({})\n", short(c.id), state(c.state), one_line(&c.title), one_line(&about.join(", ")));
         if let Some(Need::Reply(t) | Need::Decision(t) | Need::Waiting(t)) = &c.need { out += &indent(&format!("needs: {t}"), 12); }
         for a in &c.asks { out += &ask(c.id, a, 12); }
@@ -102,13 +107,16 @@ pub fn chats(p: &Picture, mut all: Vec<ChatLine>, closed_too: bool) -> String {
     }
     if all.is_empty() { out += "no chats\n"; }
     if hidden > 0 { out += &format!("{hidden} closed (--all shows them)\n"); }
+    if out_of_list > 0 { out += &format!("{out_of_list} in projects that were taken out of the list (--all shows them)\n"); }
     out
 }
+
+fn out_of(x: &Project) -> &'static str { if x.removed { "  (taken out of the list)" } else { "" } }
 
 pub fn areas(p: &Picture) -> String {
     let mut out = String::new();
     for x in &p.projects {
-        out += &format!("{}  {}  {}\n", short(x.id), one_line(&x.name), x.folder.display());
+        out += &format!("{}  {}  {}{}\n", short(x.id), one_line(&x.name), x.folder.display(), out_of(x));
         let mut lines: Vec<String> = p.areas.iter().filter(|a| a.project == x.id).map(|a| {
             format!("{}  ({}, {} chats)", area_path(p, Some(a.id)), short(a.id), p.chats.iter().filter(|c| c.area == Some(a.id)).count())
         }).collect();

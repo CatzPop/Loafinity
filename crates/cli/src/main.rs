@@ -168,9 +168,32 @@ enum What {
         #[arg(long, group = "setting", value_name = "FOLDER")]
         remove_folder: Vec<PathBuf>,
     },
+    /// Stop the turn of every chat, and hold the messages that wait
+    Pause,
+    /// Let every paused chat go on
+    GoOn,
+    /// The user has seen what is new in a chat
+    Looked {
+        chat: String,
+        /// Only up to this number
+        #[arg(long, value_name = "NUMBER")]
+        up_to: Option<u64>,
+    },
+    /// What a kind of screen keeps for itself, like its text size. With a value: keep it
+    Settings {
+        /// `window` or `phone`
+        screen: String,
+        #[arg(requires = "change")]
+        name: Option<String>,
+        /// As JSON; what isn't JSON is a text
+        #[arg(group = "change", allow_hyphen_values = true)]
+        value: Option<String>,
+        #[arg(long, group = "change", requires = "name")]
+        forget: bool,
+    },
     /// All chats, with what they need
     List {
-        /// Closed ones too (always so with --json)
+        /// Closed ones too, and those of projects that were taken out of the list (always so with --json)
         #[arg(long)]
         all: bool,
     },
@@ -228,6 +251,9 @@ enum What {
     /// Make, rename or remove an area
     #[command(subcommand)]
     Area(AreaWhat),
+    /// Add, rename, order or take out a project of the list
+    #[command(subcommand)]
+    Project(ProjectWhat),
     /// Put a chat in an area
     #[command(group = clap::ArgGroup::new("to").required(true))]
     File {
@@ -276,6 +302,17 @@ enum AgentWhat {
 
 #[derive(Clone, Copy, ValueEnum)]
 enum How { Acp, Claude }
+
+#[derive(Subcommand)]
+enum ProjectWhat {
+    /// It isn't trusted with that: see `loaf trust`
+    Add { folder: PathBuf },
+    Rename { project: String, name: String },
+    /// These first, in this order; the others behind them
+    Order { #[arg(required = true)] projects: Vec<String> },
+    /// Out of the list only: its chats and its folder stay
+    Remove { project: String },
+}
 
 #[derive(Subcommand)]
 enum AreaWhat {
@@ -424,6 +461,15 @@ async fn run(cli: Cli) -> Result<()> {
             let project = c.picture.chats.iter().find(|x| x.id == chat).map(|x| x.project);
             Command::File { chat, area: area.map(|a| find::area(&c.picture, project, &a)).transpose()? }
         }
+        What::Project(ProjectWhat::Add { folder }) => Command::AddProject { folder: find::absolute(&folder)? },
+        What::Project(ProjectWhat::Rename { project, name }) => Command::RenameProject { project: find::project(&c.picture, Some(&project))?, name },
+        What::Project(ProjectWhat::Order { projects }) => Command::OrderProjects { projects: projects.iter().map(|p| find::project(&c.picture, Some(p))).collect::<Result<_>>()? },
+        What::Project(ProjectWhat::Remove { project }) => Command::RemoveProject { project: find::project(&c.picture, Some(&project))? },
+        What::Pause => Command::PauseAll,
+        What::GoOn => Command::GoOn,
+        What::Looked { chat, up_to } => Command::Looked { chat: find::chat(&c.picture, &chat)?, seq: up_to },
+        What::Settings { screen, name: None, .. } => Command::ScreenSettings { screen },
+        What::Settings { screen, name: Some(name), value, .. } => Command::KeepSetting { screen, name, value: value.map(|v| serde_json::from_str(&v).unwrap_or_else(|_| v.into())) },
         What::Area(AreaWhat::Add { name, project, parent }) => {
             let project = find::project(&c.picture, project.as_deref())?;
             Command::AddArea { project, name, parent: parent.map(|a| find::area(&c.picture, Some(project), &a)).transpose()? }
@@ -489,7 +535,7 @@ fn reply(p: &Picture, r: Reply, as_json: bool, all: bool) -> Result<()> {
         Reply::Agents { agents } => show::agents(&agents),
         Reply::PublicAgents { agents } => show::public(&agents),
         Reply::ProjectAdded { project } => format!("project {}\n", find::short(project)),
-        Reply::Did { chats, left } => format!("{} chats{}\n", chats.len(), if left.is_empty() { String::new() } else { format!(", and {} left as they are: {}", left.len(), left.iter().map(find::short).collect::<Vec<_>>().join(", ")) }),
+        Reply::Did { chats, left } => [("done", chats), ("left as it is", left)].into_iter().map(|(what, all)| format!("{what}: {}\n", if all.is_empty() { "none".into() } else { all.iter().map(find::short).collect::<Vec<_>>().join(", ") })).collect(),
         Reply::ScreenSettings { settings } => settings.iter().map(|(k, v)| format!("{} = {}\n", show::clean(k), show::clean(&v.to_string()))).collect(),
     })
 }

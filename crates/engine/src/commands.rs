@@ -205,7 +205,7 @@ impl Heart {
         if let Some(r) = &run { events.push(EventBody::RunStarted { run: r.spec.run, resumed: r.spec.resume.is_some() }); }
         let events = self.store.write(|w| {
             if let Some(r) = &run { w.add_run(chat, &r.spec, &r.start.spec.log, &r.start.spec.pipe, at)?; }
-            w.set_paused(chat, false)?;
+            w.unpause(chat)?;
             let events = w.add_events(chat, at, events)?;
             w.command_done(id, at, &Ok(Reply::Ok))?;
             Ok(events)
@@ -238,7 +238,7 @@ impl Heart {
 
     /// The agent is started again without a new message. What still waits goes to it. `false`: it isn't known yet whether the last one is still
     /// there; the answer comes when it is, or when the next one is started.
-    fn resume(&mut self, id: CommandId, chat: ChatId) -> Result<bool, Problem> {
+    pub(crate) fn resume(&mut self, id: CommandId, chat: ChatId) -> Result<bool, Problem> {
         let (c, at) = (self.chat(chat)?, now());
         match self.run_of(chat) {
             Some(r) if r.ending_for_somebody() || r.given_up => return Err(failed("the agent of this chat is just being ended; try again in a moment")),

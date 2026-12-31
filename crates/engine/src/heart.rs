@@ -295,9 +295,10 @@ impl Heart {
     pub(crate) fn line_changed(&mut self, chat: ChatId) {
         match self.store.chat(chat) {
             Ok(Some(c)) => {
+                // It came back with what is new in this chat, maybe with something that doesn't show in its line.
+                let project = c.line.project;
+                if self.removed.contains(&project) && self.store.project(project).is_ok_and(|p| p.is_some_and(|p| !p.removed)) { self.project_changed(project); }
                 if self.lines.get(&chat).is_some_and(|old| ChatLine { changed: c.line.changed, ..old.clone() } == c.line) { return; }
-                // It came back with what is new in this chat.
-                if self.removed.contains(&c.line.project) { self.project_changed(c.line.project); }
                 self.tell_all(&FromEngine::Chat { chat: Box::new(c.line.clone()) });
                 self.lines.insert(chat, c.line);
             }

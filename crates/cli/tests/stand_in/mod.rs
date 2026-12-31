@@ -5,7 +5,7 @@
 
 use loaf_core::{command::*, event::*, ids::*, plugin::*, status::*};
 use loaf_pipe::{Listener, Writer};
-use std::{collections::HashMap, process::{Command as Program, Output, Stdio}, sync::{Arc, Mutex, MutexGuard}, time::Duration};
+use std::{collections::{BTreeMap, HashMap}, process::{Command as Program, Output, Stdio}, sync::{Arc, Mutex, MutexGuard}, time::Duration};
 use tokio::{sync::{Notify, mpsc}, task::JoinHandle};
 
 #[derive(Default)]
@@ -32,6 +32,7 @@ pub struct State {
     /// It can't run, and tells everybody this instead of hello.
     pub bye: Option<String>,
     pub public: Vec<PublicAgent>,
+    settings: BTreeMap<String, serde_json::Value>,
     screens: Vec<Screen>,
 }
 
@@ -101,7 +102,7 @@ impl State {
         use Command as C;
         let looks = matches!(command, C::List | C::Agents | C::PublicAgents | C::Usage { .. } | C::Search { .. } | C::History { .. } | C::Watch { .. });
         if !looks && let Some(p) = self.refuse.take() { return Err(p); }
-        let of = match &command { C::Send { chat, .. } | C::TakeBack { chat, .. } | C::Settle { chat, .. } | C::Answer { chat, .. } | C::Stop { chat } | C::Resume { chat } | C::Close { chat } | C::Delete { chat } | C::Set { chat, .. } | C::Rename { chat, .. } | C::File { chat, .. } | C::Watch { chat, .. } | C::History { chat, .. } => Some(*chat), _ => None };
+        let of = match &command { C::Send { chat, .. } | C::TakeBack { chat, .. } | C::Settle { chat, .. } | C::Answer { chat, .. } | C::Stop { chat } | C::Resume { chat } | C::Close { chat } | C::Delete { chat } | C::Set { chat, .. } | C::Rename { chat, .. } | C::File { chat, .. } | C::Looked { chat, .. } | C::Watch { chat, .. } | C::History { chat, .. } => Some(*chat), _ => None };
         if of.is_some_and(|of| !self.picture.chats.iter().any(|c| c.id == of)) { return Err(Problem::NotThere { what: "chat".into() }); }
         self.done.push(command.clone());
         Ok(match command {
@@ -152,8 +153,23 @@ impl State {
             }
             C::Agents => Reply::Agents { agents: self.picture.agents.clone() },
             C::PublicAgents => Reply::PublicAgents { agents: self.public.clone() },
-            // `loaf` has no words for these yet.
-            C::AddProject { .. } | C::RenameProject { .. } | C::OrderProjects { .. } | C::RemoveProject { .. } | C::Looked { .. } | C::PauseAll | C::GoOn | C::KeepSetting { .. } | C::ScreenSettings { .. } => Reply::Ok,
+            C::AddProject { folder } => {
+                let project = ProjectId::new();
+                self.picture.projects.push(Project { id: project, name: folder.file_name().unwrap().to_string_lossy().into(), folder, trusted: false, place: 0, removed: false });
+                Reply::ProjectAdded { project }
+            }
+            C::RenameProject { project, name } => { self.picture.projects.iter_mut().find(|p| p.id == project).unwrap().name = name; Reply::Ok }
+            C::OrderProjects { projects } => { self.picture.projects.sort_by_key(|p| projects.iter().position(|x| *x == p.id).unwrap_or(usize::MAX)); Reply::Ok }
+            C::RemoveProject { project } => { self.picture.projects.iter_mut().find(|p| p.id == project).unwrap().removed = true; Reply::Ok }
+            C::Looked { chat, .. } => { self.line(chat).unseen = false; Reply::Ok }
+            pause @ (C::PauseAll | C::GoOn) => {
+                let pause = pause == C::PauseAll;
+                let (chats, left) = self.picture.chats.iter_mut().filter(|c| c.paused != pause).partition::<Vec<_>, _>(|c| c.asks.is_empty());
+                let left = left.into_iter().map(|c| c.id).collect();
+                Reply::Did { chats: chats.into_iter().map(|c| { c.paused = pause; c.id }).collect(), left }
+            }
+            C::KeepSetting { name, value, .. } => { match value { Some(v) => self.settings.insert(name, v), None => self.settings.remove(&name) }; Reply::Ok }
+            C::ScreenSettings { .. } => Reply::ScreenSettings { settings: self.settings.clone() },
             C::TrustFolder { .. } | C::Unwatch { .. } | C::AskAgent { .. } | C::AddAgent { .. } | C::RemoveAgent { .. } | C::SetTested { .. } | C::Quit { .. } => Reply::Ok,
         })
     }

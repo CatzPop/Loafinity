@@ -124,7 +124,7 @@ impl Writer<'_> {
             }
             saved.push(Event { pos: u(pos), chat, seq: u(seq), at, origin, body });
         }
-        self.run("UPDATE chats SET last_seq = ?, line = ?, changed = max(changed, ?), end_seq = max(end_seq, ?), paused = paused AND NOT ? WHERE id = ?", params![seq, serde_json::to_string(&line)?, n(changed), ended, by_user, id])?;
+        self.run("UPDATE chats SET last_seq = ?, line = ?, changed = max(changed, ?), end_seq = max(end_seq, ?), paused = CASE WHEN ? THEN 0 ELSE paused END WHERE id = ?", params![seq, serde_json::to_string(&line)?, n(changed), ended, by_user, id])?;
         // Together with that, so that nothing the user should know of is ever hidden with its project.
         if by_user && line.status.state() != ChatState::Closed || line.status.state().is_open() { self.run("UPDATE projects SET removed = 0 WHERE id = ? AND removed", [project.as_bytes()])?; }
         Ok(saved)
