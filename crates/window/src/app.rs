@@ -179,6 +179,7 @@ impl App {
     /// The window is closed. Chats go on.
     pub fn end(mut self) {
         self.keep(None);
+        if let Engine::Real(v) = &self.engine { self.screens.compose.keep(&v.known(), &self.engine, None); }
         if let Engine::Real(v) = self.engine { v.finish(Duration::from_secs(1)); }
     }
 
@@ -195,6 +196,7 @@ impl App {
         let mut here = Here { known, engine: &self.engine, now, first, page, just_opened, open: (page == Page::Chats).then(|| self.open.panes.chat()).flatten(), place: self.place, arrived: false, go: vec![] };
         let (mut bars, mut place) = (vec![], Rect::NOTHING);
         self.screens.system.frame(ctx, &mut here);
+        self.screens.compose.frame(ctx, &here);
         egui::CentralPanel::default().frame(egui::Frame::new().fill(BACK)).show(ctx, |ui| {
             let all = ui.max_rect();
             if !known.told { return waiting(ui, &here, all); }

@@ -1,11 +1,12 @@
 //! The box under a chat: a message with files and pictures, how it goes out, and what can be set for the chat.
 //!
 //! What isn't sent yet is kept by the engine as a setting of this screen, one for each chat, so it is there again after a restart of the window.
+//! [`State::frame`] runs each frame, whatever is shown, so a message that waits for its pictures goes out also behind another page.
 //! Nothing here waits: files, the clipboard and the picker have threads of their own, and what they bring comes in through [`Post`].
 
 use crate::here::*;
 use egui::{Context, Event as Input, Frame, Id, Key, KeyboardShortcut, Margin, Modifiers, Stroke, TextBuffer, TextEdit, Ui, vec2};
-use loaf_core::{command::*, event::*, ids::*, plugin::{Abilities, ImageData}};
+use loaf_core::{command::*, event::*, ids::*, plugin::{Abilities, ImageData}, status::ChatState};
 use loaf_look::*;
 use loaf_view::{How, Known, Link};
 use serde::{Deserialize, Serialize};
@@ -18,6 +19,8 @@ const KEEP: f64 = 1.0;
 const MOST_KEPT: usize = 200 << 10;
 /// What the engine takes for one message.
 const BIGGEST: u64 = 35 << 20;
+/// The same as base64, for all of them together (`fits` in the engine's `commands.rs`).
+const MOST_SENT: usize = loaf_core::keeper::MAX_LINE - (1 << 20);
 const TOO_BIG: &str = "too big: the pictures of a message can be 35 MB together";
 
 /// What it keeps between two frames.
@@ -31,6 +34,29 @@ pub struct State {
     tidy: bool,
     /// Of the key V: it went down as a letter, or brought text.
     v: bool,
+    /// What the user changed in the extra folders, for when it is refused. So few that they stay.
+    folders: BTreeMap<CommandId, Folders>,
+}
+
+/// Not the whole list: it may be another one by the time the user answers.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Folders { add: Vec<PathBuf>, out: Vec<PathBuf> }
+
+impl Folders {
+    /// This one, and then the other.
+    fn and(mut self, then: Self) -> Self {
+        self.add.retain(|f| !then.out.contains(f));
+        self.out.retain(|f| !then.add.contains(f));
+        self.add.extend(then.add);
+        self.out.extend(then.out);
+        self
+    }
+    fn tell(self, here: &Here, line: &ChatLine, all: &mut BTreeMap<CommandId, Self>) {
+        let now = extra(here.known, line);
+        let mut new: Vec<_> = now.iter().filter(|f| !self.out.contains(f)).cloned().collect();
+        for f in &self.add { if !new.contains(f) { new.push(f.clone()); } }
+        if new != now { all.insert(here.tell(Command::Set { chat: line.id, setting: Setting::Folders(new) }), self); }
+    }
 }
 
 /// A message that isn't sent yet.
@@ -42,6 +68,8 @@ struct Draft {
     read: bool,
     /// It couldn't be read, so nothing is written over it.
     locked: bool,
+    /// What the engine has of it, or was told last: what is known of its settings lags behind that.
+    kept: Option<Value>,
     too_long: bool,
     /// Since when something isn't kept yet.
     changed: Option<f64>,
@@ -55,8 +83,8 @@ struct Draft {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-struct With { what: Attachment, shown: String }
-struct Adding { id: CommandId, shown: String, mime: String }
+struct With { what: Attachment, shown: String, /** Of a picture, as base64. */ #[serde(default)] size: usize }
+struct Adding { id: CommandId, shown: String, mime: String, size: usize }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 struct Kept { #[serde(default)] text: String, #[serde(default)] with: Vec<With> }
@@ -99,28 +127,30 @@ impl Draft {
     fn begin(&mut self, kept: Option<&Value>, time: f64) {
         self.read = true;
         let Some(kept) = kept else { return };
+        self.kept = Some(kept.clone());
         let Ok(kept) = serde_json::from_value::<Kept>(kept.clone()) else { self.locked = true; return };
-        if !self.is_empty() { self.change(time); }
+        // With what was there it is another message than the one the user sent.
+        if !self.is_empty() { self.change(time); self.wants = None; }
         self.typed = if self.typed.is_empty() || kept.text.is_empty() { kept.text + &self.typed } else { format!("{}\n\n{}", kept.text, self.typed) };
         self.with.splice(0..0, kept.with);
     }
 
-    fn add(&mut self, what: Attachment, shown: String, time: f64) {
+    fn add(&mut self, what: Attachment, shown: String, size: usize, time: f64) {
         if self.with.iter().any(|w| w.what == what) { return; }
-        self.with.push(With { what, shown });
+        self.with.push(With { what, shown, size });
         self.change(time);
     }
 
     /// The engine said how it went with a picture. `false`: nothing yet.
-    fn picture(&mut self, shown: &str, mime: &str, how: &How, time: f64) -> bool {
+    fn picture(&mut self, a: &Adding, how: &How, time: f64) -> bool {
         let why = match how {
             How::OnItsWay | How::Saved(_) => return false,
-            How::Done(Reply::Image { name }) => { self.add(Attachment::Image { name: name.clone(), mime: mime.into() }, shown.into(), time); return true; }
+            How::Done(Reply::Image { name }) => { self.add(Attachment::Image { name: name.clone(), mime: a.mime.clone() }, a.shown.clone(), a.size, time); return true; }
             How::Done(_) => "the engine gave a strange answer".into(),
             How::Refused(p) => p.to_string(),
             How::NoAnswer => "the engine didn't answer".into(),
         };
-        self.fail(format!("{shown}: {why}"));
+        self.fail(format!("{}: {why}", a.shown));
         true
     }
     /// The message doesn't go out without what the user wanted in it.
@@ -140,11 +170,11 @@ impl Draft {
 impl State {
     pub fn show(&mut self, ui: &mut Ui, here: &mut Here, line: &ChatLine) {
         let (time, chat, id) = (ui.input(|i| i.time), line.id, Id::new(("message", line.id)));
-        self.collect(ui.ctx(), here, time);
         let can = here.known.agents.iter().find(|a| a.id == line.agent).map(|a| &a.abilities);
         let images = pictures(can);
         let d = self.drafts.entry(chat).or_default();
         if !d.read && let Some(s) = &here.known.settings { d.begin(s.get(&name(chat)), time); }
+        let folders = &mut self.folders;
 
         // Dropping gives no place, so it goes to the pane that was used last.
         let mine = here.open == Some(chat);
@@ -153,12 +183,11 @@ impl State {
         let played = matches!(here.engine, Engine::Played(_));
         if ui.memory(|m| m.has_focus(id)) && ui.input(|i| copied_no_text(&i.events, &mut self.v)) && !played { self.post.read(ui.ctx(), chat, d, images, |images| copied(images, true)); }
 
-        // After a quit, or with an engine that can't run, it stays in the box.
-        let on = !matches!(here.known.link, Link::Ended | Link::Trouble { .. });
-        let busy = line.state == loaf_core::status::ChatState::Working || !line.asks.is_empty();
+        let on = on(here.known);
+        let busy = line.state == ChatState::Working || !line.asks.is_empty() || line.state == ChatState::YourTurn && in_turn(here.known, chat);
         let mut act = None;
         column(ui, |ui| {
-            refusals(ui, here, chat);
+            refusals(ui, here, line, folders);
             if !d.trouble.is_empty() && notice(ui, &d.trouble.join("\n"), &[(Kind::Normal, "OK")]).is_some() { d.trouble.clear(); }
 
             let over = mine && ui.input(|i| !i.raw.hovered_files.is_empty());
@@ -169,7 +198,8 @@ impl State {
                 if attached(ui, d) { d.change(time); }
                 let hint = if over { "Let go to add it" } else if busy { "Say something while it works" } else { "Write a message" };
                 let (text, enter) = type_in(ui, id, hint, &mut d.typed);
-                if text.changed() { d.change(time); }
+                // What is typed on isn't finished, so what waits doesn't go out like that.
+                if text.changed() { d.change(time); d.wants = None; }
                 if enter { act = Some(Act::Send(When::Soon)); }
                 if d.locked { note(ui, "What you typed here before can't be read. It is left alone, so what you type now is gone when the window closes."); }
                 else if d.too_long { note(ui, "This is too long to be kept when the window closes."); }
@@ -197,6 +227,7 @@ impl State {
             }
             Some(Act::Stop) => { here.tell(Command::Stop { chat }); }
             Some(Act::Set(setting)) => { here.tell(Command::Set { chat, setting }); }
+            Some(Act::Out(folder)) => Folders { out: vec![folder], ..Folders::default() }.tell(here, line, folders),
             // Tests and pictures open nothing and leave the clipboard alone.
             Some(_) if played => {}
             Some(Act::Copied) => self.post.read(ui.ctx(), chat, d, images, |images| copied(images, false)),
@@ -207,9 +238,16 @@ impl State {
             }
             _ => {}
         }
-        // All that was waited for is there.
-        if on && !d.waits() && let Some(when) = d.wants { d.send(here, chat, when); }
-        self.keep(ui, here, time);
+        // `frame` comes before this one.
+        if d.changed.is_some() { ui.ctx().request_repaint(); }
+    }
+
+    /// Each frame, before anything is drawn: what came goes into its draft, what waited for it goes out, and what changed is kept.
+    pub fn frame(&mut self, ctx: &Context, here: &Here) {
+        let time = ctx.input(|i| i.time);
+        self.collect(ctx, here, time);
+        if on(here.known) { for (chat, d) in &mut self.drafts { if !d.waits() && here.known.chats.contains_key(chat) && let Some(when) = d.wants { d.send(here, *chat, when); } } }
+        if let Some(left) = self.keep(here.known, here.engine, Some(time)) { ctx.request_repaint_after(Duration::from_secs_f64(left)); }
     }
 
     /// What came from the threads and the engine since the last frame, also for chats that aren't shown now.
@@ -225,19 +263,20 @@ impl State {
                 }
                 Got::Folders(more) => {
                     self.picking = false;
-                    let mut all = extra(here.known, line);
-                    let before = all.len();
-                    for f in more { if !all.contains(&f) { all.push(f); } }
-                    if all.len() > before { here.tell(Command::Set { chat, setting: Setting::Folders(all) }); }
+                    Folders { add: more, ..Folders::default() }.tell(here, line, &mut self.folders);
                 }
                 Got::Read(all) => {
                     d.reading = d.reading.saturating_sub(1);
                     for one in all { match one {
                         Ok(Found::Path(p)) => match p.to_str() {
-                            Some(path) => d.add(Attachment::Path { path: path.into() }, p.file_name().map_or(path.into(), |n| n.to_string_lossy().into_owned()), time),
+                            Some(path) => d.add(Attachment::Path { path: path.into() }, p.file_name().map_or(path.into(), |n| n.to_string_lossy().into_owned()), 0, time),
                             None => d.fail(format!("{}: its name has letters that can't be passed on", p.display())),
                         },
-                        Ok(Found::Picture { shown, image }) => { let mime = image.mime.clone(); d.adding.push(Adding { id: here.ask(Command::AddImage { image }), shown, mime }); }
+                        Ok(Found::Picture { shown, image }) => {
+                            let (mime, size) = (image.mime.clone(), image.base64.len());
+                            if size + d.with.iter().map(|w| w.size).sum::<usize>() + d.adding.iter().map(|a| a.size).sum::<usize>() > MOST_SENT { d.fail(format!("{shown}: {TOO_BIG}")); continue; }
+                            d.adding.push(Adding { id: here.ask(Command::AddImage { image }), shown, mime, size });
+                        }
                         Err(why) => d.fail(why),
                     } }
                 }
@@ -246,7 +285,7 @@ impl State {
         for d in self.drafts.values_mut() {
             for a in std::mem::take(&mut d.adding) {
                 match here.known.asked.get(&a.id) {
-                    Some(asked) if d.picture(&a.shown, &a.mime, &asked.how, time) => here.forget(a.id),
+                    Some(asked) if d.picture(&a, &asked.how, time) => here.forget(a.id),
                     // Not in the picture of the engine yet, or still going.
                     _ => d.adding.push(a),
                 }
@@ -254,35 +293,45 @@ impl State {
         }
     }
 
-    /// Gives the engine what changed, a moment later, or at once when the box may be gone in the next frame: nobody calls it then.
-    fn keep(&mut self, ui: &Ui, here: &Here, time: f64) {
-        let Some(there) = &here.known.settings else { return };
-        if !self.tidy && here.known.told {
+    /// Gives the engine what changed, a moment later. `None`: now, as the window closes. Gives how long until there is something to keep.
+    pub fn keep(&mut self, known: &Known, engine: &Engine, time: Option<f64>) -> Option<f64> {
+        // After a quit nobody takes it: it goes to the next engine.
+        let there = known.settings.as_ref().filter(|_| known.link != Link::Ended)?;
+        if !self.tidy && known.told {
             self.tidy = true;
-            for old in there.keys().filter(|k| k.strip_prefix("draft ").and_then(|c| c.parse().ok()).is_some_and(|c| !here.known.chats.contains_key(&c))) { set(here, old, None); }
+            for old in there.keys().filter(|k| k.strip_prefix("draft ").and_then(|c| c.parse().ok()).is_some_and(|c| !known.chats.contains_key(&c))) { set(engine, old, None); }
         }
-        self.drafts.retain(|c, _| here.known.chats.contains_key(c));
-        let leaves = ui.input(|i| i.pointer.any_down() || i.modifiers.ctrl || i.modifiers.alt || i.modifiers.command || !i.focused || i.viewport().close_requested());
+        self.drafts.retain(|c, _| known.chats.contains_key(c));
+        let mut next: Option<f64> = None;
         for (chat, d) in &mut self.drafts {
             let Some(since) = d.changed.filter(|_| d.read && !d.locked) else { continue };
-            let left = KEEP - (time - since);
-            if left > 0.0 && !leaves { ui.ctx().request_repaint_after(Duration::from_secs_f64(left)); continue; }
+            let left = time.map_or(0.0, |t| KEEP - (t - since));
+            if left > 0.0 { next = Some(next.map_or(left, |n| n.min(left))); continue; }
             d.changed = None;
             let name = name(*chat);
             let value = if d.is_empty() { None } else { serde_json::to_value(Kept { text: d.typed.clone(), with: d.with.clone() }).ok() };
             let size = |v: &Value| v.to_string().len();
             d.too_long = value.as_ref().is_some_and(|v| size(v) + there.iter().filter(|(k, _)| **k != name).map(|(k, v)| k.len() + size(v) + 4).sum::<usize>() > MOST_KEPT);
-            if !d.too_long && there.get(&name) != value.as_ref() { set(here, &name, value); }
+            if !d.too_long && d.kept != value { set(engine, &name, value.clone()); d.kept = value; }
         }
+        next
     }
 }
 
-fn set(here: &Here, name: &str, value: Option<Value>) { here.tell(Command::KeepSetting { screen: crate::SCREEN.into(), name: name.into(), value }); }
+/// After a quit, or with an engine that can't run, a message stays in the box.
+fn on(known: &Known) -> bool { !matches!(known.link, Link::Ended | Link::Trouble { .. }) }
+
+/// Whether a turn runs. The state doesn't tell while nobody knows what became of a message: then it is "your turn" either way.
+fn in_turn(known: &Known, chat: ChatId) -> bool {
+    known.open.get(&chat).and_then(|o| o.events.iter().rev().find_map(|e| match e.body { EventBody::TurnStarted => Some(true), EventBody::TurnEnded { .. } | EventBody::RunEnded { .. } => Some(false), _ => None })).unwrap_or(false)
+}
+
+fn set(engine: &Engine, name: &str, value: Option<Value>) { engine.tell(Command::KeepSetting { screen: crate::SCREEN.into(), name: name.into(), value }); }
 
 /// Whether it can be given pictures. One that never ran has told nothing yet; then the engine finds out.
 fn pictures(can: Option<&Abilities>) -> bool { can.is_some_and(|c| c.images || *c == Abilities::default()) }
 
-enum Act { Send(When), Stop, Set(Setting), Files, Folder, Copied, Extra }
+enum Act { Send(When), Stop, Set(Setting), /** An extra folder that is taken out. */ Out(PathBuf), Files, Folder, Copied, Extra }
 
 /// The text, with a height that scrolls. Enter is done, Shift and Enter a new line.
 fn type_in(ui: &mut Ui, id: Id, hint: &str, typed: &mut String) -> (egui::Response, bool) {
@@ -380,7 +429,7 @@ fn settings(ui: &mut Ui, here: &Here, line: &ChatLine, can: &Abilities) -> Optio
         let words: Vec<&str> = std::iter::once("Add a folder it may work in").chain(out.iter().map(String::as_str)).collect();
         match menu(ui, &title, &words) {
             Some(0) => act = Some(Act::Extra),
-            Some(n) => act = Some(Act::Set(Setting::Folders(folders.into_iter().enumerate().filter(|(i, _)| i + 1 != n).map(|(_, f)| f).collect()))),
+            Some(n) => act = folders.into_iter().nth(n - 1).map(Act::Out),
             None => {}
         }
     }
@@ -415,7 +464,8 @@ fn buttons(ui: &mut Ui, d: &Draft, on: bool, busy: bool, stopping: bool, can: Op
 }
 
 /// What the user set or stopped here and the engine refused. (Messages that were refused stand in the chat.)
-fn refusals(ui: &mut Ui, here: &Here, chat: ChatId) {
+fn refusals(ui: &mut Ui, here: &Here, line: &ChatLine, changes: &mut BTreeMap<CommandId, Folders>) {
+    let (chat, mut asked) = (line.id, vec![]);
     for (id, a) in here.known.asked.iter() {
         let what = match &a.command {
             Command::Set { chat: c, setting } if *c == chat => match setting { Setting::Model(_) => "The model isn't changed", Setting::Effort(_) => "The effort isn't changed", Setting::Permissions(_) => "The permissions aren't changed", Setting::Folders(_) => "The extra folders aren't changed" },
@@ -424,10 +474,17 @@ fn refusals(ui: &mut Ui, here: &Here, chat: ChatId) {
         };
         let why = match &a.how {
             How::Refused(Problem::NotTrusted { folder }) => {
-                match notice(ui, &format!("Do you trust {}? An agent can read and change everything in it, and run what is in it.", folder.display()), &[(Kind::Normal, "I trust it"), (Kind::Main, "Leave it out")]) {
-                    Some(0) => { here.tell(Command::TrustFolder { folder: folder.clone() }); here.tell(a.command.clone()); here.forget(*id); }
-                    Some(_) => here.forget(*id),
-                    None => {}
+                // More than one change can wait for the same answer.
+                if asked.contains(&folder) { continue; }
+                asked.push(folder);
+                if let Some(n) = notice(ui, &format!("Do you trust {}? An agent can read and change everything in it, and run what is in it.", folder.display()), &[(Kind::Normal, "I trust it"), (Kind::Main, "Leave it out")]) {
+                    let mut all = Folders::default();
+                    for (id, _) in here.known.asked.iter().filter(|(_, a)| matches!(&a.command, Command::Set { chat: c, .. } if *c == chat) && matches!(&a.how, How::Refused(Problem::NotTrusted { folder: f }) if f == folder)) {
+                        all = all.and(changes.remove(id).unwrap_or_default());
+                        here.forget(*id);
+                    }
+                    if n == 0 { here.tell(Command::TrustFolder { folder: folder.clone() }); } else { all.add.retain(|f| f != folder); }
+                    all.tell(here, line, changes);
                 }
                 continue;
             }
@@ -534,7 +591,7 @@ mod tests {
     use egui::accesskit::Role;
     use std::{cell::RefCell, sync::Arc};
 
-    struct World { state: State, known: Known, engine: Engine, chat: ChatId, set_up: bool }
+    struct World { /** Something else is shown. */ behind: bool, state: State, known: Known, engine: Engine, chat: ChatId, set_up: bool }
     type Harness = egui_kittest::Harness<'static, World>;
 
     /// Only the box, for the chat with this number.
@@ -543,8 +600,9 @@ mod tests {
             if !std::mem::replace(&mut w.set_up, true) { loaf_look::apply(ctx); return loaf_look::set_less_movement(ctx, true); }
             let line = w.known.chats[&w.chat].clone();
             let mut here = Here { known: &w.known, engine: &w.engine, now: scene::NOW, first: false, page: Page::Chats, just_opened: false, open: Some(w.chat), place: None, arrived: false, go: vec![] };
-            egui::CentralPanel::default().show(ctx, |ui| w.state.show(ui, &mut here, &line));
-        }, World { state: State::default(), known, engine: Engine::Played(RefCell::default()), chat: chat(n), set_up: false });
+            w.state.frame(ctx, &here);
+            egui::CentralPanel::default().show(ctx, |ui| if !w.behind { w.state.show(ui, &mut here, &line) });
+        }, World { behind: false, state: State::default(), known, engine: Engine::Played(RefCell::default()), chat: chat(n), set_up: false });
         h.run_steps(4);
         h
     }
@@ -655,13 +713,105 @@ mod tests {
         let known = kept(&again);
         assert_eq!(known.settings.as_ref().unwrap().len(), 1, "what was sent doesn't come back");
 
-        // Just before a click or a shortcut that may lead away.
-        let mut h = harness(known, 5);
-        write(&mut h, "quick");
-        assert_eq!(keeps(&h), 0);
-        h.event(Input::PointerButton { pos: egui::pos2(5.0, 5.0), button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
-        h.run_steps(1);
-        assert_eq!(keeps(&h), 1);
+        // The user goes elsewhere, or closes the window.
+        for closes in [false, true] {
+            let mut h = harness(known.clone(), 5);
+            write(&mut h, "quick");
+            assert_eq!(keeps(&h), 0);
+            h.state_mut().behind = true;
+            if closes { let w = h.state_mut(); w.state.keep(&w.known, &w.engine, None); } else { h.run_steps(15); }
+            assert_eq!(keeps(&h), 1);
+        }
+    }
+
+    /// `known` doesn't show here what was just kept, as in the moment after it.
+    #[test]
+    fn a_draft_kept_just_before_enter_does_not_come_back() {
+        let mut h = harness(scene::known(false), 5);
+        write(&mut h, "sent");
+        h.run_steps(15);
+        assert_eq!(kept(&h).settings.unwrap().len(), 1);
+        press(&mut h, Modifiers::NONE, Key::Enter);
+        assert_eq!((sent(&h).len(), kept(&h).settings.unwrap().len()), (1, 0));
+    }
+
+    #[test]
+    fn after_a_quit_a_draft_waits_for_the_next_engine() {
+        let mut h = harness(scene::known(false), 5);
+        write(&mut h, "later");
+        h.state_mut().known.link = Link::Ended;
+        h.run_steps(20);
+        assert!(told(&h).is_empty());
+        h.state_mut().known.link = Link::Coming;
+        h.run_steps(2);
+        assert_eq!(kept(&h).settings.unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_message_that_waits_goes_out_behind_another_page_and_not_half() {
+        let mut h = harness(scene::known(false), 7);
+        write(&mut h, "look");
+        draft(&mut h).reading = 1;
+        press(&mut h, Modifiers::NONE, Key::Enter);
+        write(&mut h, " at");
+        draft(&mut h).reading = 0;
+        h.run_steps(3);
+        assert!(sent(&h).is_empty(), "the user types on");
+        draft(&mut h).reading = 1;
+        press(&mut h, Modifiers::NONE, Key::Enter);
+        h.state_mut().behind = true;
+        h.run_steps(3);
+        assert!(sent(&h).is_empty());
+        draft(&mut h).reading = 0;
+        h.run_steps(2);
+        assert_eq!(sent(&h), [("look at".into(), 0, When::Soon)]);
+    }
+
+    #[test]
+    fn pictures_that_are_too_big_together_are_refused_before_it_is_sent() {
+        let mut h = harness(scene::known(false), 7);
+        let c = h.state().chat;
+        for _ in 0..2 {
+            let image = ImageData { mime: "image/png".into(), base64: "A".repeat(30 << 20) };
+            h.state().state.post.tx.send((c, Got::Read(vec![Ok(Found::Picture { shown: "big.png".into(), image })]))).unwrap();
+            h.run_steps(2);
+        }
+        assert_eq!(told(&h).len(), 1);
+        h.get_by_label_contains("big.png: too big");
+    }
+
+    #[test]
+    fn stop_is_there_as_long_as_a_turn_runs() {
+        for (n, runs) in [(2, true), (4, false)] {
+            let mut known = scene::known(false);
+            // As with a message of which nobody knows whether it arrived.
+            Arc::make_mut(Arc::make_mut(&mut known.chats).get_mut(&chat(n)).unwrap()).state = ChatState::YourTurn;
+            assert_eq!(harness(known, n).query_by_role_and_label(Role::Button, "Stop").is_some(), runs);
+        }
+    }
+
+    #[test]
+    fn only_the_folders_that_were_picked_are_asked_again() {
+        let folders = |all: &[&str]| all.iter().map(PathBuf::from).collect::<Vec<_>>();
+        for (answer, first, then) in [("I trust it", Some("far"), folders(&["kept", "since", "far", "near"])), ("Leave it out", None, folders(&["kept", "since", "near"]))] {
+            let mut known = scene::known(false);
+            let line = |known: &mut Known, all| Arc::make_mut(Arc::make_mut(&mut known.chats).get_mut(&chat(0)).unwrap()).folders = all;
+            line(&mut known, folders(&["kept", "old"]));
+            let mut h = harness(known, 0);
+            // Two are picked, and one of them again beside the answer.
+            for more in [&["far", "near"][..], &["far"]] { h.state().state.post.tx.send((chat(0), Got::Folders(folders(more)))).unwrap(); h.run_steps(2); }
+            assert_eq!(set_to(&h), Setting::Folders(folders(&["kept", "old", "far"])));
+            let w = h.state_mut();
+            for id in w.state.folders.keys() { w.known = w.known.clone().refused(*id, Command::Set { chat: chat(0), setting: Setting::Folders(vec![]) }, Problem::NotTrusted { folder: "far".into() }); }
+            // Meanwhile one was taken out and one added.
+            line(&mut w.known, folders(&["kept", "since"]));
+            h.run_steps(2);
+            let before = told(&h).len();
+            click(&mut h, answer);
+            let new = told(&h).split_off(before);
+            assert_eq!(new.iter().find_map(|c| match c { Command::TrustFolder { folder } => folder.to_str(), _ => None }), first);
+            assert_eq!(new.last(), Some(&Command::Set { chat: chat(0), setting: Setting::Folders(then) }));
+        }
     }
 
     #[test]
@@ -729,8 +879,8 @@ mod tests {
         press(&mut h, Modifiers::NONE, Key::Enter);
         assert_eq!(sent(&h).len(), 1);
         let d = draft(&mut h);
-        d.adding.clear();
-        assert!(!d.picture("shot.png", "image/png", &How::OnItsWay, 0.0) && d.picture("shot.png", "image/png", &How::Done(Reply::Image { name: "abc".into() }), 0.0));
+        let shot = d.adding.pop().unwrap();
+        assert!(!d.picture(&shot, &How::OnItsWay, 0.0) && d.picture(&shot, &How::Done(Reply::Image { name: "abc".into() }), 0.0));
         h.run_steps(2);
         assert_eq!(sent(&h).last(), Some(&(String::new(), 1, When::Soon)));
 
@@ -738,7 +888,7 @@ mod tests {
         write(&mut h, "with it");
         let d = draft(&mut h);
         d.wants = Some(When::Soon);
-        assert!(d.picture("shot.png", "image/png", &How::Refused(Problem::CannotDo), 0.0));
+        assert!(d.picture(&shot, &How::Refused(Problem::CannotDo), 0.0));
         h.run_steps(2);
         assert_eq!(sent(&h).len(), 2);
         h.get_by_label_contains("shot.png: this agent can't do that");
@@ -749,7 +899,7 @@ mod tests {
     #[test]
     fn a_file_is_taken_out_by_a_click() {
         let mut h = harness(scene::known(false), 7);
-        for n in ["a.txt", "b.txt"] { draft(&mut h).add(Attachment::Path { path: n.into() }, n.into(), 0.0); draft(&mut h).add(Attachment::Path { path: n.into() }, n.into(), 0.0); }
+        for n in ["a.txt", "b.txt"] { for _ in 0..2 { draft(&mut h).add(Attachment::Path { path: n.into() }, n.into(), 0, 0.0); } }
         h.run_steps(2);
         click(&mut h, "a.txt  ×");
         assert_eq!(draft(&mut h).with.iter().map(|w| w.shown.as_str()).collect::<Vec<_>>(), ["b.txt"]);
