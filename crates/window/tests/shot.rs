@@ -93,3 +93,22 @@ fn zoomed_it_still_fills_the_picture() {
         assert_eq!([picture.get_pixel(299, 149).0, picture.get_pixel(272, 122).0, picture.get_pixel(268, 118).0], [[0xff; 4], [0xff; 4], [0, 0, 0, 0xff]]);
     }
 }
+
+/// Devices made and dropped side by side crashed the whole program.
+#[test]
+fn many_at_once() {
+    std::thread::scope(|s| for n in 1..=8 {
+        s.spawn(move || for _ in 0..4 {
+            let picture = shot::take(&Shot { width: 50 * n, height: 40, ..Shot::default() }, &egui::Context::default(), loaf_window::frame).unwrap();
+            assert_eq!((picture.dimensions(), picture.get_pixel(0, 0)), ((50 * n, 40), &BACK));
+        });
+    });
+}
+
+#[test]
+fn after_a_panic_and_inside_another() {
+    let small = Shot { width: 30, height: 30, ..Shot::default() };
+    let one = || shot::take(&small, &egui::Context::default(), loaf_window::frame).unwrap();
+    assert!(std::panic::catch_unwind(|| shot::take(&small, &egui::Context::default(), |_| panic!("made up"))).is_err());
+    shot::take(&small, &egui::Context::default(), |_| assert_eq!(one().dimensions(), (30, 30))).unwrap();
+}

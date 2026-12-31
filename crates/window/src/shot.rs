@@ -3,12 +3,14 @@
 //! Drawn by the same wgpu as in the window, but into memory. Nothing in here knows `eframe` or `winit`, so no window can come up. A processor's own
 //! drawing (WARP on Windows, lavapipe on Linux) goes before a graphics card: more alike between computers, and it takes nothing from what the user is doing.
 //!
+//! One device for the whole program, and one picture drawn at a time: with a device for each picture, tests side by side crashed inside WARP (6 of 25 runs).
+//!
 //! The caller brings the `Context`, with its fonts and style. What a frame asks of the system (copy, open a link) is dropped.
 
 use anyhow::{Context as _, Result, anyhow, ensure};
-use egui_wgpu::{RenderState, RendererOptions, ScreenDescriptor, WgpuConfiguration, WgpuSetup, WgpuSetupCreateNew, wgpu};
+use egui_wgpu::{RenderState, Renderer, RendererOptions, ScreenDescriptor, WgpuConfiguration, WgpuSetup, WgpuSetupCreateNew, wgpu};
 use image::{ImageFormat, RgbaImage};
-use std::{path::Path, sync::{Arc, mpsc}, time::Duration};
+use std::{path::Path, sync::{Arc, Mutex, PoisonError, mpsc}, time::Duration};
 
 /// So long for the drawing; a processor may need a while for a big picture.
 const PATIENCE: Duration = Duration::from_secs(30);
@@ -38,12 +40,12 @@ pub fn save(shot: &Shot, ctx: &egui::Context, file: &Path, draw: impl FnMut(&egu
 /// Takes the picture. `ctx` must be a fresh one, that hasn't drawn yet.
 pub fn take(shot: &Shot, ctx: &egui::Context, mut draw: impl FnMut(&egui::Context)) -> Result<RgbaImage> {
     ensure!(shot.scale.is_finite() && shot.scale > 0.0, "the scale of a picture must be more than 0");
-    let gpu = gpu()?;
-    let most = gpu.device.limits().max_texture_dimension_2d;
+    let most = with_gpu(|gpu| Ok(gpu.device.limits().max_texture_dimension_2d))?;
     let [width, height] = [shot.width, shot.height].map(|n| (n as f32 * shot.scale).round() as u32);
     ensure!((1..=most).contains(&width) && (1..=most).contains(&height), "a picture of {width} x {height} pixels can't be drawn: 1 to {most} each way");
 
-    let mut renderer = gpu.renderer.write();
+    // Not under the lock: `draw` is the caller's, and may take its time or a picture of its own.
+    let mut textures = Vec::new();
     let mut shapes = Vec::new();
     for left in (0..FRAMES).rev() {
         let mut input = egui::RawInput {
@@ -54,14 +56,24 @@ pub fn take(shot: &Shot, ctx: &egui::Context, mut draw: impl FnMut(&egui::Contex
         };
         input.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(shot.scale);
         let out = ctx.run(input, &mut draw);
-        for (id, delta) in &out.textures_delta.set { renderer.update_texture(&gpu.device, &gpu.queue, *id, delta); }
-        // The last frame still shows what it lets go.
-        if left > 0 { for id in &out.textures_delta.free { renderer.free_texture(id); } }
+        textures.push(out.textures_delta);
         shapes = out.shapes;
     }
     let scale = ctx.pixels_per_point();
     let shapes = ctx.tessellate(shapes, scale);
     let screen = ScreenDescriptor { size_in_pixels: [width, height], pixels_per_point: scale };
+    with_gpu(|gpu| paint(gpu, &textures, &shapes, &screen))
+}
+
+fn paint(gpu: &RenderState, textures: &[egui::TexturesDelta], shapes: &[egui::ClippedPrimitive], screen: &ScreenDescriptor) -> Result<RgbaImage> {
+    let [width, height] = screen.size_in_pixels;
+    // Of its own: the names of textures are the caller's `Context`'s.
+    let mut renderer = Renderer::new(&gpu.device, gpu.target_format, RendererOptions::PREDICTABLE);
+    for (n, delta) in textures.iter().enumerate() {
+        for (id, image) in &delta.set { renderer.update_texture(&gpu.device, &gpu.queue, *id, image); }
+        // The last frame still shows what it lets go.
+        if n + 1 < textures.len() { for id in &delta.free { renderer.free_texture(id); } }
+    }
 
     let size = wgpu::Extent3d { width, height, depth_or_array_layers: 1 };
     let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
@@ -84,7 +96,7 @@ pub fn take(shot: &Shot, ctx: &egui::Context, mut draw: impl FnMut(&egui::Contex
     });
 
     let mut encoder = gpu.device.create_command_encoder(&Default::default());
-    let first = renderer.update_buffers(&gpu.device, &gpu.queue, &mut encoder, &shapes, &screen);
+    let first = renderer.update_buffers(&gpu.device, &gpu.queue, &mut encoder, shapes, screen);
     {
         let view = texture.create_view(&Default::default());
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -97,7 +109,7 @@ pub fn take(shot: &Shot, ctx: &egui::Context, mut draw: impl FnMut(&egui::Contex
             })],
             ..Default::default()
         }).forget_lifetime();
-        renderer.render(&mut pass, &shapes, &screen);
+        renderer.render(&mut pass, shapes, screen);
     }
     encoder.copy_texture_to_buffer(
         texture.as_image_copy(),
@@ -115,7 +127,18 @@ pub fn take(shot: &Shot, ctx: &egui::Context, mut draw: impl FnMut(&egui::Contex
     RgbaImage::from_raw(width, height, pixels).ok_or_else(|| anyhow!("the picture came back in the wrong size"))
 }
 
-fn gpu() -> Result<RenderState> {
+/// Runs `work` with the program's one device, alone. After a failure the next picture gets a new device.
+fn with_gpu<T>(work: impl FnOnce(&RenderState) -> Result<T>) -> Result<T> {
+    static GPU: Mutex<Option<RenderState>> = Mutex::new(None);
+    let mut held = GPU.lock().unwrap_or_else(PoisonError::into_inner);
+    // Out of its place while it works, so a panic doesn't leave a broken one behind.
+    let gpu = held.take().map_or_else(open_gpu, Ok)?;
+    let done = work(&gpu)?;
+    *held = Some(gpu);
+    Ok(done)
+}
+
+fn open_gpu() -> Result<RenderState> {
     let mut setup = WgpuSetupCreateNew::default();
     // Every Windows can draw with DX12, also without a graphics card. The others there only take longer to start, and OpenGL makes a hidden window.
     setup.instance_descriptor.backends = if cfg!(windows) { wgpu::Backends::DX12 } else { wgpu::Backends::VULKAN | wgpu::Backends::METAL | wgpu::Backends::GL };

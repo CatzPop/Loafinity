@@ -45,7 +45,7 @@ auto-launch = "0.6"
 eframe = { version = "0.33.3", default-features = false, features = ["accesskit", "default_fonts", "wayland", "wgpu", "x11"] }
 egui = "0.33.3"
 egui-wgpu = "0.33.3"
-egui_kittest = { version = "0.33.3", features = ["eframe", "wgpu"] }
+egui_kittest = { version = "0.33.3", features = ["eframe"] }
 fontdb = "0.23"
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "webp"] }
 jiff = "1.1"
