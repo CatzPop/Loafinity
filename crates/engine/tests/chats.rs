@@ -127,8 +127,7 @@ async fn the_same_command_twice_does_it_once() {
     let w = World::new(Talk::Acp, json!({}));
     let chat: loaf_core::ids::ChatId = w.start("hello").parse().unwrap();
     w.at_rest(&chat.to_string());
-    let (mut r, mut to) = loaf_pipe::connect(w.pipe(), SOON).await.unwrap();
-    to.send(&ToEngine::Hello { protocol: PROTOCOL, screen: "test".into(), have_pos: None, watch: vec![] }).await.unwrap();
+    let (mut r, mut to) = hello(w.pipe(), vec![]).await;
     for command in [Command::Send { chat, text: "again".into(), attachments: vec![], when: When::Soon }, Command::Stop { chat }, Command::Close { chat }] {
         let id = loaf_core::ids::CommandId::new();
         for _ in 0..2 { to.send(&ToEngine::Do { id, command: command.clone() }).await.unwrap(); }

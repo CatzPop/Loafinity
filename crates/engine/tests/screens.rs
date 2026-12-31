@@ -1,5 +1,7 @@
 //! The real engine and somebody who talks to it. No window, no agent.
 
+mod world;
+
 use loaf_core::{command::*, ids::*};
 use std::{path::Path, process::{Child, Command as Program, Stdio}, time::Duration};
 
@@ -25,8 +27,7 @@ async fn ends(mut e: Engine) {
     }
 }
 async fn hello(pipe: &str) -> (loaf_pipe::Reader, loaf_pipe::Writer) {
-    let (mut r, mut w) = loaf_pipe::connect(pipe, SOON).await.unwrap();
-    w.send(&ToEngine::Hello { protocol: PROTOCOL, screen: "test".into(), have_pos: None, watch: vec![] }).await.unwrap();
+    let (mut r, w) = world::hello(pipe, vec![]).await;
     assert!(matches!(next(&mut r).await, FromEngine::Hello { protocol: PROTOCOL, .. }));
     (r, w)
 }
