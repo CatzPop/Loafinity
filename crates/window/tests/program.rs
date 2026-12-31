@@ -177,9 +177,11 @@ fn it_starts_the_engine_ends_at_once_and_comes_back_as_it_was() {
         assert_eq!(place(window), stood, "start {round}");
         // F6 goes to the next pane, so it is seen that there are two.
         let on = 1 - round;
+        let mut pressed = None::<Instant>;
         until("both chats are open again", || {
-            press(window, F6);
-            std::thread::sleep(Duration::from_millis(1500));
+            // Each press goes back to the other one, and only what stays for a second is kept: on a busy PC a press each second undid the one before for ever.
+            if pressed.is_none_or(|p| p.elapsed() > Duration::from_secs(20)) { press(window, F6); pressed = Some(Instant::now()); }
+            std::thread::sleep(Duration::from_millis(500));
             let panes = asks(&w, "", vec![], |k| Some(k.settings.as_ref()?.get("open")?["panes"].clone()));
             assert_eq!(panes["all"].as_array().unwrap().iter().map(|p| p["chat"].as_str().unwrap().to_owned()).collect::<Vec<_>>(), chats.iter().map(|c| c.0.to_string()).collect::<Vec<_>>());
             (panes["on"] == on).then_some(())
