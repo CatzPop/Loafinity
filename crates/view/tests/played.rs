@@ -258,7 +258,7 @@ async fn a_tool_in_the_background_keeps_what_it_printed() {
     eye.show(&[chat]);
     e.until("watched", |s| Engine::watched(s, chat)).await;
     for l in [piece("old", "one "), piece("cut", "{")] { e.state().live(chat, l); }
-    eye.until("both are there", |k| k.open[&chat].writing.len() == 2);
+    eye.until("both are there", |k| k.open.get(&chat).is_some_and(|c| c.writing.len() == 2));
     e.state().add(chat, ended(TurnEnd::Stopped));
     e.state().live(chat, piece("old", "two"));
     let k = eye.until("it is known what they are", |k| k.open[&chat].writing.len() == 1);
