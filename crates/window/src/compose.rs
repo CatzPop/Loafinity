@@ -173,7 +173,11 @@ impl State {
         let can = here.known.agents.iter().find(|a| a.id == line.agent).map(|a| &a.abilities);
         let images = pictures(can);
         let d = self.drafts.entry(chat).or_default();
-        if !d.read && let Some(s) = &here.known.settings { d.begin(s.get(&name(chat)), time); }
+        if !d.read && let Some(s) = &here.known.settings {
+            d.begin(s.get(&name(chat)), time);
+            // What was typed before this waited for it.
+            if d.changed.is_some() { ui.ctx().request_repaint(); }
+        }
         let folders = &mut self.folders;
 
         // Dropping gives no place, so it goes to the pane that was used last.
@@ -479,7 +483,14 @@ fn refusals(ui: &mut Ui, here: &Here, line: &ChatLine, changes: &mut BTreeMap<Co
                 // More than one change can wait for the same answer.
                 if asked.contains(&folder) { continue; }
                 asked.push(folder);
-                if let Some(n) = notice(ui, &format!("Do you trust {}? An agent can read and change everything in it, and run what is in it.", folder.display()), &[(Kind::Normal, "I trust it"), (Kind::Main, "Leave it out")]) {
+                // The user did, and it didn't work, as with a folder that is gone since.
+                let tried: Vec<_> = here.known.asked.iter().filter(|(_, a)| matches!(&a.command, Command::TrustFolder { folder: f } if f == folder)).filter_map(|(id, a)| match &a.how { How::Refused(p) => Some((*id, p.to_string())), How::NoAnswer => Some((*id, "the engine didn't answer".into())), _ => None }).collect();
+                let (words, yes) = match tried.last() {
+                    Some((_, why)) => (format!("{} can't be trusted: {why}.", folder.display()), "Try again"),
+                    None => (format!("Do you trust {}? An agent can read and change everything in it, and run what is in it.", folder.display()), "I trust it"),
+                };
+                if let Some(n) = notice(ui, &words, &[(Kind::Normal, yes), (Kind::Main, "Leave it out")]) {
+                    for (id, _) in tried { here.forget(id); }
                     let mut all = Folders::default();
                     for (id, _) in here.known.asked.iter().filter(|(_, a)| matches!(&a.command, Command::Set { chat: c, .. } if *c == chat) && matches!(&a.how, How::Refused(Problem::NotTrusted { folder: f }) if f == folder)) {
                         all = all.and(changes.remove(id).unwrap_or_default());
@@ -762,6 +773,23 @@ mod tests {
     }
 
     #[test]
+    fn what_was_typed_before_the_settings_came_is_kept_a_moment_after_them() {
+        let mut known = scene::known(false);
+        let settings = known.settings.take();
+        let mut h = harness(known, 5);
+        write(&mut h, "early");
+        // Its cursor would draw anew by itself.
+        let id = Id::new(("message", h.state().chat));
+        h.ctx.memory_mut(|m| m.surrender_focus(id));
+        h.run_steps(5);
+        h.state_mut().known.settings = settings;
+        h.step();
+        assert!(h.output().viewport_output[&egui::ViewportId::ROOT].repaint_delay <= Duration::from_secs_f64(KEEP));
+        h.run_steps(12);
+        assert_eq!(kept(&h).settings.unwrap()[&name(chat(5))]["text"], "early");
+    }
+
+    #[test]
     fn after_a_quit_a_draft_waits_for_the_next_engine() {
         let mut h = harness(scene::known(false), 5);
         write(&mut h, "later");
@@ -837,6 +865,28 @@ mod tests {
             let new = told(&h).split_off(before);
             assert_eq!(new.iter().find_map(|c| match c { Command::TrustFolder { folder } => folder.to_str(), _ => None }), first);
             assert_eq!(new.last(), Some(&Command::Set { chat: chat(0), setting: Setting::Folders(then) }));
+        }
+    }
+
+    /// Such as one that is gone since it was picked.
+    #[test]
+    fn a_folder_that_can_not_be_trusted_says_why_and_can_be_left_out() {
+        for (answer, trusts, then) in [("Try again", 1, vec!["far".into()]), ("Leave it out", 0, vec![])] {
+            let mut h = harness(scene::known(false), 0);
+            h.state().state.post.tx.send((chat(0), Got::Folders(vec!["far".into(), "near".into()]))).unwrap();
+            h.run_steps(2);
+            let w = h.state_mut();
+            let trust = Command::TrustFolder { folder: "far".into() };
+            for id in w.state.folders.keys() { w.known = w.known.clone().refused(*id, Command::Set { chat: chat(0), setting: Setting::Folders(vec![]) }, Problem::NotTrusted { folder: "far".into() }); }
+            w.known = w.known.clone().refused(CommandId::new(), trust.clone(), Problem::NotThere { what: "folder".into() });
+            h.run_steps(2);
+            h.get_by_label_contains("far can't be trusted: there is no such folder.");
+            assert!(h.query_by_label_contains("Do you trust").is_none(), "the same question again, without a word");
+            let before = told(&h).len();
+            click(&mut h, answer);
+            let new = told(&h).split_off(before);
+            assert_eq!(new.iter().filter(|c| **c == trust).count(), trusts);
+            assert_eq!(new.last(), Some(&Command::Set { chat: chat(0), setting: Setting::Folders([then, vec!["near".into()]].concat()) }));
         }
     }
 

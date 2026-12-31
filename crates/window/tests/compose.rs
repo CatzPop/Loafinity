@@ -1,5 +1,6 @@
 //! The box under a chat over a real engine and the fake agent: a picture that is dropped goes along, and what isn't sent is there at the next start.
 //! No window comes up: the frames are drawn into nothing. Nothing is sent but to a chat of the fake agent.
+//! The windows of the system to pick files in, and what was copied: only on Windows, where nobody sees it (`mod system`).
 
 #[allow(dead_code, reason = "the tests of the view use the rest")]
 #[path = "../../view/tests/world/mod.rs"]
@@ -90,3 +91,259 @@ fn a_picture_goes_along_and_what_is_not_sent_comes_back() {
 }
 
 impl Screen { fn known(&self) -> Arc<Known> { let Engine::Real(v) = &self.app.engine else { unreachable!() }; v.known() } }
+
+/// The picker comes up on a desktop of its own, so it is never in front of the user. What is copied goes to a window station of its own: that has its own
+/// clipboard, so the user's stays as it is. (There the picker doesn't come up at all.)
+#[cfg(windows)]
+mod system {
+    use super::*;
+    use egui_kittest::{Harness, kittest::Queryable};
+    use std::{ffi::{OsStr, c_void}, os::windows::{ffi::OsStrExt, io::AsRawHandle, process::CommandExt}, path::{Path, PathBuf}, process::{self, Stdio}, ptr::{null, null_mut}};
+    use windows_sys::{Win32::{Foundation::*, System::{StationsAndDesktops::*, Threading::*}, UI::WindowsAndMessaging::*}, core::BOOL};
+
+    /// What this start of the test program is for: not there, one of `Own`, or the place it should be in.
+    const ALONE: &str = "LOAF_TEST_ALONE";
+    #[derive(Clone, Copy, PartialEq)]
+    enum Own { Desktop, Clipboard }
+
+    fn wide(s: impl AsRef<OsStr>) -> Vec<u16> { s.as_ref().encode_wide().chain([0]).collect() }
+    fn name(of: *mut c_void) -> String {
+        let (mut text, mut n) = ([0_u16; 256], 0);
+        // SAFETY: it writes at most what fits.
+        assert!(unsafe { GetUserObjectInformationW(of, UOI_NAME, text.as_mut_ptr().cast(), size_of_val(&text) as u32, &mut n) } != 0, "{}", std::io::Error::last_os_error());
+        String::from_utf16_lossy(&text[..(n as usize / 2).saturating_sub(1)])
+    }
+    /// The station and the desktop of this thread.
+    fn place() -> String { unsafe { format!("{}\\{}", name(GetProcessWindowStation()), name(GetThreadDesktop(GetCurrentThreadId()))) } }
+
+    /// Starts this test again with a desktop or a station of its own, and checks how it ended. `true`: this is that start.
+    /// Twice, because only a program that is started there has all its threads there, also those of the system's window.
+    fn alone(test: &str, own: Own) -> bool {
+        let me = std::env::current_exe().unwrap();
+        match std::env::var(ALONE).as_deref() {
+            Err(_) => {
+                loaf_keeper::hold_all_for_a_test();
+                // Windows keeps the size of the picker for each program by its name, and this one's changes with each build.
+                let beside = tempfile::tempdir_in(me.parent().unwrap()).unwrap();
+                let named = beside.path().join("loaf-window-test.exe");
+                std::fs::hard_link(&me, &named).unwrap();
+                let mut said = tempfile::NamedTempFile::new().unwrap();
+                let out = || Stdio::from(said.as_file().try_clone().unwrap());
+                let done = process::Command::new(&named).args([test, "--exact", "--nocapture"]).env(ALONE, "new").creation_flags(CREATE_NO_WINDOW).stdin(Stdio::null()).stdout(out()).stderr(out()).status().unwrap();
+                let mut all = String::new();
+                std::io::Seek::rewind(&mut said).and_then(|()| std::io::Read::read_to_string(&mut said, &mut all)).unwrap();
+                assert!(done.success() && all.contains(DONE), "{done}\n{all}");
+                false
+            }
+            // SAFETY: every text ends with a 0 and lives until the call is over; a thread of a test has no windows.
+            Ok("new") => unsafe {
+                let fine = |yes: bool| assert!(yes, "{}", std::io::Error::last_os_error());
+                if own == Own::Clipboard {
+                    let station = CreateWindowStationW(null(), 0, GENERIC_ALL, null());
+                    fine(!station.is_null());
+                    fine(SetProcessWindowStation(station) != 0);
+                }
+                let desk = format!("loaf-test-{}", uuid::Uuid::new_v4());
+                fine(!CreateDesktopW(wide(&desk).as_ptr(), null(), null(), 0, GENERIC_ALL, null()).is_null());
+                let there = format!("{}\\{desk}", name(GetProcessWindowStation()));
+                let mut block: Vec<u16> = std::env::vars_os().filter(|(k, _)| k != ALONE).chain([(ALONE.into(), (&there).into())]).flat_map(|(mut k, v)| { k.push("="); k.push(v); wide(k) }).collect();
+                block.push(0);
+                let (mut desk, mut line) = (wide(&there), wide(format!("compose {test} --exact --nocapture")));
+                let start = STARTUPINFOW { cb: size_of::<STARTUPINFOW>() as u32, lpDesktop: desk.as_mut_ptr(), dwFlags: STARTF_USESTDHANDLES, hStdOutput: std::io::stdout().as_raw_handle(), hStdError: std::io::stderr().as_raw_handle(), ..std::mem::zeroed() };
+                let (mut p, mut code): (PROCESS_INFORMATION, u32) = (std::mem::zeroed(), 1);
+                fine(CreateProcessW(wide(me).as_ptr(), line.as_mut_ptr(), null(), null(), 1, CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT, block.as_ptr().cast(), null(), &start, &mut p) != 0);
+                WaitForSingleObject(p.hProcess, INFINITE);
+                GetExitCodeProcess(p.hProcess, &mut code);
+                std::process::exit(code as i32)
+            },
+            Ok(there) => {
+                // Else the user would see it, or lose what they copied: nothing is touched before this. On a new thread, as those that do it are.
+                assert_eq!(std::thread::spawn(place).join().unwrap(), there);
+                assert!(there.contains("\\loaf-test-") && (own == Own::Desktop || !there.to_lowercase().starts_with("winsta0")), "{there}");
+                true
+            }
+        }
+    }
+    /// So that a run without any test isn't taken for a good one.
+    const DONE: &str = "all of it was tried";
+
+    struct Window { app: App, known: Arc<Known>, set_up: bool }
+    type H = Harness<'static, Window>;
+
+    fn window(w: &world::World) -> H {
+        let mut engine = w.engine();
+        engine.env.push(("PATH".into(), w.shop().into()));
+        let view = View::start(Options { pipe: w.pipe.clone(), screen: SCREEN.into(), engine: Some(engine) }, || {}).unwrap();
+        Harness::builder().with_size(vec2(1280.0, 800.0)).with_step_dt(0.05).build_state(|ctx, w: &mut Window| {
+            if !std::mem::replace(&mut w.set_up, true) { loaf_look::apply(ctx); return loaf_look::set_less_movement(ctx, true); }
+            let Engine::Real(v) = &w.app.engine else { unreachable!() };
+            w.known = v.known();
+            w.app.frame(ctx, &w.known, 0);
+        }, Window { app: App::new(Engine::Real(view)), known: Arc::default(), set_up: false })
+    }
+    fn until<T>(h: &mut H, what: &str, f: impl Fn(&H) -> Option<T>) -> T {
+        let began = Instant::now();
+        loop {
+            h.step();
+            if let Some(t) = f(h) { return t; }
+            assert!(began.elapsed() < Duration::from_secs(120), "never: {what}\nthe windows {:?}\nasked {:?}", windows(), h.state().known.asked);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    fn see(h: &mut H, words: &str) { until(h, words, |h| h.query_by_label_contains(words).map(|_| ())); }
+    fn click(h: &mut H, words: &str) { h.get_by_label(words).click(); h.run_steps(3); }
+    fn add(h: &mut H, what: &str) { click(h, "Add"); click(h, what); }
+
+    unsafe extern "system" fn collect(window: HWND, to: LPARAM) -> BOOL {
+        // SAFETY: `to` is the list of `within`, which waits for this.
+        unsafe { &mut *(to as *mut Vec<HWND>) }.push(window);
+        1
+    }
+    /// The windows of this desktop, or the parts of one.
+    fn within(window: Option<HWND>) -> Vec<HWND> {
+        let mut all: Vec<HWND> = vec![];
+        let to = &raw mut all as LPARAM;
+        unsafe { if let Some(w) = window { EnumChildWindows(w, Some(collect), to); } else { EnumDesktopWindows(GetThreadDesktop(GetCurrentThreadId()), Some(collect), to); } }
+        all
+    }
+    fn class(window: HWND) -> String { let mut c = [0_u16; 64]; let n = unsafe { GetClassNameW(window, c.as_mut_ptr(), 64) }; String::from_utf16_lossy(&c[..n as usize]) }
+    fn words(window: HWND) -> String { let (mut t, mut n) = ([0_u16; 1024], 0); unsafe { SendMessageTimeoutW(window, WM_GETTEXT, 1024, t.as_mut_ptr() as LPARAM, SMTO_ABORTIFHUNG, 1000, &mut n); } String::from_utf16_lossy(&t[..n.min(1024)]) }
+    fn windows() -> Vec<(String, String)> { within(None).into_iter().filter(|w| unsafe { IsWindowVisible(*w) } != 0).map(|w| (class(w), words(w))).collect() }
+    fn picker(title: &str) -> Option<HWND> { within(None).into_iter().find(|w| unsafe { IsWindowVisible(*w) } != 0 && class(*w) == "#32770" && words(*w) == title) }
+
+    /// Types this into the box for a name and says OK, or Cancel without any. With the path of a folder it only goes there: OK again takes it.
+    fn answer(h: &mut H, title: &str, typed: Option<&str>) {
+        let window = until(h, title, |_| picker(title));
+        let began = Instant::now();
+        while picker(title).is_some() {
+            // It isn't ready at once.
+            assert!(began.elapsed() < Duration::from_secs(120), "it stays: {:?}\n{:?}", windows(), within(Some(window)).into_iter().map(|w| (class(w), unsafe { GetDlgCtrlID(w) }, words(w))).collect::<Vec<_>>());
+            let there = typed.is_some_and(|t| within(Some(window)).into_iter().any(|w| words(w) == format!("Address: {t}")));
+            if let Some(typed) = typed && !there && let Some(name) = within(Some(window)).into_iter().find(|w| class(*w) == "Edit" && unsafe { IsWindowVisible(*w) } != 0) {
+                let mut n = 0;
+                unsafe { SendMessageTimeoutW(name, WM_SETTEXT, 0, wide(typed).as_ptr() as LPARAM, SMTO_ABORTIFHUNG, 5000, &mut n); }
+            }
+            unsafe { PostMessageW(window, WM_COMMAND, if typed.is_some() { IDOK } else { IDCANCEL } as WPARAM, 0); }
+            for _ in 0..20 { h.step(); std::thread::sleep(Duration::from_millis(25)); }
+        }
+    }
+    fn same(a: impl AsRef<Path>, b: &Path) -> bool { a.as_ref().canonicalize().unwrap() == b.canonicalize().unwrap() }
+
+    /// With a chat open whose agent takes pictures.
+    fn chat(w: &world::World) -> H {
+        let chat = w.old_chat(vec![EventBody::TurnStarted, EventBody::TurnEnded { end: TurnEnd::Finished, need: None }]);
+        let mut h = window(w);
+        until(&mut h, "the chat comes up", |h| { let k = &h.state().known; (k.settings.is_some() && k.open.get(&chat).is_some_and(|o| o.ready)).then_some(()) });
+        h
+    }
+    /// What goes out now, with this text.
+    fn send(h: &mut H, words: &str) -> Vec<Attachment> {
+        let k = h.state().known.clone();
+        let id = Id::new(("message", *k.open.keys().next().unwrap()));
+        h.ctx.memory_mut(|m| m.request_focus(id));
+        h.run_steps(1);
+        h.event(Event::Text(words.into()));
+        h.run_steps(1);
+        click(h, "Send");
+        until(h, "it goes out", |h| with(&h.state().known, words))
+    }
+
+    #[test]
+    fn what_is_picked_goes_along() {
+        if !alone("system::what_is_picked_goes_along", Own::Desktop) { return; }
+        let w = world::World::new(Talk::Claude, &serde_json::json!({}));
+        let (shot, note, far) = (w.shop().join("shot.png"), w.shop().join("note.txt"), w.shop().with_file_name("far"));
+        image::RgbaImage::new(300, 200).save(&shot).unwrap();
+        std::fs::write(&note, "hello").unwrap();
+        std::fs::create_dir(&far).unwrap();
+        // Without the short names of old, as the picker shows it.
+        let far = PathBuf::from(far.canonicalize().unwrap().to_str().unwrap().trim_start_matches(r"\\?\"));
+        let mut h = chat(&w);
+
+        // Cancel brings nothing, and the next one still opens. It begins in the folder of the project.
+        add(&mut h, "Files");
+        answer(&mut h, "Add files", None);
+        add(&mut h, "Files");
+        answer(&mut h, "Add files", Some("\"shot.png\" \"note.txt\""));
+        see(&mut h, "shot.png  ×");
+        see(&mut h, "note.txt  ×");
+        add(&mut h, "Folder");
+        answer(&mut h, "Add folders", Some(far.to_str().unwrap()));
+        see(&mut h, "far  ×");
+        let went = send(&mut h, "picked");
+        let paths: Vec<_> = went.iter().filter_map(|a| if let Attachment::Path { path } = a { Some(path) } else { None }).collect();
+        assert!(went.len() == 3 && paths.len() == 2 && same(paths[0], &note) && same(paths[1], &far), "{went:?}");
+        println!("{DONE}");
+    }
+
+    fn paste(h: &mut H) {
+        let id = Id::new(("message", *h.state().known.open.keys().next().unwrap()));
+        h.ctx.memory_mut(|m| m.request_focus(id));
+        h.run_steps(1);
+        h.event(Event::Key { key: Key::V, physical_key: None, pressed: false, repeat: false, modifiers: Modifiers::COMMAND });
+        h.run_steps(1);
+    }
+    /// Of base64.
+    fn bytes(text: &str) -> Vec<u8> {
+        let six = |c: u8| match c { b'A'..=b'Z' => c - b'A', b'a'..=b'z' => c - b'a' + 26, b'0'..=b'9' => c - b'0' + 52, b'+' => 62, _ => 63 };
+        text.trim_end_matches('=').as_bytes().chunks(4).flat_map(|four| { let n = four.iter().fold(0u32, |n, c| n << 6 | u32::from(six(*c))) << (6 * (4 - four.len())); n.to_be_bytes()[1..four.len()].to_vec() }).collect()
+    }
+    #[link(name = "user32")]
+    unsafe extern "system" { fn OpenClipboard(window: HWND) -> BOOL; fn EmptyClipboard() -> BOOL; fn SetClipboardData(kind: u32, data: *mut c_void) -> *mut c_void; fn CloseClipboard() -> BOOL; }
+    #[link(name = "kernel32")]
+    unsafe extern "system" { fn GlobalAlloc(how: u32, size: usize) -> *mut c_void; fn GlobalLock(data: *mut c_void) -> *mut u8; fn GlobalUnlock(data: *mut c_void) -> BOOL; }
+    /// Copies one column of pixels as a plain bitmap, whose fourth byte means nothing and is 0.
+    fn old_bitmap(pixels: &[[u8; 4]]) {
+        let mut all: Vec<u8> = [40_u32, 1, pixels.len() as u32, 1 | 32 << 16, 0, 4 * pixels.len() as u32, 0, 0, 0, 0].iter().flat_map(|n| n.to_le_bytes()).collect();
+        // The lowest row comes first.
+        for [r, g, b, _] in pixels.iter().rev() { all.extend([*b, *g, *r, 0]); }
+        // SAFETY: as much is written as there is room for, and from then on it is the clipboard's.
+        unsafe {
+            let data = GlobalAlloc(2, all.len());
+            GlobalLock(data).copy_from(all.as_ptr(), all.len());
+            GlobalUnlock(data);
+            assert!(OpenClipboard(null_mut()) != 0 && EmptyClipboard() != 0 && !SetClipboardData(8, data).is_null() && CloseClipboard() != 0, "{}", std::io::Error::last_os_error());
+        }
+    }
+
+    #[test]
+    fn what_was_copied_goes_along() {
+        if !alone("system::what_was_copied_goes_along", Own::Clipboard) { return; }
+        let w = world::World::new(Talk::Claude, &serde_json::json!({}));
+        let note = w.shop().join("note.txt");
+        std::fs::write(&note, "hello").unwrap();
+        let mut h = chat(&w);
+        let mut board = arboard::Clipboard::new().unwrap();
+        let nothing = "No file or picture was copied.";
+
+        board.set_text("only words").unwrap();
+        add(&mut h, "What was copied");
+        see(&mut h, nothing);
+        click(&mut h, "OK");
+        board.set().file_list(&[&note]).unwrap();
+        add(&mut h, "What was copied");
+        see(&mut h, "note.txt  ×");
+        // Ctrl+V. Without words the window only gets the end of it.
+        let [red, blue] = [[200, 10, 20, 255], [5, 30, 220, 255]];
+        let picture = |pixels: [[u8; 4]; 2]| image::RgbaImage::from_raw(1, 2, pixels.concat()).unwrap();
+        board.set_image(arboard::ImageData { width: 1, height: 2, bytes: picture([red, blue]).into_raw().into() }).unwrap();
+        paste(&mut h);
+        see(&mut h, "Picture  ×");
+        let first = send(&mut h, "copied");
+        // As Paint or an old program copies it.
+        old_bitmap(&[red, blue]);
+        paste(&mut h);
+        see(&mut h, "Picture  ×");
+        let second = send(&mut h, "old");
+
+        assert!(matches!(&first[..], [Attachment::Path { path }, Attachment::Image { .. }] if same(path, &note)), "{first:?}");
+        assert!(w.kill_engine());
+        let data = w.engine().env.into_iter().find(|e| e.0 == "LOAF_DATA").unwrap().1;
+        let store = loaf_store::Store::open(Path::new(&data).join("history.db")).unwrap();
+        for (what, how) in [(&first[1], "png"), (&second[0], "bitmap")] {
+            let Attachment::Image { name, .. } = what else { panic!("{second:?}") };
+            assert_eq!(image::load_from_memory(&bytes(&store.image(name).unwrap().unwrap().base64)).unwrap().into_rgba8(), picture([red, blue]), "{how}");
+        }
+        println!("{DONE}");
+    }
+}
