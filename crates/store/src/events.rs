@@ -126,8 +126,8 @@ impl Writer<'_> {
                 EventBody::RunStarted { .. } | EventBody::Reopened => goes_on = true,
                 _ => {}
             }
-            // A question that goes with its agent belongs to that end.
-            if !matches!(body, EventBody::AskGone { .. }) { before = line.status.state(); }
+            // A question that goes with its agent belongs to that end, and its tool.
+            if !matches!(body, EventBody::AskGone { .. } | EventBody::ToolEnded { .. }) { before = line.status.state(); }
             // Not when a message was only taken up: its turn is about to begin.
             over |= matches!(&body, EventBody::TurnEnded { .. } | EventBody::RunEnded { .. }) || matches!(&body, EventBody::MessageMoved { state, .. } if !matches!(state, MessageState::Sent | MessageState::TakenUp));
             saved.push(Event { pos: u(pos), chat, seq: u(seq), at, origin, body });

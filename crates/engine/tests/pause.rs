@@ -15,7 +15,7 @@ fn script(grok: bool) -> Value {
         { "when": "hang", "do": [{ "text": "here I stay" }, { "hang": "quiet" }] },
         { "when": "run", "do": [{ "tool": { "name": "Bash", "input": { "command": "echo hi" }, "output": "hi", "ask": true } }] },
         { "when": "slow", "do": [{ "text": "one moment" }, { "wait_for": "ask" }, { "tool": { "name": "Bash", "input": { "command": "echo hi" }, "output": "hi", "ask": true } }, { "wait_for": "end" }, { "text": "all of it" }] },
-        { "when": "deaf", "do": [{ "text": "I hear nothing" }, { "hang": "deaf" }] },
+        { "when": "deaf", "do": [{ "text": "I hear nothing" }, { "tool": { "name": "Read", "output": "x" } }, { "hang": "deaf" }] },
     ] });
     if grok { s["grok"] = json!(true); }
     s
@@ -165,19 +165,21 @@ async fn a_question_that_came_while_no_engine_ran_stays_and_so_does_its_turn() {
 /// Its agent hasn't even said yet that it stopped.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_turn_the_user_is_just_stopping_is_not_told_to_go_on() {
-    let mut w = World::new(Talk::Claude, script(false));
-    let chat = w.start("deaf one");
-    wait_for("it speaks", || text(&w.history(&chat)) == "I hear nothing");
-    w.loaf(&["stop", &chat]);
-    for restart in [false, true] {
-        // A resume is answered when the log of the agent is read.
-        if restart { w.kill_engine(); w.start_engine(); w.loaf(&["resume", &chat]); }
-        let mut s = Screen::new(&w, vec![]).await;
-        assert_eq!(did(s.ask(Command::PauseAll).await), (vec![], vec![chat.parse().unwrap()]), "it may still do something");
-        assert_eq!(did(s.ask(Command::GoOn).await), (vec![], vec![]));
-        assert!(!w.line(&chat).paused);
+    for (talk, grok) in ALL {
+        let mut w = World::new(talk, script(grok));
+        let chat = w.start("deaf one");
+        wait_for("it is at work", || count(&w.history(&chat), |e| matches!(e, EventBody::ToolEnded { .. })) == 1);
+        w.loaf(&["stop", &chat]);
+        for restart in [false, true] {
+            // A resume is answered when the log of the agent is read.
+            if restart { w.kill_engine(); w.start_engine(); w.loaf(&["resume", &chat]); }
+            let mut s = Screen::new(&w, vec![]).await;
+            assert_eq!(did(s.ask(Command::PauseAll).await), (vec![], vec![chat.parse().unwrap()]), "it may still do something");
+            assert_eq!(did(s.ask(Command::GoOn).await), (vec![], vec![]));
+            assert!(!w.line(&chat).paused);
+        }
+        w.loaf(&["close", &chat]);
     }
-    w.loaf(&["close", &chat]);
 }
 
 /// The user resumes one chat of those that are paused: what waits in it goes, and nothing else is said to its agent.

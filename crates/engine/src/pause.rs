@@ -49,9 +49,7 @@ impl Heart {
 
     fn goes_on(&mut self, chat: ChatId) -> Result<(), Problem> {
         let Some(c) = self.store.chat(chat)? else { return Ok(()) };
-        // It wasn't stopped yet, and now it needn't be.
-        if c.to_stop && self.run_of(chat).is_some_and(|r| r.is_open() && !r.stopping()) { self.unpause(chat); return Ok(()); }
-        // The stop may still be on its way: then this goes to the agent after it. A message takes the mark away with it, and what waited goes first.
+        // The stop may still be on its way, or not even given: a word too much is better than work that is never gone on with. Then this goes to the agent after it. A message takes the mark away with it, and what waited goes first.
         let when = if c.status.works() { When::After } else { When::Soon };
         if c.cut && (when == When::After || c.line.state == ChatState::Stopped) { return self.send(CommandId::new(), chat, GO_ON.into(), vec![], when).map(|_| ()); }
         // Its agent ended meanwhile, and a message still waits.

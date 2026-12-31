@@ -432,6 +432,6 @@ fn the_end_of_an_agent_is_new_only_when_something_ended_with_it() {
     let (_dir, mut s) = store();
     let c = chat(&mut s);
     s.write(|w| w.add_events(c, 1, vec![ask("a")])).unwrap();
-    s.write(|w| w.add_events(c, 1, vec![EventBody::AskGone { ask: "a".into() }, died()])).unwrap();
+    s.write(|w| w.add_events(c, 1, vec![EventBody::AskGone { ask: "a".into() }, EventBody::ToolEnded { tool: "t".into(), ok: false, output: String::new(), files: vec![] }, died()])).unwrap();
     assert!(s.chat(c).unwrap().unwrap().line.unseen);
 }
