@@ -96,9 +96,9 @@ impl Screen { fn known(&self) -> Arc<Known> { let Engine::Real(v) = &self.app.en
 #[cfg(windows)]
 mod system {
     use super::*;
-    use egui_kittest::{Harness, kittest::Queryable};
+    use egui_kittest::{Harness, kittest::{NodeT, Queryable}};
     use std::{ffi::{OsStr, c_void}, os::windows::{ffi::OsStrExt, io::AsRawHandle, process::CommandExt}, path::{Path, PathBuf}, process::{self, Stdio}, ptr::{null, null_mut}};
-    use windows_sys::{Win32::{Foundation::*, System::{StationsAndDesktops::*, Threading::*}, UI::WindowsAndMessaging::*}, core::BOOL};
+    use windows_sys::{Win32::{Foundation::*, System::{StationsAndDesktops::*, Threading::*}, UI::{Input::KeyboardAndMouse::IsWindowEnabled, WindowsAndMessaging::*}}, core::BOOL};
 
     /// What this start of the test program is for: not there, one of `Own`, or the place it should be in.
     const ALONE: &str = "LOAF_TEST_ALONE";
@@ -159,10 +159,32 @@ mod system {
                 // Else the user would see it, or lose what they copied: nothing is touched before this. On a new thread, as those that do it are.
                 assert_eq!(std::thread::spawn(place).join().unwrap(), there);
                 assert!(there.contains("\\loaf-test-") && (own == Own::Desktop || !there.to_lowercase().starts_with("winsta0")), "{there}");
+                hush();
                 true
             }
         }
     }
+    #[link(name = "kernel32")]
+    unsafe extern "system" { fn LoadLibraryW(name: *const u16) -> *mut c_void; fn GetProcAddress(dll: *mut c_void, name: *const u8) -> *mut u8; fn VirtualProtect(at: *mut c_void, size: usize, how: u32, was: *mut u32) -> BOOL; }
+    /// What is on another desktop isn't seen, but it is heard: the picker beeps with each message, such as that there is no such folder. So in this program
+    /// the two functions of Windows that make a sound only say that they were called.
+    fn hush() {
+        extern "system" fn quiet() -> BOOL { eprintln!("a sound was held back"); 1 }
+        if cfg!(not(target_arch = "x86_64")) { return; }
+        // mov rax, quiet; jmp rax
+        let mut code = [0x48, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xe0];
+        code[2..10].copy_from_slice(&(quiet as *const () as u64).to_le_bytes());
+        for (dll, sound) in [("user32.dll", c"MessageBeep"), ("winmm.dll", c"PlaySoundW")] {
+            // SAFETY: both are longer than this, nothing calls them yet, and only this program sees the change.
+            unsafe {
+                let (at, mut was) = (GetProcAddress(LoadLibraryW(wide(dll).as_ptr()), sound.as_ptr().cast()), 0);
+                assert!(!at.is_null() && VirtualProtect(at.cast(), code.len(), PAGE_EXECUTE_READWRITE, &mut was) != 0, "{sound:?}: {}", std::io::Error::last_os_error());
+                at.copy_from(code.as_ptr(), code.len());
+                VirtualProtect(at.cast(), code.len(), was, &mut was);
+            }
+        }
+    }
+    const PAGE_EXECUTE_READWRITE: u32 = 0x40;
     /// So that a run without any test isn't taken for a good one.
     const DONE: &str = "all of it was tried";
 
@@ -183,10 +205,12 @@ mod system {
         loop {
             h.step();
             if let Some(t) = f(h) { return t; }
-            assert!(began.elapsed() < Duration::from_secs(120), "never: {what}\nthe windows {:?}\nasked {:?}", windows(), h.state().known.asked);
+            assert!(began.elapsed() < Duration::from_secs(120), "never: {what}\nthe windows {:?}\nasked {:?}\nseen {:?}", windows(), h.state().known.asked, seen(h));
             std::thread::sleep(Duration::from_millis(5));
         }
     }
+    /// All words on the page.
+    fn seen(h: &H) -> Vec<String> { h.query_all_by(|n| n.label().is_some_and(|l| !l.is_empty())).filter_map(|n| n.accesskit_node().label()).collect() }
     /// And a moment more: what is new moves the rest a frame later, away from under a click.
     fn see(h: &mut H, words: &str) { until(h, words, |h| h.query_by_label_contains(words).map(|_| ())); h.run_steps(3); }
     fn click(h: &mut H, words: &str) { h.get_by_label(words).click(); h.run_steps(3); }
@@ -209,22 +233,48 @@ mod system {
     fn windows() -> Vec<(String, String)> { within(None).into_iter().filter(|w| unsafe { IsWindowVisible(*w) } != 0).map(|w| (class(w), words(w))).collect() }
     fn picker(title: &str) -> Option<HWND> { within(None).into_iter().find(|w| unsafe { IsWindowVisible(*w) } != 0 && class(*w) == "#32770" && words(*w) == title) }
 
-    /// Types this into the box for a name and says OK, or Cancel without any. With the path of a folder it only goes there: OK again takes it.
-    fn answer(h: &mut H, title: &str, typed: Option<&str>) {
-        let window = until(h, title, |_| picker(title));
+    /// Opens a picker with these clicks, types this into its box for a name and says OK, or Cancel without any.
+    fn pick(h: &mut H, title: &str, typed: Option<&str>, clicks: impl Fn(&mut H)) {
         let began = Instant::now();
-        while picker(title).is_some() {
-            // It isn't ready at once.
-            assert!(began.elapsed() < Duration::from_secs(120), "it stays: {:?}\n{:?}", windows(), within(Some(window)).into_iter().map(|w| (class(w), unsafe { GetDlgCtrlID(w) }, words(w))).collect::<Vec<_>>());
-            let there = typed.is_some_and(|t| within(Some(window)).into_iter().any(|w| class(w) == "ToolbarWindow32" && words(w).ends_with(t)));
-            if let Some(typed) = typed && !there && let Some(name) = within(Some(window)).into_iter().find(|w| class(*w) == "Edit" && unsafe { IsWindowVisible(*w) } != 0) {
-                let mut n = 0;
-                unsafe { SendMessageTimeoutW(name, WM_SETTEXT, 0, wide(typed).as_ptr() as LPARAM, SMTO_ABORTIFHUNG, 5000, &mut n); }
-            }
-            unsafe { PostMessageW(window, WM_COMMAND, if typed.is_some() { IDOK } else { IDCANCEL } as WPARAM, 0); }
-            for _ in 0..20 { h.step(); std::thread::sleep(Duration::from_millis(25)); }
+        loop {
+            // The last one may be gone from the screen up to half a second before the page hears of it, and until then a click does nothing: so again.
+            clicks(h);
+            let clicked = Instant::now();
+            while picker(title).is_none() && clicked.elapsed() < Duration::from_secs(2) { h.step(); std::thread::sleep(Duration::from_millis(5)); }
+            if let Some(window) = picker(title) && answer(h, window, title, typed) { return; }
+            assert!(began.elapsed() < Duration::from_secs(120), "never: {title}\nthe windows {:?}\nseen {:?}", windows(), seen(h));
         }
     }
+    /// `false`: it was cancelled, as it went wrong.
+    ///
+    /// OK takes the folder the picker is in when the box for a name is empty, as it is until it is ready. With the path of a folder it goes there, puts the name of
+    /// the folder in the box, and OK takes it. One more OK on the way there leaves the path in the box, and then OK only goes there again, for ever.
+    fn answer(h: &mut H, window: HWND, title: &str, typed: Option<&str>) -> bool {
+        let folder = typed.map(Path::new).filter(|t| t.is_dir()).and_then(|t| t.file_name()?.to_str());
+        let (began, mut said, mut went_wrong) = (Instant::now(), None::<(bool, Instant)>, false);
+        while picker(title).is_some() {
+            assert!(began.elapsed() < Duration::from_secs(120), "it stays: {:?}\n{:?}", windows(), within(Some(window)).into_iter().map(|w| (class(w), unsafe { GetDlgCtrlID(w) }, words(w))).collect::<Vec<_>>());
+            let name = within(Some(window)).into_iter().find(|w| class(*w) == "Edit" && unsafe { IsWindowVisible(*w) } != 0);
+            // While it shows a message it can't be answered, and each OK would bring one more.
+            if unsafe { IsWindowEnabled(window) } == 0 {}
+            else if let Some(typed) = typed && !went_wrong {
+                let now = name.map(words).unwrap_or_default();
+                let there = folder.is_some() && within(Some(window)).into_iter().any(|w| class(w) == "ToolbarWindow32" && words(w).ends_with(typed));
+                // For when it fails.
+                println!("{title}, {:?}: {now:?} in the box, there: {there}, OK was said: {said:?}", began.elapsed());
+                let waits = said.is_some_and(|(_, at)| at.elapsed() < Duration::from_secs(10));
+                if there && Some(&*now) == folder { if !waits || said.is_some_and(|s| !s.0) { say(window, IDOK); said = Some((true, Instant::now())); } }
+                else if waits {}
+                else if there { went_wrong = true; }
+                // What is typed before it is ready is gone again, so OK comes a round later.
+                else if now == typed { say(window, IDOK); said = Some((false, Instant::now())); }
+                else if let Some(name) = name { let mut n = 0; unsafe { SendMessageTimeoutW(name, WM_SETTEXT, 0, wide(typed).as_ptr() as LPARAM, SMTO_ABORTIFHUNG, 5000, &mut n); } }
+            } else { say(window, IDCANCEL); }
+            for _ in 0..20 { h.step(); std::thread::sleep(Duration::from_millis(25)); }
+        }
+        !went_wrong
+    }
+    fn say(window: HWND, what: i32) { unsafe { PostMessageW(window, WM_COMMAND, what as WPARAM, 0); } }
     fn same(a: impl AsRef<Path>, b: &Path) -> bool { a.as_ref().canonicalize().unwrap() == b.canonicalize().unwrap() }
 
     /// With a chat open whose agent takes pictures.
@@ -259,21 +309,16 @@ mod system {
         let mut h = chat(&w);
 
         // Cancel brings nothing, and the next one still opens. It begins in the folder of the project.
-        add(&mut h, "Files");
-        answer(&mut h, "Add files", None);
-        add(&mut h, "Files");
-        answer(&mut h, "Add files", Some("\"shot.png\" \"note.txt\""));
+        pick(&mut h, "Add files", None, |h| add(h, "Files"));
+        pick(&mut h, "Add files", Some("\"shot.png\" \"note.txt\""), |h| add(h, "Files"));
         see(&mut h, "shot.png  ×");
         see(&mut h, "note.txt  ×");
-        add(&mut h, "Folder");
-        answer(&mut h, "Add folders", Some(far.to_str().unwrap()));
+        pick(&mut h, "Add folders", Some(far.to_str().unwrap()), |h| add(h, "Folder"));
         see(&mut h, "far  ×");
         // One it may work in too, that is gone when the user says so, and then there again.
         let extra = far.with_file_name("extra");
         std::fs::create_dir(&extra).unwrap();
-        click(&mut h, "Extra folders");
-        click(&mut h, "Add a folder it may work in");
-        answer(&mut h, "A folder the agent may work in", Some(extra.to_str().unwrap()));
+        pick(&mut h, "A folder the agent may work in", Some(extra.to_str().unwrap()), |h| { click(h, "Extra folders"); click(h, "Add a folder it may work in"); });
         see(&mut h, "Do you trust");
         std::fs::remove_dir(&extra).unwrap();
         click(&mut h, "I trust it");
@@ -306,15 +351,12 @@ mod system {
         let mut h = new_chat(&w);
         // Cancel changes nothing, and the next one still opens.
         for typed in [None, Some(garden.to_str().unwrap())] {
-            h.get_by_value("shop").click(); h.run_steps(3);
-            click(&mut h, "Another folder");
-            answer(&mut h, "Choose a folder to work in", typed);
+            pick(&mut h, "Choose a folder to work in", typed, |h| { h.get_by_value("shop").click(); h.run_steps(3); click(h, "Another folder"); });
             if typed.is_none() { h.run_steps(3); h.get_by_value("shop"); }
         }
         until(&mut h, "it is chosen", |h| h.query_by_value("garden").map(|_| ()));
         assert!(h.state().known.projects.values().any(|p| same(&p.folder, &garden)));
-        click(&mut h, "Add file");
-        answer(&mut h, "Add files", Some(w.shop().join("note.txt").to_str().unwrap()));
+        pick(&mut h, "Add files", Some(w.shop().join("note.txt").to_str().unwrap()), |h| click(h, "Add file"));
         see(&mut h, "note.txt");
         println!("{DONE}");
     }
