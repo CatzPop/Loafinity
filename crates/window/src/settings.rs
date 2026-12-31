@@ -11,6 +11,9 @@ use serde_json::{Value, json};
 /// The names of the settings the engine keeps for the window. `app.rs` has one more, `open`.
 const TEXT_SIZE: &str = "text_size";
 const SOUND: &str = "sound";
+const NUMBER: &str = "number";
+/// What can stand beside a chat, with the word it is kept as.
+const NUMBERS: [(&str, &str); 2] = [("Time", "time"), ("Tokens", "tokens")];
 
 fn setting<'a>(known: &'a Known, name: &str) -> Option<&'a Value> { known.settings.as_ref()?.get(name) }
 /// `None`: not known yet.
@@ -20,6 +23,8 @@ pub(crate) fn text_size(known: &Known) -> Option<TextSize> {
 }
 /// On, until the user puts it off.
 pub(crate) fn sound(known: &Known) -> bool { setting(known, SOUND).and_then(Value::as_bool).unwrap_or(true) }
+/// Beside a chat in the list stand its tokens, and not the time.
+pub(crate) fn tokens(known: &Known) -> bool { setting(known, NUMBER).is_some_and(|n| n == NUMBERS[1].1) }
 
 /// What it keeps between two frames.
 #[derive(Default)]
@@ -297,6 +302,11 @@ impl State {
         }, |ui| {
             let now = match &login { None => self.made_up_login, Some(Login::Is(on)) => *on, Some(Login::Trouble(_)) => { if button(ui, Kind::Small, "Look again").clicked() { system::login(None); } return } Some(Login::NotKnown) => return not_known(ui) };
             if let Some(on) = on_off(ui, "login", now) { self.made_up_login = on; system::login(Some(on)); }
+        });
+        line(ui, "number", |ui| { ui.label(text("Number beside each chat")); }, |ui| {
+            if here.known.settings.is_none() { return not_known(ui); }
+            let mut n = usize::from(tokens(here.known));
+            if choice(ui, "number", &NUMBERS.map(|n| n.0), &mut n).changed() { keep(NUMBER, json!(NUMBERS[n].1)); }
         });
     }
 }

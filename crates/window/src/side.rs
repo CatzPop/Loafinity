@@ -8,7 +8,7 @@
 //! Two things guard the user's answers. "Allow" is only offered when all that would be allowed can be read right there, else the button opens the chat. And
 //! it does nothing in the first half second at a place on the screen, so the second click of a double click never allows what came there meanwhile.
 
-use crate::{chat::clean, here::*};
+use crate::{chat::clean, here::*, settings};
 use egui::{Align, CursorIcon, Galley, Id, Key as Press, Layout, Rect, Sense, TextWrapMode, Ui, UiBuilder, WidgetInfo, WidgetText, WidgetType, pos2, vec2};
 use jiff::{Timestamp, tz::TimeZone};
 use loaf_core::{Millis, command::{ChatLine, Command, Problem, Project, Reply}, event::{Answer, AskWhat, ChoiceKind, Need}, ids::*, status::ChatState};
@@ -36,10 +36,6 @@ const TOLD: f64 = 2.0;
 /// What can be allowed from the list is at most so many lines, and never longer than this.
 const LINES_MOST: usize = 4;
 const LONG: usize = 400;
-
-/// The setting for what stands beside a chat, and its value for tokens instead of the time.
-const NUMBER: &str = "number";
-const TOKENS: &str = "tokens";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Filter { #[default] All, NeedsMe, Working }
@@ -167,7 +163,7 @@ impl State {
         self.open = here.open;
         let seen = |y: f32, high: f32| y + high > view.top() - MORE && y < view.bottom() + MORE;
         let zone = TimeZone::system();
-        let tokens = known.settings.as_ref().is_some_and(|s| s.get(NUMBER).is_some_and(|v| v == TOKENS));
+        let tokens = settings::tokens(known);
         let mut next: Option<Millis> = None;
         self.frame += 1;
 
@@ -583,14 +579,13 @@ fn window(name: &str) -> String { if name == "five_hour" { "5 hours".into() } el
 
 /// What stands on the right of a chat, and whether that is a time.
 fn right(c: &ChatLine, now: Millis, tokens: bool, zone: &TimeZone) -> (String, bool) {
-    if c.paused && c.state != ChatState::YourTurn || !matches!(c.state, ChatState::YourTurn | ChatState::Done) { return (word(c).into(), false); }
+    // Finished and not looked at yet: the word is the news.
+    if c.paused && c.state != ChatState::YourTurn || !matches!(c.state, ChatState::YourTurn | ChatState::Done) || c.state == ChatState::Done && c.unseen { return (word(c).into(), false); }
     let used = c.tokens.context.or_else(|| c.tokens.input.map(|n| n + c.tokens.output.unwrap_or(0)));
     match used.filter(|_| tokens) {
         Some(n) if n < 1000 => (n.to_string(), false),
         Some(n) if n < 1_000_000 => (format!("{}k", n / 1000), false),
         Some(n) => (format!("{:.1}M", n as f64 / 1e6), false),
-        // Finished and not looked at yet: the word is the news.
-        None if c.state == ChatState::Done && c.unseen => (word(c).into(), false),
         None => (when(now, c.changed, zone), true),
     }
 }
@@ -815,6 +810,103 @@ mod tests {
         assert_eq!([0, 59, 60, 180, 1440, 2880, 7 * 1440, 400 * 1440].map(ago), ["now", "59 min", "1 h", "3 h", "Yesterday", "Sunday", "23 Dec", "25 Nov 2024"]);
         assert_eq!(when(scene::NOW, scene::NOW + 1, &zone), "now", "another clock");
         assert_eq!([0, 90_000, 61 * MINUTE].map(until_other), [MINUTE, 30_000, 59 * MINUTE]);
+    }
+
+    #[test]
+    fn tokens_stand_beside_a_chat_when_the_user_wants_them() {
+        use loaf_core::event::Tokens;
+        let says = |context, input, output, change: fn(&mut ChatLine)| {
+            let mut c = (*scene::known(false).chats[&chat(4)]).clone();
+            (c.state, c.unseen, c.paused, c.changed) = (ChatState::Done, false, false, scene::NOW - 5 * MINUTE);
+            c.tokens = Tokens { context, input, output, ..Default::default() };
+            change(&mut c);
+            [false, true].map(|tokens| right(&c, scene::NOW, tokens, &TimeZone::UTC).0)
+        };
+        let number = |context, input, output| { let [time, tokens] = says(context, input, output, |_| ()); assert_eq!(time, "5 min"); tokens };
+        assert_eq!([number(Some(999), Some(5000), None), number(Some(1000), None, None), number(None, Some(41_000), Some(900)), number(Some(999_999), None, None), number(Some(1_250_000), None, None)], ["999", "1k", "41k", "999k", "1.2M"]);
+        assert_eq!(number(None, None, Some(7)), "5 min", "not known, so the time is better than nothing");
+        assert_eq!(says(Some(5000), None, None, |c| c.state = ChatState::YourTurn), ["5 min", "5k"]);
+        // What it does is said either way.
+        assert_eq!(says(Some(5000), None, None, |c| c.unseen = true), ["Done"; 2]);
+        assert_eq!(says(Some(5000), None, None, |c| c.paused = true), ["Paused"; 2]);
+        assert_eq!(says(Some(5000), None, None, |c| c.state = ChatState::Working), ["Working"; 2]);
+
+        // From the page to the list.
+        let mut h = window(with(|n, c| if n == 4 { c.state = ChatState::Done; c.unseen = false; c.tokens = Tokens { context: Some(123_456), ..Default::default() }; }), true);
+        assert!(find(&h, "123k").is_none());
+        h.key_press_modifiers(Modifiers::COMMAND, Press::Comma); h.run_steps(3);
+        let p = h.get_by_label("Time").rect().center(); click_at(&mut h, p); h.run_steps(3);
+        let p = h.get_by_label("Tokens").rect().center(); click_at(&mut h, p); h.run_steps(3);
+        let Engine::Played(t) = &h.state().app.engine else { unreachable!() };
+        let kept = t.borrow().iter().rev().find_map(|c| match c { Command::KeepSetting { name, value: Some(v), .. } if name == "number" => Some(v.clone()), _ => None }).expect("it is kept");
+        h.state_mut().known.settings = Some(Arc::new([("number".to_owned(), kept)].into()));
+        h.run_steps(2);
+        assert!(find(&h, "123k").is_some());
+    }
+
+    /// The list alone, to get at what it keeps for itself. The last one: the fonts are there from the second frame on.
+    type Alone = (State, Engine, Known, bool);
+    #[test]
+    fn a_picked_folder_is_added_and_all_projects_are_shown() {
+        let one = *scene::known(false).projects.keys().next().unwrap();
+        let begin = || State { only: Some(one), filter: Filter::Working, ..State::default() };
+        let mut h = Harness::builder().with_size(vec2(310.0, 800.0)).build_ui_state(|ui, (s, engine, known, set_up): &mut Alone| {
+            if !std::mem::replace(set_up, true) { return loaf_look::apply(ui.ctx()); }
+            let mut here = Here { known, engine, now: scene::NOW, first: false, page: Page::Chats, just_opened: false, open: None, place: None, arrived: false, go: vec![] };
+            s.show(ui, &mut here);
+        }, (begin(), Engine::Played(RefCell::default()), scene::known(false), false));
+        let told = |h: &Harness<Alone>| { let Engine::Played(t) = &h.state().1 else { unreachable!() }; t.borrow().clone() };
+        let folder = PathBuf::from("made-up/shop");
+        // Still picking, then put away: nothing changes.
+        let (tell, picking) = channel();
+        h.state_mut().0.picking = Some(picking);
+        h.run_steps(2);
+        assert!(h.state().0.picking.is_some());
+        tell.send(None).unwrap();
+        h.run_steps(2);
+        let s = &h.state().0;
+        assert!(s.picking.is_none() && s.only == Some(one) && s.filter == Filter::Working && told(&h).is_empty());
+        // The one who waits for it is gone without a word: it can be asked for again.
+        h.state_mut().0.picking = Some(channel().1);
+        h.run_steps(2);
+        assert!(h.state().0.picking.is_none() && told(&h).is_empty());
+
+        let (tell, picking) = channel();
+        h.state_mut().0.picking = Some(picking);
+        tell.send(Some(folder.clone())).unwrap();
+        h.run_steps(3);
+        let s = &h.state().0;
+        assert!(s.picking.is_none() && s.only.is_none() && s.filter == Filter::All && s.folded);
+        assert_eq!(told(&h), [Command::AddProject { folder }], "once");
+    }
+
+    #[test]
+    fn a_long_list_scrolls_while_a_project_is_dragged_to_its_edge() {
+        let old = scene::known(false);
+        let some = old.projects.values().next().unwrap();
+        let projects: Vec<_> = (0..30).map(|n| Project { id: ProjectId::new(), name: format!("Project {n}."), place: n, removed: false, ..(**some).clone() }).collect();
+        let ids: Vec<_> = projects.iter().map(|p| p.id).collect();
+        let chats = ids.iter().map(|p| ChatLine { id: ChatId::new(), project: *p, state: ChatState::Done, asks: vec![], need: None, ..(*old.chats[&chat(4)]).clone() }).collect();
+        let mut h = window(known(projects, chats, &old), true);
+        let (from, bottom) = (at(&h, "Project 0.").center(), at(&h, "Settings").top() - 40.0);
+        let top = at(&h, "Needs me").bottom() + 15.0;
+        assert!(find(&h, "Project 29.").is_none());
+        h.hover_at(from); h.step(); h.drag_at(from); h.step(); h.hover_at(from + Vec2::new(0.0, 30.0)); h.step();
+        // In the middle it stands still.
+        let before = at(&h, "Project 3.").top();
+        h.hover_at(pos2(from.x, 400.0)); h.run_steps(5);
+        assert_eq!(at(&h, "Project 3.").top(), before);
+        let steps = |h: &mut H, there: &str| { let mut n = 0; while find(h, there).is_none() { n += 1; assert!(n < 200, "never at {there}"); h.step(); } n };
+        h.hover_at(pos2(from.x, bottom));
+        let down = steps(&mut h, "Project 29.");
+        assert!(down > 3, "not in one jump: {down}");
+        assert!(find(&h, "Project 1.").is_none());
+        h.hover_at(pos2(from.x, top));
+        steps(&mut h, "Project 1.");
+        h.hover_at(pos2(from.x, bottom)); h.run_steps(200);
+        h.drop_at(pos2(from.x, bottom)); h.run_steps(3);
+        let last: Vec<_> = ids[1..].iter().chain(&ids[..1]).copied().collect();
+        assert_eq!(told(&h), [Command::OrderProjects { projects: last }]);
     }
 
     /// `cargo test -p loaf-window --release a_thousand -- --nocapture` says how long a frame takes.
