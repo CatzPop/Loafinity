@@ -82,7 +82,9 @@ impl Form {
             // Of two lines with one name the last one counts.
             keep.retain(|k| k != n);
             env.0.remove(n);
-            if !v.is_empty() || !has(n) { env.0.insert(n.into(), v.into()); continue; }
+            if !v.is_empty() || self.old.is_none() { env.0.insert(n.into(), v.into()); continue; }
+            // A slip in its name would take the old value away unseen.
+            if !has(n) { return Err(format!("{n} has no value to keep. Write one behind the =, or take its line away.")); }
             if self.lost(agents) { return Err(format!("Type the value of {n} again, as it was removed with the agent. Or take its line away.")); }
             keep.push(n.into());
         }
@@ -695,11 +697,13 @@ mod tests {
         // Added on another screen since.
         a.env_names.push("LATER".into());
         let now = std::slice::from_ref(&a);
-        for (env, set, keeps) in [("KEY=", vec![], vec!["KEY"]), ("KEY=new", vec![("KEY", "new")], vec![]), ("", vec![], vec![]), ("LATER=\nNEW=", vec![("NEW", "")], vec!["LATER"]), ("KEY=\nKEY=new", vec![("KEY", "new")], vec![]), ("KEY=new\nKEY=\nKEY=", vec![], vec!["KEY"])] {
+        for (env, set, keeps) in [("KEY=", vec![], vec!["KEY"]), ("KEY=new", vec![("KEY", "new")], vec![]), ("", vec![], vec![]), ("LATER=\nNEW=1", vec![("NEW", "1")], vec!["LATER"]), ("KEY=\nKEY=new", vec![("KEY", "new")], vec![]), ("KEY=new\nKEY=\nKEY=", vec![], vec!["KEY"])] {
             f.env = env.into();
             let (agent, keep) = f.setup(now).unwrap();
             assert_eq!((agent.id, agent.env.0.iter().map(|(n, v)| (n.as_str(), v.as_str())).collect::<Vec<_>>(), keep), (a.id.clone(), set, keeps.into_iter().map(String::from).collect()), "{env}");
         }
+        f.env = "KYE=".into();
+        assert!(f.setup(now).unwrap_err().contains("KYE has no value to keep"));
     }
 
     #[test]

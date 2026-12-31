@@ -79,8 +79,11 @@ impl Heart {
         keep.dedup();
         if !keep.is_empty() {
             let mut old = self.store.agent(&setup.id)?.map(|a| a.setup.env).unwrap_or_default();
+            // Not told back: what is behind the `=` may be a key.
+            if keep.iter().any(|n| n.contains('=')) { return Err(failed("a variable that keeps its value is named without a \"=\" and a value")); }
+            let given: Vec<String> = setup.env.0.keys().cloned().collect();
             for n in &keep {
-                if setup.env.0.contains_key(n) { return Err(failed(&format!("{n} can't both keep its value and get another one"))); }
+                if given.iter().any(|g| same_variable(g, n)) { return Err(failed(&format!("{n} can't both keep its value and get another one"))); }
                 let (n, value) = old.0.remove_entry(n).ok_or_else(|| failed(&format!("the agent has no variable {n} whose value it could keep")))?;
                 setup.env.0.insert(n, value);
             }
@@ -204,6 +207,9 @@ impl Heart {
         Ok(Reply::Ok)
     }
 }
+
+/// Windows takes `Path` and `PATH` for the same.
+fn same_variable(a: &str, b: &str) -> bool { if cfg!(windows) { a.eq_ignore_ascii_case(b) } else { a == b } }
 
 /// With its arguments: of `npx` or `node` those say which agent it is.
 fn same_program(a: &AgentSetup, b: &AgentSetup) -> bool { a.talk == b.talk && a.program == b.program && a.args == b.args }

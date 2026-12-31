@@ -119,10 +119,13 @@ fn a_changed_one_keeps_the_values_that_are_named() {
     assert_eq!((a.name.as_str(), a.abilities.version.as_deref(), &a.env_names[..]), ("MINE", Some("2.1"), &["KEY", "LOAF_FAKE_SCRIPT", "NEW"].map(String::from)[..]));
 
     // One it doesn't have, and one that is to get another value too: nothing changes.
-    for (more, says) in [(&["--change", "--keep", "GONE"][..], "no variable GONE"), (&["--change", "--keep", "KEY", "--env", "KEY=other"], "can't both keep")] {
+    for (more, says) in [(&["--change", "--keep", "GONE"][..], "no variable GONE"), (&["--change", "--keep", "KEY", "--env", "KEY=other"], "can't both keep"), (&["--change", "--keep", "KEY=very secret"], "named without")] {
         let r = add(&w, "Mine", more);
-        assert!(why(&r).contains(says), "{r}");
+        assert!(why(&r).contains(says) && !r.to_string().contains("very secret"), "{r}");
     }
+    // One variable on Windows, and two elsewhere.
+    let r = add(&w, "MINE", &["--change", "--keep", "KEY", "--keep", "LOAF_FAKE_SCRIPT", "--env", "Key=other"]);
+    assert_eq!(r["kind"] == "agent_added", !cfg!(windows), "{r}");
     let other = format!("LOAF_FAKE_SCRIPT={}", scripts[1].display());
     assert_eq!(add(&w, "Mine", &["--change", "--keep", "KEY", "--env", &other])["kind"], "agent_added", "{}", w.log());
     assert_eq!(mine(&w).abilities.version.as_deref(), Some("3"));
