@@ -130,9 +130,9 @@ impl<'a> Writer<'a> {
     /// The user has seen it up to this event, or all of it. What isn't there yet can't have been seen.
     pub fn looked(&self, chat: ChatId, seq: Option<u64>) -> Result<()> { self.change("chat", "UPDATE chats SET seen_seq = max(seen_seq, min(last_seq, ?)) WHERE id = ?", params![seq.map_or(i64::MAX, n), chat.0.as_bytes()]) }
     /// `cut`: its turn is to be stopped for it, see [`crate::SavedChat::to_stop`]: until that turn has ended. A message of the user, or closing it, takes this away by itself.
-    pub fn pause(&self, chat: ChatId, cut: bool) -> Result<()> { self.change("chat", "UPDATE chats SET paused = max(paused, ?) WHERE id = ?", params![if cut { 3 } else { 1 }, chat.0.as_bytes()]) }
+    pub fn pause(&self, chat: ChatId, cut: bool) -> Result<()> { self.change("chat", "UPDATE chats SET paused = CASE WHEN NOT ? THEN max(paused, 1) WHEN paused IN (2, 4) THEN 4 ELSE 3 END WHERE id = ?", params![cut, chat.0.as_bytes()]) }
     /// The turn that was to be stopped goes on after all. Messages are still held.
-    pub fn keep_turn(&self, chat: ChatId) -> Result<()> { self.change("chat", "UPDATE chats SET paused = min(paused, 1) WHERE id = ?", [chat.0.as_bytes()]) }
+    pub fn keep_turn(&self, chat: ChatId) -> Result<()> { self.change("chat", "UPDATE chats SET paused = CASE paused WHEN 4 THEN 2 WHEN 3 THEN 1 ELSE paused END WHERE id = ?", [chat.0.as_bytes()]) }
     pub fn unpause(&self, chat: ChatId) -> Result<()> { self.change("chat", "UPDATE chats SET paused = 0 WHERE id = ?", [chat.0.as_bytes()]) }
     /// Its whole history goes, and pictures no other chat uses. How many tokens it used stays in the total.
     pub fn delete_chat(&self, chat: ChatId) -> Result<()> {

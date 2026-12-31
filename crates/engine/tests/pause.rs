@@ -165,14 +165,18 @@ async fn a_question_that_came_while_no_engine_ran_stays_and_so_does_its_turn() {
 /// Its agent hasn't even said yet that it stopped.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_turn_the_user_is_just_stopping_is_not_told_to_go_on() {
-    let w = World::new(Talk::Claude, script(false));
+    let mut w = World::new(Talk::Claude, script(false));
     let chat = w.start("deaf one");
     wait_for("it speaks", || text(&w.history(&chat)) == "I hear nothing");
     w.loaf(&["stop", &chat]);
-    let mut s = Screen::new(&w, vec![]).await;
-    assert_eq!(did(s.ask(Command::PauseAll).await), (vec![], vec![]));
-    assert_eq!(did(s.ask(Command::GoOn).await), (vec![], vec![]));
-    assert!(!w.line(&chat).paused);
+    for restart in [false, true] {
+        // A resume is answered when the log of the agent is read.
+        if restart { w.kill_engine(); w.start_engine(); w.loaf(&["resume", &chat]); }
+        let mut s = Screen::new(&w, vec![]).await;
+        assert_eq!(did(s.ask(Command::PauseAll).await), (vec![], vec![chat.parse().unwrap()]), "it may still do something");
+        assert_eq!(did(s.ask(Command::GoOn).await), (vec![], vec![]));
+        assert!(!w.line(&chat).paused);
+    }
     w.loaf(&["close", &chat]);
 }
 

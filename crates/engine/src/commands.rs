@@ -295,7 +295,7 @@ impl Heart {
         } else if matches!(c.status.state(), ChatState::Waiting | ChatState::Stopped) && matches!(c.line.need, Some(Need::Waiting(_))) {
             // Seen with Claude and Grok: a stop between two turns doesn't end it.
             return Err(failed("only its work in the background still runs, and a stop doesn't end that: close the chat to end it"));
-        } else if let Some(r) = self.run_of(chat) { r.stopping = c.status.works(); r.order(id, ToAgent::Stop { command: id }); return Ok(false); }
+        } else if let Some(r) = self.run_of(chat) { r.order(id, ToAgent::Stop { command: id }); return Ok(false); }
         else if c.status.running { return Err(failed(UNREACHABLE)); }
         self.store.write(|w| w.command_done(id, now(), &Ok(Reply::Ok)))?;
         Ok(true)

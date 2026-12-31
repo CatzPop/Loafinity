@@ -46,7 +46,7 @@ go on, settings of a screen (keep, read), add a picture, `list`, `watch`, `searc
   per chat, so also over a restart. It leaves an open question alone: a stop would take that away. A question that comes before the stop
   went out stays too, and its turn then goes on. A message of the user, `resume` or closing the chat ends the pause of that chat.
   - `chats.paused` is 1 when only messages are held, 2 when a turn was stopped for the pause (`SavedChat::cut`), and 3 as long as that turn still has to
-    end (`SavedChat::to_stop`): an engine that starts then stops it.
+    end (`SavedChat::to_stop`): an engine that starts then stops it. 4 is 3 in a chat that was at 2.
   - **Going on** sends "go on" only to a chat whose turn was stopped for the pause, behind what waited. A turn the user was stopping stays stopped.
   - A turn that an agent begins by itself in a paused chat, as after work in the background, isn't stopped before the next pause of all chats.
 - **Settings of a screen:** small values by name, for each kind of screen (`window`, `phone`). The engine keeps them and doesn't look at them.

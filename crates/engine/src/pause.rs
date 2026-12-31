@@ -17,8 +17,12 @@ impl Heart {
         let (mut pause, mut left) = (vec![], vec![]);
         for l in self.store.chats()?.into_iter().filter(|l| l.running && l.asks.is_empty()) {
             // One that is paused already may have begun a turn by itself.
-            // And one that the user is stopping isn't to be told to go on.
-            let works = self.store.chat(l.id)?.is_some_and(|c| c.status.works()) && !self.run_of(l.id).is_some_and(|r| r.stopping);
+            let works = self.store.chat(l.id)?.is_some_and(|c| c.status.works());
+            // The user stopped it: then it isn't to be told to go on.
+            if works && !l.paused && self.run_of(l.id).is_some_and(|r| r.stopping()) {
+                if waiting.contains(&l.id) { pause.push((l.id, false)); } else { left.push(l.id); }
+                continue;
+            }
             let holds = !l.paused && waiting.contains(&l.id);
             if (works || holds) && self.run_of(l.id).is_some() { pause.push((l.id, works)); } else if works || holds || l.state == ChatState::Waiting { left.push(l.id); }
         }
@@ -45,6 +49,8 @@ impl Heart {
 
     fn goes_on(&mut self, chat: ChatId) -> Result<(), Problem> {
         let Some(c) = self.store.chat(chat)? else { return Ok(()) };
+        // It wasn't stopped yet, and now it needn't be.
+        if c.to_stop && self.run_of(chat).is_some_and(|r| r.is_open() && !r.stopping()) { self.unpause(chat); return Ok(()); }
         // The stop may still be on its way: then this goes to the agent after it. A message takes the mark away with it, and what waited goes first.
         let when = if c.status.works() { When::After } else { When::Soon };
         if c.cut && (when == When::After || c.line.state == ChatState::Stopped) { return self.send(CommandId::new(), chat, GO_ON.into(), vec![], when).map(|_| ()); }

@@ -405,6 +405,33 @@ fn a_pause_knows_whether_the_turn_still_has_to_be_stopped() {
     assert_eq!(after(&mut s, c, vec![EventBody::TurnEnded { end: TurnEnd::Stopped, need: None }]), (true, true, false));
     assert_eq!(after(&mut s, c, vec![EventBody::TurnStarted]), (true, true, false), "one it begins by itself is left alone");
     s.write(|w| { w.pause(c, true)?; w.keep_turn(c) }).unwrap();
+    assert_eq!(after(&mut s, c, vec![text("on")]), (true, true, false), "an earlier turn was stopped for it");
+    s.write(|w| { w.unpause(c)?; w.pause(c, true)?; w.keep_turn(c) }).unwrap();
     assert_eq!(after(&mut s, c, vec![text("on")]), (true, false, false));
+    // Taken up, and its turn is about to begin.
+    let m = MessageId::new();
+    after(&mut s, c, vec![EventBody::TurnEnded { end: TurnEnd::Finished, need: None }, message(m, "hi"), EventBody::MessageMoved { message: m, state: MessageState::Sent }]);
+    s.write(|w| w.pause(c, true)).unwrap();
+    assert_eq!(after(&mut s, c, vec![EventBody::MessageMoved { message: m, state: MessageState::TakenUp }]), (true, true, true));
     assert_eq!(after(&mut s, c, vec![message(MessageId::new(), "hi")]), (false, false, false));
+}
+
+#[test]
+fn the_end_of_an_agent_is_new_only_when_something_ended_with_it() {
+    let (died, asked) = (|| EventBody::RunEnded { run: RunId::new(), end: RunEnd::Died { code: None } }, || EventBody::RunEnded { run: RunId::new(), end: RunEnd::Asked });
+    let stopped = || EventBody::TurnEnded { end: TurnEnd::Stopped, need: None };
+    let no_start = EventBody::RunEnded { run: RunId::new(), end: RunEnd::CouldNotStart { reason: "gone".into() } };
+    for (new, end) in [(false, vec![died()]), (false, vec![asked()]), (false, vec![EventBody::TurnStarted, stopped(), died()]), (true, vec![message(MessageId::new(), "hi"), died()]), (true, vec![no_start]), (false, vec![EventBody::TurnStarted, EventBody::TurnEnded { end: TurnEnd::CutOff, need: None }, asked(), EventBody::Closed])] {
+        let (_dir, mut s) = store();
+        let c = chat(&mut s);
+        s.write(|w| w.add_events(c, 1, vec![EventBody::TurnStarted, stopped()])).unwrap();
+        s.write(|w| w.add_events(c, 1, end.clone())).unwrap();
+        assert_eq!(s.chat(c).unwrap().unwrap().line.unseen, new, "{end:?}");
+    }
+    // A question from the background is lost with it, unseen.
+    let (_dir, mut s) = store();
+    let c = chat(&mut s);
+    s.write(|w| w.add_events(c, 1, vec![ask("a")])).unwrap();
+    s.write(|w| w.add_events(c, 1, vec![EventBody::AskGone { ask: "a".into() }, died()])).unwrap();
+    assert!(s.chat(c).unwrap().unwrap().line.unseen);
 }

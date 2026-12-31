@@ -12,7 +12,7 @@ pub(crate) type Step = fn(&Connection) -> Result<()>;
 pub(crate) const STEPS: &[Step] = &[|c| Ok(c.execute_batch(include_str!("schema.sql"))?), |c| Ok(c.execute_batch(TWO)?)];
 
 /// `end_seq`: the last event that ended something the user may want to know of. `seen_seq`: the user has seen all up to here. `paused`: 1 = messages are held,
-/// 2 = and a turn was stopped for it, 3 = and that turn still goes on, so it has to be stopped yet.
+/// 2 = and a turn was stopped for it, 3 = and that turn still goes on, so it has to be stopped yet, 4 = 3 in a chat that was at 2.
 const TWO: &str = "
     ALTER TABLE projects ADD COLUMN place INTEGER NOT NULL DEFAULT 0;
     ALTER TABLE projects ADD COLUMN removed INTEGER NOT NULL DEFAULT 0;

@@ -76,6 +76,8 @@ async fn a_project_is_added_renamed_ordered_and_taken_out_once() {
 
     // Only marked, and its folder brings it back as it was.
     let mut other = Screen::new(&w, vec![]).await;
+    // It is only connected when it is answered.
+    news(&mut other, project).await;
     ok(Screen::new(&w, vec![]).await.ask(Command::RemoveProject { project }).await);
     assert_eq!(news(&mut other, project).await, [("New".into(), true)]);
     ok(Screen::new(&w, vec![]).await.ask(rename("Hidden")).await);
@@ -154,6 +156,7 @@ async fn what_ended_is_new_until_the_user_has_looked() {
     assert!(w.line(&chat).unseen);
     drop(other);
     other = Screen::new(&w, vec![]).await;
+    other.ask(Command::List).await.unwrap();
     ok(Screen::new(&w, vec![]).await.ask(looked(None)).await);
     other.ask(Command::List).await.unwrap();
     assert!(other.told.iter().any(|m| matches!(m, FromEngine::Chat { chat: c } if c.id == id(&chat) && !c.unseen)), "every screen hears of it");

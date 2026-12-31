@@ -145,8 +145,8 @@ pub(crate) struct Run {
     /// Something changed that may let a line go out.
     pub stir: bool,
     timer: bool,
-    /// The user stopped its turn, and it hasn't ended yet.
-    pub stopping: bool,
+    /// A stop is in the log, and its turn hasn't ended yet.
+    stop_given: bool,
     /// A pause may want its turn stopped. Looked at when the whole log is read and saved: a question that came first stays.
     for_pause: bool,
 }
@@ -169,14 +169,14 @@ impl Run {
         let start = Start { program, spec: KeeperSpec { run: spec.run, chat, launch: plugin.launch(), log, pipe }, file, fresh: saved == 0 };
         Self {
             chat, agent, talk, spec, start, plugin, link: 0, to: None, goal: None, open: false, lost: 0, at: 0, saved, shown: saved, ready: Readiness::No, was_ready: false, history_has: (HashSet::new(), false), looked_back: false, given_up: false, undelivered: vec![], passed_on: HashSet::new(), not_back: HashSet::new(), on_way: HashSet::new(), taken: HashSet::new(),
-            again: None, orders: vec![], answering: vec![], answered: vec![], resuming: vec![], closing: vec![], deleting: vec![], restarting: vec![], unanswered: vec![], fewer_unanswered: false, unread: false, had: vec![], records: vec![], extra: vec![], order: vec![], unfinished: vec![], tools: HashSet::new(), undone: None, wakes: 0, planned: 0, looked_before: false, allowed_here: (false, false), for_good: HashSet::new(), permissions, pid: 0, began: 0, first_turn: None, first_tool: None, last: 0, resting: false, quitting: false, told_to_end: false, ended: false, abilities: None, stir: false, timer: false, stopping: false, for_pause: false,
+            again: None, orders: vec![], answering: vec![], answered: vec![], resuming: vec![], closing: vec![], deleting: vec![], restarting: vec![], unanswered: vec![], fewer_unanswered: false, unread: false, had: vec![], records: vec![], extra: vec![], order: vec![], unfinished: vec![], tools: HashSet::new(), undone: None, wakes: 0, planned: 0, looked_before: false, allowed_here: (false, false), for_good: HashSet::new(), permissions, pid: 0, began: 0, first_turn: None, first_tool: None, last: 0, resting: false, quitting: false, told_to_end: false, ended: false, abilities: None, stir: false, timer: false, stop_given: false, for_pause: false,
         }
     }
 
     /// The same run from the start of its log, because something of it couldn't be saved. `saved`: up to there it is.
     fn anew(self, saved: u64) -> Self {
         let new = Self::new(self.chat, (self.agent, self.talk), self.spec, self.start.spec.log, self.start.spec.pipe, self.start.program, saved);
-        Self { shown: self.shown.max(saved), undelivered: self.undelivered, orders: self.orders.into_iter().map(|(c, o, _)| (c, o, None)).collect(), closing: self.closing, deleting: self.deleting, restarting: self.restarting, had: self.had, answering: self.answering, answered: self.answered, resuming: self.resuming, unanswered: self.unanswered, fewer_unanswered: self.fewer_unanswered, given_up: self.given_up, resting: self.resting, quitting: self.quitting, told_to_end: self.told_to_end, stopping: self.stopping, for_pause: self.for_pause, ..new }
+        Self { shown: self.shown.max(saved), undelivered: self.undelivered, orders: self.orders.into_iter().map(|(c, o, _)| (c, o, None)).collect(), closing: self.closing, deleting: self.deleting, restarting: self.restarting, had: self.had, answering: self.answering, answered: self.answered, resuming: self.resuming, unanswered: self.unanswered, fewer_unanswered: self.fewer_unanswered, given_up: self.given_up, resting: self.resting, quitting: self.quitting, told_to_end: self.told_to_end, for_pause: self.for_pause, ..new }
     }
 
     /// Whether the agent is still started like this one was.
@@ -258,6 +258,8 @@ impl Run {
                 let new = if self.talk == Talk::Claude { allows_only_here(line, self.permissions) } else { (false, false) };
                 self.allowed_here = (self.allowed_here.0 || new.0, self.allowed_here.1 || new.1);
                 self.passed_on.insert(id.clone());
+                // So Claude's and ACP's plug-in name it.
+                if (id.0.starts_with("stop:") || id.0.starts_with("stop-")) && (self.undone == Some(true) || !self.on_way.is_empty() || !self.taken.is_empty()) { self.stop_given = true; }
                 self.arrived(id, true);
                 self.stir |= self.not_back.remove(id);
                 let answered = &mut self.answered;
@@ -337,7 +339,7 @@ impl Run {
                 self.stir |= self.on_way.remove(message);
                 if *state == MessageState::TakenUp { self.taken.insert(*message); } else { self.stir |= self.taken.remove(message); }
                 // One that was to begin the turn, and doesn't.
-                if !matches!(state, MessageState::TakenUp | MessageState::Sent) { self.stopping = false; }
+                if !matches!(state, MessageState::TakenUp | MessageState::Sent) { self.stop_given = false; }
             }
             EventBody::TurnEnded { end: TurnEnd::Failed { .. }, .. } if !self.was_ready && !self.ended && !self.given_up => { self.given_up = true; self.end(); }
             _ => {}
@@ -347,7 +349,7 @@ impl Run {
             EventBody::AskAnswered { ask, answer: Answer::Choice { id, .. } } if self.for_good.contains(&(ask.clone(), id.clone())) => self.allowed_here.0 = true,
             EventBody::TurnStarted => { self.first_turn.get_or_insert(at); self.undone = Some(true); }
             EventBody::SettingChanged { setting: Setting::Permissions(p) } => (self.permissions, self.allowed_here.1) = (*p, false),
-            EventBody::TurnEnded { end, need } => (self.undone, self.stopping) = (Some(*end == TurnEnd::CutOff || matches!(need, Some(Need::Waiting(_)))), false),
+            EventBody::TurnEnded { end, need } => (self.undone, self.stop_given) = (Some(*end == TurnEnd::CutOff || matches!(need, Some(Need::Waiting(_)))), false),
             _ => {}
         }
         match e {
@@ -479,6 +481,8 @@ impl Run {
         matches!(setting, Setting::Folders(_)) || self.was_ready && matches!(self.plugin.compose(&ToAgent::Set { command, setting: setting.clone() }), Err(Refused::NotNow(_)))
     }
     pub fn order(&mut self, command: CommandId, what: ToAgent) { self.orders.push((command, what, None)); self.stir = true; }
+    /// Its turn is being stopped, by whomever.
+    pub fn stopping(&self) -> bool { self.stop_given || self.orders.iter().any(|o| matches!(o.1, ToAgent::Stop { .. })) }
     pub fn look_for_pause(&mut self) { (self.for_pause, self.stir) = (true, true); }
     pub fn close(&mut self, command: CommandId) { self.end_once(); self.closing.push(command); }
     pub fn delete(&mut self, command: CommandId) { self.end_once(); self.deleting.push(command); }
@@ -735,7 +739,7 @@ impl Heart {
             if std::mem::take(&mut run.for_pause) {
                 match self.store.chat(chat) {
                     Ok(Some(c)) if c.to_stop && !c.line.asks.is_empty() => if let Err(e) = self.store.write(|w| w.keep_turn(chat)) { run.for_pause = true; return Err(e); },
-                    Ok(Some(c)) if c.to_stop && c.status.works() => run.order(CommandId::new(), ToAgent::Stop { command: CommandId::new() }),
+                    Ok(Some(c)) if c.to_stop && !run.stopping() => run.order(CommandId::new(), ToAgent::Stop { command: CommandId::new() }),
                     Ok(_) => {}
                     Err(e) => { run.for_pause = true; return Err(e); }
                 }
@@ -791,7 +795,7 @@ impl Heart {
                     Err(Refused::CannotDo) if setting => run.had.push((command, Err(Problem::CannotDo))),
                     Err(_) if setting => if let ToAgent::Set { setting, .. } = what { not_now.push((command, setting)); },
                     // Nothing runs any more, which is what was wanted.
-                    Err(e) => { tracing::info!(run = %id, "nothing to stop: {e}"); run.stopping = false; run.had.push((command, Ok(Reply::Ok))); }
+                    Err(e) => { tracing::info!(run = %id, "nothing to stop: {e}"); run.had.push((command, Ok(Reply::Ok))); }
                 }
             }
             let had: Vec<_> = run.had.iter().map(|h| h.0).collect();
