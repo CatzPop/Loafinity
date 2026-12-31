@@ -5,6 +5,8 @@
 //!
 //! Closing the window puts it in the tray; without a tray, or where a window can't be hidden (Wayland), the program ends. Chats go on either way.
 //! A hidden window gets no frames from Windows, so a timer gives it one when something changed: the sound and the tray need them.
+//!
+//! The window can be another one after a while, when the graphics card was lost (`main.rs`): what is in here goes on, and so does the icon in the tray.
 
 use crate::{here::*, settings};
 use anyhow::{Context as _, Result, bail};
@@ -28,13 +30,13 @@ enum Want { Open, Quit { stop_chats: bool } }
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Login { #[default] NotKnown, Is(bool), Trouble(String) }
 
-struct Outside { /** Held as long as there is a window, or one may come. */ lock: Option<File>, at_login: bool, ctx: OnceLock<Context>, wants: Mutex<Vec<Want>>, login: Mutex<Login>, /** From here on another copy may start. */ leaving: AtomicBool }
+struct Outside { /** Held as long as there is a window, or one may come. */ lock: Option<File>, at_login: bool, ctx: Mutex<Option<Context>>, wants: Mutex<Vec<Want>>, login: Mutex<Login>, /** From here on another copy may start. */ leaving: AtomicBool }
 static OUTSIDE: OnceLock<Outside> = OnceLock::new();
 
 fn held<T>(m: &Mutex<T>) -> MutexGuard<'_, T> { m.lock().unwrap_or_else(PoisonError::into_inner) }
 
 impl Outside {
-    fn wake(&self) { if let Some(ctx) = self.ctx.get() { ctx.request_repaint(); } }
+    fn wake(&self) { if let Some(ctx) = &*held(&self.ctx) { ctx.request_repaint(); } }
     fn want(&self, w: Want) { held(&self.wants).push(w); self.wake(); }
 }
 
@@ -50,7 +52,7 @@ pub fn begin(at_login: bool, folder: &std::path::Path, pipe: &str) -> Result<boo
         Err(NoLock::Cannot(e)) => { tracing::warn!("can't see whether another copy runs: {e}"); None }
         Err(NoLock::Silent) => bail!("Loafinity runs already, and doesn't answer"),
     };
-    OUTSIDE.set(Outside { lock, at_login, ctx: OnceLock::new(), wants: Mutex::default(), login: Mutex::default(), leaving: AtomicBool::new(false) }).ok().context("begun twice")?;
+    OUTSIDE.set(Outside { lock, at_login, ctx: Mutex::default(), wants: Mutex::default(), login: Mutex::default(), leaving: AtomicBool::new(false) }).ok().context("begun twice")?;
     let outside = OUTSIDE.get().context("not begun")?;
     std::thread::Builder::new().name("one copy".into()).spawn(move || if let Err(e) = runtime.block_on(listen(&pipe, || !outside.leaving.load(Ordering::Relaxed), || outside.want(Want::Open))) { tracing::warn!("another copy can't call this one: {e}"); })?;
     login(None);
@@ -121,6 +123,15 @@ pub(crate) fn login(on: Option<bool>) {
     });
 }
 
+/// There is a window, or another one than before. From here on [`wake`] is for this one.
+pub fn drawn_by(ctx: &Context) { if let Some(o) = OUTSIDE.get() { *held(&o.ctx) = Some(ctx.clone()); } }
+
+/// Something changed that the window has to show.
+pub fn wake() { if let Some(o) = OUTSIDE.get() { o.wake(); } }
+
+/// The user closed the window, or quit.
+pub fn leaves() -> bool { OUTSIDE.get().is_some_and(|o| o.leaving.load(Ordering::Relaxed)) }
+
 /// There will be no window: from here on another copy may try it.
 pub fn give_up() {
     let Some(o) = OUTSIDE.get() else { return };
@@ -146,8 +157,10 @@ pub struct State {
     /// What the sound goes by; `None`: nothing was known yet, and what is so at the start makes no sound.
     heard: Option<Heard>,
     ended: bool,
-    /** Started at login, and not in the tray yet. */ to_hide: bool,
-    begun: bool,
+    /** For tests: as if there was one. */ no_icon: bool,
+    /** Not in the tray yet, but it belongs there: started at login, or the window before this one was there. */ to_hide: bool,
+    hidden: bool,
+    window: Option<Context>,
     told_of_quit: bool,
 }
 
@@ -156,11 +169,13 @@ impl State {
     pub fn frame(&mut self, ctx: &Context, here: &mut Here) {
         if let Some(size) = settings::text_size(here.known) && ctx.zoom_factor() != size.factor() { size.set(ctx); }
         let Some(o) = OUTSIDE.get() else { return };
-        if !std::mem::replace(&mut self.begun, true) {
-            o.ctx.set(ctx.clone()).ok();
-            // For tests: also from a desktop nobody sees it would be in the tray of the user.
-            if std::env::var_os("LOAF_TRAY").is_none_or(|t| t != "off") { self.tray.begin(o); }
-            self.to_hide = o.at_login;
+        if self.window.as_ref() != Some(ctx) {
+            let first = self.window.replace(ctx.clone()).is_none();
+            if first {
+                // For tests: also from a desktop nobody sees it would be in the tray of the user.
+                match std::env::var_os("LOAF_TRAY") { Some(t) if t == "off" => {} Some(t) if t == "unseen" => self.no_icon = true, _ => self.tray.begin(o) }
+            }
+            self.to_hide = if first { o.at_login } else { self.hidden };
         }
         self.tray.show(here.known.list.your_turn.len());
 
@@ -175,19 +190,22 @@ impl State {
             match w { Want::Open => self.open(ctx), Want::Quit { stop_chats } => { here.tell(Command::Quit { stop_chats }); } }
         }
         self.quit(ctx, here);
-        if ctx.input(|i| i.viewport().close_requested()) && !o.leaving.load(Ordering::Relaxed) {
-            if self.tray.there() && can_hide() { ctx.send_viewport_cmd(ViewportCommand::CancelClose); self.hide(ctx); }
-            else { o.leaving.store(true, Ordering::Relaxed); }
-        } else if self.to_hide && !o.leaving.load(Ordering::Relaxed) {
+        let (there, leaving) = ((self.no_icon || self.tray.there()) && can_hide(), o.leaving.load(Ordering::Relaxed));
+        if ctx.input(|i| i.viewport().close_requested()) {
+            if there && !leaving { ctx.send_viewport_cmd(ViewportCommand::CancelClose); self.hide(ctx); }
+            // Gone at once: what still has to end can take a while on a busy PC.
+            else { o.leaving.store(true, Ordering::Relaxed); ctx.send_viewport_cmd(ViewportCommand::Visible(false)); }
+        } else if self.to_hide && !leaving {
             // Once: each time asks for another frame.
-            if self.tray.there() && can_hide() { self.hide(ctx); self.to_hide = false; } else if self.tray.none() || !can_hide() { self.to_hide = false; }
+            if there { self.hide(ctx); self.to_hide = false; } else if self.tray.none() || !can_hide() { self.to_hide = false; }
         }
     }
 
-    fn hide(&self, ctx: &Context) { frames::keep(true); ctx.send_viewport_cmd(ViewportCommand::Visible(false)); }
+    fn hide(&mut self, ctx: &Context) { tracing::debug!("to the tray"); self.hidden = true; frames::keep(true); ctx.send_viewport_cmd(ViewportCommand::Visible(false)); }
 
     fn open(&mut self, ctx: &Context) {
-        self.to_hide = false;
+        tracing::debug!("out of the tray");
+        (self.to_hide, self.hidden) = (false, false);
         frames::keep(false);
         for c in [ViewportCommand::Visible(true), ViewportCommand::Minimized(false), ViewportCommand::Focus] { ctx.send_viewport_cmd(c); }
     }
@@ -383,7 +401,7 @@ mod tray {
 
 #[cfg(windows)]
 mod frames {
-    use super::{NAME, OUTSIDE};
+    use super::{NAME, OUTSIDE, held};
     use windows_sys::{Win32::{Foundation::{HWND, LPARAM}, System::Threading::GetCurrentThreadId, UI::WindowsAndMessaging::*}, core::BOOL};
 
     const TIMER: usize = 0x10AF;
@@ -401,25 +419,83 @@ mod frames {
     }
 
     unsafe extern "system" fn tick(window: HWND, _: u32, _: usize, _: u32) {
-        let wants = OUTSIDE.get().and_then(|o| o.ctx.get()).is_some_and(|c| c.has_requested_repaint_for(&egui::ViewportId::ROOT));
+        let wants = OUTSIDE.get().and_then(|o| held(&o.ctx).clone()).is_some_and(|c| c.has_requested_repaint_for(&egui::ViewportId::ROOT));
         // SAFETY: a message to a window of this thread, which only makes it draw.
         if wants { unsafe { PostMessageW(window, WM_PAINT, 0, 0); } }
     }
 
     /// On the thread of the window.
     pub fn keep(on: bool) {
+        let Some(window) = mine() else { return };
+        // SAFETY: the timer goes with its window.
+        unsafe { if on { SetTimer(window, TIMER, EVERY_MS, Some(tick)); } else { KillTimer(window, TIMER); } }
+    }
+
+    /// The window of this thread.
+    pub(super) fn mine() -> Option<HWND> {
         let mut window: HWND = std::ptr::null_mut();
-        // SAFETY: `find` writes only to `window`, during this call; the timer goes with its window.
-        unsafe {
-            EnumThreadWindows(GetCurrentThreadId(), Some(find), &raw mut window as LPARAM);
-            if window.is_null() { return; }
-            if on { SetTimer(window, TIMER, EVERY_MS, Some(tick)); } else { KillTimer(window, TIMER); }
-        }
+        // SAFETY: `find` writes only to `window`, during this call.
+        unsafe { EnumThreadWindows(GetCurrentThreadId(), Some(find), &raw mut window as LPARAM); }
+        (!window.is_null()).then_some(window)
     }
 }
 /// The other systems give frames to a hidden window too.
 #[cfg(not(windows))]
 mod frames { pub fn keep(_on: bool) {} }
+
+// Where the window stands, in pixels
+
+/// eframe counts in points, and takes the scale of the wrong screen when two differ. Pixels are the same on all of them.
+#[cfg(windows)]
+pub mod place {
+    use super::frames::mine;
+    use windows_sys::Win32::{Foundation::RECT, Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromRect}, UI::WindowsAndMessaging::*};
+
+    /// Left, top, right, bottom; of a window that fills the screen: where it stood before. `None`: it is minimized.
+    pub fn of() -> Option<[i32; 4]> {
+        let window = mine()?;
+        // SAFETY: plain questions about a window; both structs are as big as they say.
+        let r = unsafe {
+            if IsIconic(window) != 0 { return None; }
+            if IsZoomed(window) != 0 {
+                let mut p = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..std::mem::zeroed() };
+                if GetWindowPlacement(window, &mut p) == 0 { return None; }
+                p.rcNormalPosition
+            } else {
+                let mut r: RECT = std::mem::zeroed();
+                if GetWindowRect(window, &mut r) == 0 { return None; }
+                r
+            }
+        };
+        (r.right > r.left && r.bottom > r.top).then_some([r.left, r.top, r.right, r.bottom])
+    }
+
+    /// Puts it there, as [`of`] gave it. `filled`: it filled the screen then. Nothing happens when its title would be on no screen.
+    pub fn put([left, top, right, bottom]: [i32; 4], filled: bool) {
+        let Some(window) = mine() else { return };
+        let to = RECT { left, top, right, bottom };
+        // SAFETY: only moves a window of this thread; the structs are as big as they say.
+        unsafe {
+            if MonitorFromRect(&RECT { bottom: top + 24, ..to }, MONITOR_DEFAULTTONULL).is_null() { return; }
+            // Twice: on a screen with another scale it gets another size on the way.
+            for _ in 0..2 {
+                if filled {
+                    let mut p = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..std::mem::zeroed() };
+                    if GetWindowPlacement(window, &mut p) == 0 { return; }
+                    (p.rcNormalPosition, p.flags, p.showCmd) = (to, 0, SW_HIDE as u32);
+                    SetWindowPlacement(window, &p);
+                } else { SetWindowPos(window, std::ptr::null_mut(), left, top, right - left, bottom - top, SWP_NOZORDER | SWP_NOACTIVATE); }
+            }
+        }
+    }
+
+    /// Below the windows of other programs.
+    pub fn below() {
+        let Some(window) = mine() else { return };
+        // SAFETY: only the order of a window of this thread.
+        unsafe { SetWindowPos(window, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE); }
+    }
+}
 
 #[cfg(test)]
 mod tests {

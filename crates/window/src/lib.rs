@@ -21,7 +21,9 @@ mod system;
 
 pub use app::{App, SCREEN};
 pub use here::{Engine, Go, Here, Page, Tab, mark, word};
-pub use system::{begin, give_up};
+pub use system::{begin, drawn_by, give_up, leaves, wake};
+#[cfg(windows)]
+pub use system::place;
 
 // For the screens to come. Without this cargo calls them unused; a line goes when its library is used, or turns out not to be needed.
 use pulldown_cmark as _;
