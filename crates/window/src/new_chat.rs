@@ -462,24 +462,11 @@ fn effort_word(e: &str) -> String {
 
 /// A line with an agent: its name, what is known of it below, and buttons on the right.
 fn row(ui: &mut Ui, id: impl std::hash::Hash, name: Option<&str>, words: &str, buttons: &[&str]) -> Option<usize> {
-    let mut clicked = None;
-    ui.painter().hline(ui.max_rect().x_range(), ui.cursor().top(), egui::Stroke::new(1.0_f32, LINE));
-    ui.add_space(12.0);
-    // As high as in the frame before, so that both stand in the middle.
-    let id = ui.id().with(id);
-    let was = ui.data(|d| d.get_temp(id)).unwrap_or(0.0);
-    let high = ui.push_id(id, |ui| ui.allocate_ui_with_layout(vec2(ui.available_width(), was), egui::Layout::right_to_left(egui::Align::Center), |ui| {
-        let mut high = 0.0_f32;
-        for (n, b) in buttons.iter().enumerate().rev() { let r = button(ui, Kind::Small, b); high = high.max(r.rect.height()); if r.clicked() { clicked = Some(n); } }
-        high.max(ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 0.0;
-            if let Some(name) = name { ui.label(text(name)); }
-            ui.add(egui::Label::new(side(words)).wrap());
-        }).response.rect.height())
-    }).inner).inner;
-    if (high - was).abs() > 0.5 { ui.data_mut(|d| d.insert_temp(id, high)); ui.ctx().request_discard("a line has another height"); }
-    ui.add_space(12.0);
-    clicked
+    line(ui, id, |ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        if let Some(name) = name { ui.label(text(name)); }
+        ui.add(egui::Label::new(side(words)).wrap());
+    }, |ui| buttons.iter().enumerate().rev().filter(|(_, b)| button(ui, Kind::Small, b).clicked()).last().map(|(n, _)| n))
 }
 
 /// How the agent's own program signs in. `None`: not known, or it has an environment of its own: without that it would be another account.

@@ -16,13 +16,13 @@ fn label(kind: Kind, words: &str) -> egui::RichText {
     match kind { Kind::Main => text(words).color(BUTTON_TEXT), Kind::Normal => text(words), Kind::Small => small(words) }
 }
 
-pub(crate) fn size(ui: &Ui, kind: Kind, words: &str) -> Vec2 {
+pub fn button_size(ui: &Ui, kind: Kind, words: &str) -> Vec2 {
     let around = if kind == Kind::Small { vec2(22.0, 6.0) } else { vec2(32.0, 14.0) };
     one_line(ui, label(kind, words), f32::INFINITY).size() + around
 }
 
 pub fn button(ui: &mut Ui, kind: Kind, words: &str) -> Response {
-    let (rect, r) = ui.allocate_exact_size(size(ui, kind, words), Sense::click());
+    let (rect, r) = ui.allocate_exact_size(button_size(ui, kind, words), Sense::click());
     paint_button(ui, rect, r, kind, words)
 }
 
@@ -98,6 +98,32 @@ pub fn choice(ui: &mut Ui, id: impl std::hash::Hash, options: &[&str], chosen: &
         if n != *chosen { *chosen = n; r.mark_changed(); }
     }
     r
+}
+
+/// Words that open a list of things to do: gives the one that is clicked. (A [`choice`] is as wide as its widest and marks one of them.)
+pub fn menu(ui: &mut Ui, words: &str, does: &[&str]) -> Option<usize> {
+    let r = link(ui, words, false);
+    let id = Popup::default_response_id(&r);
+    opens(ui, &r, id, does)
+}
+
+/// The same with an arrow, for in a line that is laid out from the right. One of these words at a time.
+pub fn menu_arrow(ui: &mut Ui, words: &str, does: &[&str]) -> Option<usize> {
+    let id = Id::new(("menu", words));
+    let open = Popup::is_id_open(ui.ctx(), id);
+    let between = std::mem::replace(&mut ui.spacing_mut().item_spacing.x, 6.0);
+    let (arrow, _) = ui.allocate_exact_size(vec2(8.0, 4.0), Sense::hover());
+    let r = link(ui, words, open);
+    ui.painter().line(vec![arrow.left_top(), arrow.center_bottom(), arrow.right_top()], Stroke::new(1.5_f32, if r.hovered() || open { TEXT } else { SIDE }));
+    ui.spacing_mut().item_spacing.x = between;
+    opens(ui, &r, id, does)
+}
+
+fn opens(ui: &Ui, r: &Response, id: Id, does: &[&str]) -> Option<usize> {
+    let picked = Popup::menu(r).id(id).gap(4.0).frame(Frame::NONE).show(|ui| choice_list(ui, does, usize::MAX)).and_then(|l| l.inner);
+    // A click closes it by itself, a key doesn't.
+    if picked.is_some() { Popup::close_id(ui.ctx(), id); }
+    picked
 }
 
 fn list_frame() -> Frame { Frame::new().fill(OPEN).stroke(thin(EDGE)).corner_radius(6).inner_margin(Margin::same(4)) }

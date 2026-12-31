@@ -256,7 +256,7 @@ impl Chat {
         let on = picked.unwrap_or(0);
         let all = ui.available_rect_before_wrap();
         let (left, right) = all.split_left_right_at_x(all.left() + if all.width() < 600.0 { 150.0 } else { 220.0 });
-        ui.painter().vline(left.right() - 0.5, left.y_range(), egui::Stroke::new(1.0_f32, LINE));
+        edge(ui, left.right() - 0.5, left.y_range());
         let mut clicked = None;
         let id = ui.id();
         at(ui, id.with("files"), Rect::from_min_max(left.min + vec2(8.0, 12.0), pos2(left.right() - 9.0, left.bottom())), |ui| {

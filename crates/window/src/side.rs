@@ -287,7 +287,7 @@ impl State {
     /// Below the line of a chat: what it wants, and the button. Gives whether that was clicked.
     fn wants(&self, ui: &mut Ui, here: &Here, chat: &ChatLine, w: &Wants) -> bool {
         let (rect, all) = ui.allocate_exact_size(vec2(ui.available_width(), w.high()), Sense::hover());
-        let size = button_size(ui, w.button);
+        let size = button_size(ui, Kind::Small, w.button);
         let middle = rect.top() + 5.0 + (rect.height() - 13.0) / 2.0;
         let place = Rect::from_min_size(pos2(rect.right() - SIDES - size.x, middle - size.y / 2.0), size);
         let words = Rect::from_min_size(pos2(rect.left() + TEXT_AT, middle - w.size().y / 2.0), w.size());
@@ -473,8 +473,6 @@ fn amber(ui: &mut Ui, words: &str) -> bool {
     egui::Frame::new().inner_margin(egui::Margin::symmetric(SIDES as i8, 6)).show(ui, |ui| ui.add(egui::Label::new(text(words).color(AMBER)).truncate().sense(Sense::click())).on_hover_cursor(CursorIcon::PointingHand).clicked()).inner
 }
 
-/// As `loaf_look::button` makes it.
-fn button_size(ui: &Ui, words: &str) -> egui::Vec2 { lay(ui, small(words), TextWrapMode::Extend, f32::INFINITY).size() + vec2(22.0, 6.0) }
 fn lay(ui: &Ui, words: egui::RichText, how: TextWrapMode, width: f32) -> Arc<Galley> { WidgetText::from(words).into_galley(ui, Some(how), width.max(0.0), egui::TextStyle::Body) }
 
 impl Wants {
@@ -483,7 +481,7 @@ impl Wants {
 }
 
 fn wants(ui: &Ui, c: &ChatLine) -> Wants {
-    let room = |button| ui.available_width() - TEXT_AT - GAP - button_size(ui, button).x - SIDES;
+    let room = |button| ui.available_width() - TEXT_AT - GAP - button_size(ui, Kind::Small, button).x - SIDES;
     let one = |words: &str, button| Wants { words: vec![lay(ui, side(clean(words.lines().next().unwrap_or_default())), TextWrapMode::Truncate, room(button))], button, does: Does::Open };
     let Some(ask) = c.asks.first() else {
         return match &c.need { Some(Need::Reply(t)) => one(t, "Reply"), Some(Need::Decision(t)) => one(t, "Answer"), _ => one(UNCLEAR, "Open") };

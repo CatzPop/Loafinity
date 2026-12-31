@@ -54,6 +54,12 @@ pub fn draw(ctx: &egui::Context, state: &mut State) {
                 ui.add_space(10.0);
                 choice_list(ui, PERMISSIONS, state.permissions);
             });
+            part("Words that open a list, and lines of a page", left, 1940.0, 390.0, &mut |ui| {
+                ui.horizontal(|ui| { menu(ui, "Add", &["Files", "Folder"]); ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| menu_arrow(ui, "More", &["Rename", "Delete"])) });
+                ui.add_space(10.0);
+                line(ui, "agent", |ui| { ui.label(text("Claude")); ui.label(side("Found. Its first chat tells whether you are signed in.")); }, |ui| button(ui, Kind::Small, "Sign in"));
+                line(ui, "size", |ui| { ui.label(text("Text size")); }, |ui| { button(ui, Kind::Small, "Large"); button(ui, Kind::Small, "Small"); });
+            });
             part("Boxes to type in", middle, 1600.0, 380.0, &mut |ui| {
                 ui.spacing_mut().item_spacing.y = 12.0;
                 Input { id: Id::new("one"), hint: "Search names and everything said", lines: 0, enter_ends: true }.show(ui, &mut state.reason);
@@ -86,7 +92,7 @@ pub const CODE: &[(Change, &str)] = &[
 
 fn list(ui: &mut Ui) {
     let all = Rect::from_min_size(ui.max_rect().min, vec2(LIST_WIDTH, SCREEN));
-    ui.painter().vline(all.right() - 0.5, all.y_range(), egui::Stroke::new(1.0_f32, LINE));
+    edge(ui, all.right() - 0.5, all.y_range());
     egui::Frame::new().inner_margin(egui::Margin { right: LIST_MARGIN.right + 1, ..LIST_MARGIN }).show(ui, |ui| {
         let row = |ui: &mut Ui, gap: f32, below: f32, add: &mut dyn FnMut(&mut Ui)| {
             ui.horizontal(|ui| { ui.add_space(12.0); ui.spacing_mut().item_spacing.x = gap; add(ui) });

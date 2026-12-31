@@ -239,7 +239,7 @@ impl App {
             let most = (all.width() / 2.0).max(LIST_LEAST);
             let list = self.open.list.clamp(LIST_LEAST, most);
             let (left, mut right) = all.split_left_right_at_x(all.left() + list);
-            ui.painter().vline(left.right() - 0.5, left.y_range(), egui::Stroke::new(1.0_f32, LINE));
+            edge(ui, left.right() - 0.5, left.y_range());
             part(ui, "list", left.with_max_x(left.right() - 1.0), |ui| self.screens.side.show(ui, &mut here));
 
             if let Some((words, button)) = trouble(known, &mut self.away, time, ctx) {
@@ -411,7 +411,7 @@ fn panes(ui: &mut Ui, all: Rect, open: &mut Panes, s: &mut Screens, here: &mut H
         let Some(line) = here.known.chats.get(&p.chat) else { continue };
         // A click anywhere in it, but not in a list that lies above it.
         if ui.rect_contains_pointer(place) && ui.input(|i| i.pointer.any_pressed()) { open.on = n; }
-        let inner = if n > 0 { ui.painter().vline(place.left() + 0.5, place.y_range(), egui::Stroke::new(1.0_f32, LINE)); place.with_min_x(place.left() + 1.0) } else { place };
+        let inner = if n > 0 { edge(ui, place.left() + 0.5, place.y_range()); place.with_min_x(place.left() + 1.0) } else { place };
         // By the chat, so what is typed or folded stays with it.
         part(ui, p.chat, inner, |ui| {
             let how = How { tab: p.tab, on: open.on == n, alone: widths.len() == 1, split: split && *width >= 2.0 * NARROW };
@@ -453,7 +453,9 @@ fn bar(ui: &mut Ui, here: &Here, line: &Arc<ChatLine>, how: How, rename: &mut Op
         ui.spacing_mut().item_spacing.x = 16.0;
         if how.alone {
             let closed = line.state == ChatState::Closed;
-            match more(ui, &["Rename", if closed { "Reopen" } else { "Close chat" }, "Delete"]) { Some(0) => done = Some(Bar::Rename), Some(1) => done = Some(if closed { Bar::Reopen } else { Bar::PutAway }), Some(_) => done = Some(Bar::Delete), None => {} }
+            let picked = menu_arrow(ui, "More", &["Rename", if closed { "Reopen" } else { "Close chat" }, "Delete"]);
+            ui.add_space(10.0);
+            match picked { Some(0) => done = Some(Bar::Rename), Some(1) => done = Some(if closed { Bar::Reopen } else { Bar::PutAway }), Some(_) => done = Some(Bar::Delete), None => {} }
         } else if link(ui, "Close", false).on_hover_text(text("Only this side: the chat goes on")).clicked() { done = Some(Bar::Close); }
         if how.split && link(ui, "Split", false).clicked() { done = Some(Bar::Split); }
         if how.alone && let Some(n) = line.tokens.context.or_else(|| line.tokens.input.map(|n| n + line.tokens.output.unwrap_or(0))) { ui.label(side(tokens(n))); }
@@ -484,21 +486,6 @@ fn bar(ui: &mut Ui, here: &Here, line: &Arc<ChatLine>, how: How, rename: &mut Op
         });
     }));
     done
-}
-
-/// A word with an arrow that opens a list of things to do. (`choice` is as wide as its widest and marks one of them.)
-fn more(ui: &mut Ui, all: &[&str]) -> Option<usize> {
-    ui.spacing_mut().item_spacing.x = 6.0;
-    let (arrow, _) = ui.allocate_exact_size(vec2(8.0, 4.0), Sense::hover());
-    let r = link(ui, "More", egui::Popup::is_id_open(ui.ctx(), Id::new("more")));
-    let colour = if r.hovered() || egui::Popup::is_id_open(ui.ctx(), Id::new("more")) { TEXT } else { SIDE };
-    ui.painter().line(vec![arrow.left_top(), arrow.center_bottom(), arrow.right_top()], egui::Stroke::new(1.5_f32, colour));
-    ui.spacing_mut().item_spacing.x = 16.0;
-    ui.add_space(10.0);
-    let picked = egui::Popup::menu(&r).id(Id::new("more")).gap(4.0).frame(egui::Frame::NONE).show(|ui| choice_list(ui, all, usize::MAX)).and_then(|l| l.inner);
-    // A click closes it by itself, a key doesn't.
-    if picked.is_some() { egui::Popup::close_id(ui.ctx(), Id::new("more")); }
-    picked
 }
 
 /// Whether the second one is the user trying the first again.

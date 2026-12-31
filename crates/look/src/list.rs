@@ -67,7 +67,7 @@ impl Row<'_> {
 
 /// Under a line whose chat waits for the user: what it wants, and a button. Gives back the button's.
 pub fn row_ask(ui: &mut Ui, wants: RichText, button: &str) -> Response {
-    let size = controls::size(ui, Kind::Small, button);
+    let size = controls::button_size(ui, Kind::Small, button);
     let (rect, all) = ui.allocate_exact_size(vec2(ui.available_width(), 5.0 + size.y + 8.0), Sense::hover());
     let place = Rect::from_min_size(pos2(rect.right() - SIDES - size.x, rect.top() + 5.0), size);
     let left = rect.left() + SIDES + MARK + GAP;

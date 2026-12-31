@@ -381,15 +381,6 @@ fn short(words: &str, most: usize) -> String {
     all[..most - 1 - end].iter().chain(&['…']).chain(&all[all.len() - end..]).collect()
 }
 
-/// Words that open a list of things to do. (`choice` is as wide as its widest line, which leaves a hole behind short words.)
-fn menu(ui: &mut Ui, words: &str, does: &[&str]) -> Option<usize> {
-    let r = link(ui, words, false);
-    let picked = egui::Popup::menu(&r).gap(4.0).frame(Frame::NONE).show(|ui| choice_list(ui, does, usize::MAX)).and_then(|l| l.inner);
-    // A click closes it by itself, a key doesn't.
-    if picked.is_some() { egui::Popup::close_id(ui.ctx(), egui::Popup::default_response_id(&r)); }
-    picked
-}
-
 fn adds(ui: &mut Ui, waits: bool) -> Option<Act> {
     match menu(ui, if waits { "Adding" } else { "Add" }, &["Files", "Folder", "What was copied"])? { 0 => Some(Act::Files), 1 => Some(Act::Folder), _ => Some(Act::Copied) }
 }

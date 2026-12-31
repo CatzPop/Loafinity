@@ -11,6 +11,7 @@ mod fonts;
 mod list;
 mod marks;
 mod motion;
+mod page;
 mod theme;
 
 pub use chat::*;
@@ -19,4 +20,5 @@ pub use controls::*;
 pub use list::*;
 pub use marks::*;
 pub use motion::*;
+pub use page::*;
 pub use theme::*;

@@ -733,15 +733,6 @@ fn blocks(ui: &mut Ui, all: &[Block], writing: bool) {
     });
 }
 
-/// As in `loaf_look::said`.
-fn caret(ui: &Ui, at: egui::Pos2) {
-    let place = Rect::from_min_size(at, vec2(7.0, 15.0));
-    if !ui.is_rect_visible(place) { return; }
-    let gone = if less_movement(ui.ctx()) { 0.0 } else { ui.input(|i| i.time).rem_euclid(0.9) };
-    ui.painter().rect_filled(place, 0.0, BLUE.gamma_multiply(if gone < 0.45 { 1.0 } else { 0.5 }));
-    if !less_movement(ui.ctx()) { ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(if gone < 0.45 { 0.45 - gone } else { 0.9 - gone })); }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

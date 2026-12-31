@@ -28,16 +28,19 @@ pub fn said(ui: &mut Ui, words: &str, writing: bool) -> Response {
     let galley = wrapped(ui, text(words), ui.available_width());
     let r = ui.add(Label::new(galley.clone()));
     if writing && let Some(last) = galley.rows.last() {
-        let at = r.rect.min + vec2(last.rect().right() + 4.0, last.rect().top() + 3.0);
-        let place = Rect::from_min_size(at, vec2(7.0, 15.0));
-        if ui.is_rect_visible(place) {
-            const BLINK: f64 = 0.9;
-            let part = if less_movement(ui.ctx()) { 0.0 } else { turn(now(ui), BLINK) };
-            ui.painter().rect_filled(place, 0.0, BLUE.gamma_multiply(if part < 0.5 { 1.0 } else { 0.5 }));
-            if !less_movement(ui.ctx()) { again_in(ui, f64::from(if part < 0.5 { 0.5 - part } else { 1.0 - part }) * BLINK); }
-        }
+        caret(ui, r.rect.min + vec2(last.rect().right() + 4.0, last.rect().top() + 3.0));
     }
     r
+}
+
+/// Stands behind words while more is coming.
+pub fn caret(ui: &Ui, at: egui::Pos2) {
+    const BLINK: f64 = 0.9;
+    let place = Rect::from_min_size(at, vec2(7.0, 15.0));
+    if !ui.is_rect_visible(place) { return; }
+    let part = if less_movement(ui.ctx()) { 0.0 } else { turn(now(ui), BLINK) };
+    ui.painter().rect_filled(place, 0.0, BLUE.gamma_multiply(if part < 0.5 { 1.0 } else { 0.5 }));
+    if !less_movement(ui.ctx()) { again_in(ui, f64::from(if part < 0.5 { 0.5 - part } else { 1.0 - part }) * BLINK); }
 }
 
 /// What the user said.
@@ -143,7 +146,7 @@ fn boxed(edge: Color32, high: i8) -> Frame { Frame::new().stroke(thin(edge)).cor
 /// Something the user should know, with at most a few buttons on the right: "Stopped when the PC restarted." and "Continue". Gives the one that is clicked.
 pub fn notice(ui: &mut Ui, words: &str, buttons: &[(Kind, &str)]) -> Option<usize> {
     boxed(EDGE, 12).show(ui, |ui| {
-        let sizes: Vec<_> = buttons.iter().map(|(kind, b)| controls::size(ui, *kind, b)).collect();
+        let sizes: Vec<_> = buttons.iter().map(|(kind, b)| controls::button_size(ui, *kind, b)).collect();
         let taken: f32 = sizes.iter().map(|s| s.x + GAP).sum();
         let words = wrapped(ui, text(words), ui.available_width() - taken);
         let high = sizes.iter().map(|s| s.y).fold(words.size().y, f32::max);
