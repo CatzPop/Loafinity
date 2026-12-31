@@ -27,8 +27,8 @@ pub(crate) type Tell = Box<dyn Fn(ProjectId, Option<GitLine>) + Send>;
 #[derive(Clone, PartialEq)]
 struct Want {
     folder: PathBuf,
-    /// The repository may begin so many folders above it.
-    up: usize,
+    /// The highest trusted folder that holds it, or itself: above that the repository may not begin.
+    top: PathBuf,
     /// Another number when something happened in one of its chats.
     chats: u64,
 }
@@ -67,8 +67,8 @@ fn wanted(known: &Known) -> Wanted {
         for p in std::iter::once(c.project).chain(more) { (c.id, c.changed, discriminant(&c.state)).hash(chats.entry(p).or_default()); }
     }
     trusted.iter().filter(|(p, _)| !p.removed).map(|(p, k)| {
-        let up = trusted.iter().filter_map(|(_, above)| k.strip_prefix(above).ok()).map(|rest| rest.components().count()).max().unwrap_or(0);
-        (p.id, Want { folder: p.folder.clone(), up, chats: chats.get(&p.id).map_or(0, |h| h.finish()) })
+        let top = trusted.iter().filter(|(_, above)| k.starts_with(above)).min_by_key(|(_, above)| above.components().count()).map_or(&p.folder, |t| &t.0.folder);
+        (p.id, Want { folder: p.folder.clone(), top: top.clone(), chats: chats.get(&p.id).map_or(0, |h| h.finish()) })
     }).collect()
 }
 
@@ -79,14 +79,15 @@ fn key(folder: &Path) -> PathBuf { if cfg!(windows) { folder.to_string_lossy().r
 struct Pace {
     /// A look that takes longer is given up.
     most: Duration,
-    /// Between two looks at a project at least so long, and ten times as long as the last one took.
+    /// Between two looks at a project at least so long, and so many times as long as the last one took.
     rest: Duration,
+    times: u32,
     /// So often the files of a repository are asked for their time.
     files: Duration,
     /// After a failure that may pass by itself, and twice as long after each next one.
     again: Duration,
 }
-impl Default for Pace { fn default() -> Self { Self { most: Duration::from_secs(20), rest: Duration::from_secs(3), files: Duration::from_secs(5), again: Duration::from_secs(30) } } }
+impl Default for Pace { fn default() -> Self { Self { most: Duration::from_secs(20), rest: Duration::from_secs(3), times: 10, files: Duration::from_secs(5), again: Duration::from_secs(30) } } }
 /// The longest time between two tries.
 const HOUR: Duration = Duration::from_secs(3600);
 /// So many looks at once. One that hangs doesn't count.
@@ -131,14 +132,13 @@ impl Looker {
         let mut room = AT_ONCE.saturating_sub(self.all.values().filter(|p| p.busy.as_ref().is_some_and(|b| !b.hangs)).count());
         let mut next: Vec<_> = self.all.iter().filter_map(|(id, p)| Some((p.next()?, *id))).collect();
         next.sort();
-        let mut later = None;
-        for (at, id) in next {
-            // Without room it goes on when one is done.
+        for (_, id) in next.into_iter().take_while(|(at, _)| *at <= now) {
             if room == 0 { break; }
-            if at > now { later = Some(at); break; }
             self.start(id);
             room -= 1;
         }
+        // Without room it goes on when one is done.
+        let later = if room > 0 { self.all.values().filter_map(Project::next).min() } else { None };
         self.all.values().filter_map(|p| p.busy.as_ref()).filter(|b| !b.hangs).map(|b| b.since + most).chain(later).min()
     }
 
@@ -157,7 +157,7 @@ impl Looker {
     fn found(&mut self, id: ProjectId, nr: u64, found: Found) {
         // Else it is of a project that is gone, or of its folder before.
         let Some((p, b)) = self.all.get_mut(&id).and_then(|p| { let b = p.busy.take_if(|b| b.nr == nr)?; Some((p, b)) }) else { return };
-        let (now, rest) = (Instant::now(), b.since.elapsed() * 10);
+        let (now, rest) = (Instant::now(), b.since.elapsed().min(self.pace.most) * self.pace.times);
         p.files_at = now + self.pace.files.max(rest);
         let Found::Looked { line, marks } = found else { if b.hangs { p.due = true; } return };
         (p.marks, p.not_before, p.again) = (marks, now + self.pace.rest.max(rest), None);
@@ -174,7 +174,7 @@ impl Looker {
     }
 
     fn want(&mut self, wanted: Wanted) {
-        let gone: Vec<_> = self.all.iter().filter(|(id, p)| wanted.get(id).is_none_or(|w| w.folder != p.want.folder || w.up < p.want.up)).map(|(id, _)| *id).collect();
+        let gone: Vec<_> = self.all.iter().filter(|(id, p)| wanted.get(id).is_none_or(|w| w.folder != p.want.folder || !p.want.top.starts_with(&w.top))).map(|(id, _)| *id).collect();
         for id in gone { if self.all.remove(&id).is_some_and(|p| p.told.is_some()) { (self.tell)(id, None); } }
         let now = Instant::now();
         for (id, want) in wanted {
@@ -192,31 +192,46 @@ fn look(want: &Want, marks: Marks, due: bool, until: Instant) -> Found {
     if !due && marks.iter().all(|(f, seen)| mark(f) == *seen) { return Found::Same; }
     // For when it fails before it knows the files: then it looks again when these change once more, not each time.
     let mut marks = marks.into_iter().map(|(f, _)| marked(f)).collect();
-    let line = read(&want.folder, want.up, until, &mut marks);
+    let line = read(&want.folder, &want.top, until, &mut marks);
     Found::Looked { line, marks }
 }
 
-fn read(folder: &Path, up: usize, until: Instant, marks: &mut Marks) -> io::Result<GitLine> {
-    // Its own folder, the one it shares with other worktrees, where in the repository we are, the branch, and what that is pushed to. The last ones
-    // aren't always there, and then it ends with an error after the others. This runs no program of the repository.
-    let (_, places) = git::<Vec<String>>(folder, &["rev-parse", "--absolute-git-dir", "--git-common-dir", "--show-prefix", "--symbolic-full-name", "HEAD", "@{upstream}"], until, |all, l| all.push(l.to_string()))?;
-    let [own, shared, inside, refs @ ..] = &places[..] else { return Err(io::Error::new(io::ErrorKind::Unsupported, "no repository")) };
-    if inside.split('/').filter(|p| !p.is_empty()).count() > up { return Err(io::Error::new(io::ErrorKind::Unsupported, "the repository begins above the project, where the user didn't say yes")); }
+/// The `.git` this folder belongs to, when it may be used. By the real folders: a link can lead out of the trusted one.
+fn repository(folder: &Path, top: &Path) -> io::Result<PathBuf> {
+    let (real, top) = (folder.canonicalize()?, top.canonicalize()?);
+    let begins = real.ancestors().find(|a| a.join(".git").exists()).ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "no repository"))?;
+    if begins == real || begins.starts_with(top) { Ok(begins.join(".git")) } else { Err(io::Error::new(io::ErrorKind::Unsupported, "the repository begins above the project, where the user didn't say yes")) }
+}
+
+fn read(folder: &Path, top: &Path, until: Instant, marks: &mut Marks) -> io::Result<GitLine> {
+    let dot = repository(folder, top)?;
+    // Its own folder, the one it shares with other worktrees, the branch, and what that is pushed to. The last ones aren't always there, and then
+    // it ends with an error after the others. This runs no program of the repository.
+    let (_, places) = git::<Vec<String>>(folder, &["rev-parse", "--absolute-git-dir", "--git-common-dir", "--symbolic-full-name", "HEAD", "@{upstream}"], until, |all, l| all.push(l.to_string()))?;
+    let [own, shared, refs @ ..] = &places[..] else { return Err(io::Error::new(io::ErrorKind::Unsupported, "no repository")) };
+    // Git passes over a `.git` that is no repository and looks further up. (A `.git` that is a file names another folder, and git never passes over it.)
+    if dot.is_dir() && Path::new(own).canonicalize()? != dot.canonicalize()? { return Err(io::Error::new(io::ErrorKind::Unsupported, "git takes another repository")); }
     let (own, shared) = (Path::new(own), folder.join(shared));
     let refs: Vec<_> = refs.iter().filter(|r| r.starts_with("refs/")).collect();
     // A branch that follows none: it may get pushed all the same.
     let alone = match refs[..] { [branch] => branch.strip_prefix("refs/heads/"), _ => None };
     let servers = alone.and_then(|b| Some(std::fs::read_dir(shared.join("refs/remotes")).ok()?.flatten().map(move |s| s.path().join(b)))).into_iter().flatten();
     // Before git reads them, so that a change in between is seen the next time.
-    *marks = ["HEAD", "index", "logs/HEAD", "FETCH_HEAD"].iter().map(|f| own.join(f)).chain(["config", "packed-refs", "reftable/tables.list"].iter().map(|f| shared.join(f))).chain(refs.iter().map(|r| shared.join(r))).chain(servers).map(marked).collect();
+    *marks = ["HEAD", "index", "logs/HEAD", "FETCH_HEAD"].iter().map(|f| own.join(f)).chain(["config", "packed-refs", "reftable/tables.list", "refs/remotes"].iter().map(|f| shared.join(f))).chain(refs.iter().map(|r| shared.join(r))).chain(servers).map(marked).collect();
     // Git runs no program for a submodule or a faster look, whatever the repository says. The pathspec: a project may be one folder of a repository.
     let (well, mut line) = git(folder, &["-c", "core.fsmonitor=false", "status", "--porcelain=v2", "--branch", "--ahead-behind", "--ignore-submodules=dirty", "--", "."], until, count)?;
     if !well { return Err(io::Error::other("git status failed")); }
     // With no server at all there is nothing to push to.
-    if alone.is_some() && git::<u32>(folder, &["for-each-ref", "--count=1", "refs/remotes"], until, |n, _| *n += 1)?.1 > 0 {
-        line.to_push = git::<u32>(folder, &["rev-list", "--count", "HEAD", "--not", "--remotes"], until, |n, l| *n = l.parse().unwrap_or(0))?.1;
+    if alone.is_some() && number(folder, &["for-each-ref", "--count=1", "refs/remotes"], until, |n, _| *n += 1)? > 0 {
+        line.to_push = number(folder, &["rev-list", "--count", "HEAD", "--not", "--remotes"], until, |n, l| *n = l.parse().unwrap_or(0))?;
     }
     Ok(line)
+}
+
+/// One that couldn't be read is not a 0.
+fn number(folder: &Path, args: &[&str], until: Instant, each: fn(&mut u32, &str)) -> io::Result<u32> {
+    let (well, n) = git(folder, args, until, each)?;
+    if well { Ok(n) } else { Err(io::Error::other(format!("git {} failed", args[0]))) }
 }
 
 fn count(line: &mut GitLine, text: &str) {
@@ -343,8 +358,8 @@ mod tests {
         run(t.path(), &["clone", "-q", "there", "other"]);
         t
     }
-    fn line(folder: &Path) -> io::Result<GitLine> { line_in(folder, 0) }
-    fn line_in(folder: &Path, up: usize) -> io::Result<GitLine> { read(folder, up, Instant::now() + LONG, &mut vec![]) }
+    fn line(folder: &Path) -> io::Result<GitLine> { line_in(folder, folder) }
+    fn line_in(folder: &Path, top: &Path) -> io::Result<GitLine> { read(folder, top, Instant::now() + LONG, &mut vec![]) }
     /// The name of a file for the shell that git runs programs with.
     fn name(f: &Path) -> String { f.display().to_string().replace('\\', "/") }
     fn says(changed: u32, to_push: u32, to_pull: u32) -> GitLine { GitLine { changed, to_push, to_pull } }
@@ -365,7 +380,7 @@ mod tests {
         fs::create_dir(here.join("part of it")).unwrap();
         fs::write(here.join("part of it/new\u{e9}"), "").unwrap();
         assert_eq!(line(&here).unwrap(), says(3, 2, 1));
-        assert_eq!(line_in(&here.join("part of it"), 1).unwrap(), says(1, 2, 1), "a project that is a part of a repository");
+        assert_eq!(line_in(&here.join("part of it"), &here).unwrap(), says(1, 2, 1), "a project that is a part of a repository");
         assert!(line(&here.join("part of it")).is_err(), "nobody said yes to all of it");
         run(&here, &["checkout", "-q", "--detach"]);
         assert_eq!(line(&here).unwrap(), says(3, 0, 0));
@@ -405,7 +420,7 @@ mod tests {
     fn with(mut k: Known, chats: Vec<loaf_core::command::ChatLine>) -> Known { k.chats = Arc::new(chats.into_iter().map(|c| (c.id, Arc::new(c))).collect()); k }
     fn looker(files: Duration) -> (Git, Receiver<(ProjectId, Option<GitLine>)>) {
         let (tx, rx) = channel();
-        (Git::with(Box::new(move |p, l| { tx.send((p, l)).ok(); }), Pace { most: LONG, rest: Duration::from_millis(1), files, again: LONG }), rx)
+        (Git::with(Box::new(move |p, l| { tx.send((p, l)).ok(); }), Pace { most: LONG, rest: Duration::from_millis(1), times: 0, files, again: LONG }), rx)
     }
 
     #[test]
@@ -430,21 +445,47 @@ mod tests {
     }
 
     #[test]
+    fn a_repository_the_user_said_nothing_about_is_not_used_by_a_trick() {
+        let t = copies();
+        let (here, trusted) = (t.path().join("here"), t.path().join("trusted"));
+        let sub = here.join("sub");
+        fs::create_dir(&sub).unwrap();
+        fs::create_dir(&trusted).unwrap();
+        // A link in a trusted folder that leads out of it.
+        let link = trusted.join("link");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&sub, &link).unwrap();
+        #[cfg(windows)]
+        assert!(Command::new("cmd").args(["/c", "mklink", "/J"]).args([&link, &sub]).stdin(Stdio::null()).output().unwrap().status.success());
+        assert!(link.is_dir() && line_in(&link, &trusted).is_err());
+        // One that is no repository, which git passes over.
+        fs::create_dir(sub.join(".git")).unwrap();
+        assert!(line(&sub).is_err());
+        fs::remove_dir(sub.join(".git")).unwrap();
+        // One that says its files are in the trusted folder.
+        run(&here, &["config", "core.worktree", "../sub"]);
+        assert!(line(&sub).is_err());
+        assert!(line_in(&sub, &here).is_ok(), "the trick doesn't work, so the line before proves nothing");
+    }
+
+    #[test]
     fn it_looks_again_only_when_something_changed() {
         let t = copies();
         let (here, a, b) = (t.path().join("here"), ProjectId::new(), ProjectId::new());
         let projects = known(&[(a, &here, true, false), (b, t.path(), true, false)]);
         let (mut git, rx) = looker(LONG);
-        git.look(&with(projects.clone(), vec![chat(a, vec![], 1)]));
+        let mut one = chat(a, vec![], 1);
+        git.look(&with(projects.clone(), vec![one.clone()]));
         assert_eq!(rx.recv_timeout(LONG).unwrap(), (a, Some(says(0, 0, 0))));
         fs::write(here.join("new"), "").unwrap();
-        git.look(&with(projects.clone(), vec![chat(a, vec![], 1)]));
-        assert!(rx.recv_timeout(Duration::from_millis(1500)).is_err(), "nothing happened in a chat");
-        git.look(&with(projects.clone(), vec![chat(a, vec![], 2)]));
+        git.look(&with(projects.clone(), vec![one.clone(), chat(b, vec![], 1)]));
+        assert!(rx.recv_timeout(Duration::from_millis(1500)).is_err(), "nothing happened in a chat that works here");
+        one.changed = 2;
+        git.look(&with(projects.clone(), vec![one.clone()]));
         assert_eq!(rx.recv_timeout(LONG).unwrap(), (a, Some(says(1, 0, 0))));
         // A chat of another project that works here too.
         fs::write(here.join("newer"), "").unwrap();
-        git.look(&with(projects, vec![chat(b, vec![here.clone()], 3)]));
+        git.look(&with(projects, vec![one, chat(b, vec![here.clone()], 3)]));
         assert_eq!(rx.recv_timeout(LONG).unwrap(), (a, Some(says(2, 0, 0))));
     }
 
@@ -461,14 +502,20 @@ mod tests {
         until(Some(says(0, 1, 0)));
         run(&here, &["push", "-q"]);
         until(Some(says(0, 0, 0)));
-        // One that is only here, pushed without following, and then told to follow one that is behind.
+        // One that is only here, pushed to a server that is new, pushed without following, and then told to follow one that is behind.
         run(&here, &["checkout", "-q", "-b", "side"]);
         commit(&here, "three");
+        until(Some(says(0, 1, 0)));
+        run(t.path(), &["init", "-q", "--bare", "new"]);
+        run(&here, &["remote", "add", "new", "../new"]);
+        run(&here, &["push", "-q", "new", "side"]);
+        until(Some(says(0, 0, 0)));
+        commit(&here, "four");
         until(Some(says(0, 1, 0)));
         run(&here, &["push", "-q", "origin", "side"]);
         until(Some(says(0, 0, 0)));
         run(&here, &["branch", "-q", "--set-upstream-to=origin/main"]);
-        until(Some(says(0, 1, 0)));
+        until(Some(says(0, 2, 0)));
         fs::rename(here.join(".git"), here.join("away")).unwrap();
         until(None);
     }
@@ -482,7 +529,7 @@ mod tests {
         run(&here, &["config", "filter.slow.clean", &format!("echo x > '{}'; sleep 5; echo x > '{}'", name(&started), name(&late))]);
         fs::write(here.join("one"), "ONE").unwrap();
         let began = Instant::now();
-        assert_eq!(read(&here, 0, began + Duration::from_secs(3), &mut vec![]).unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert_eq!(read(&here, &here, began + Duration::from_secs(3), &mut vec![]).unwrap_err().kind(), io::ErrorKind::TimedOut);
         assert!(began.elapsed() < Duration::from_secs(5), "{:?}", began.elapsed());
         assert!(started.exists(), "nothing hung");
         std::thread::sleep(Duration::from_secs(4));
@@ -498,7 +545,7 @@ mod tests {
         run(&here, &["config", "filter.slow.clean", &format!("if [ ! -e '{once}' ]; then echo x > '{once}'; sleep 30; fi; cat")]);
         fs::write(here.join("one"), "ONE").unwrap();
         let (tx, rx) = channel();
-        let mut git = Git::with(Box::new(move |p, l| { tx.send((p, l)).ok(); }), Pace { most: Duration::from_secs(4), rest: Duration::from_millis(1), files: LONG, again: Duration::from_millis(100) });
+        let mut git = Git::with(Box::new(move |p, l| { tx.send((p, l)).ok(); }), Pace { most: Duration::from_secs(4), rest: Duration::from_millis(1), times: 0, files: LONG, again: Duration::from_millis(100) });
         git.look(&known(&[(a, &here, true, false), (b, &other, true, false)]));
         assert_eq!(rx.recv_timeout(LONG).unwrap(), (b, Some(says(0, 0, 0))));
         assert_eq!(rx.recv_timeout(LONG).unwrap(), (a, Some(says(2, 0, 0))));
@@ -510,8 +557,8 @@ mod tests {
         let (all, shop, part, a, b, c) = (root.join("All"), root.join("Shop"), root.join("All/x/Part"), ProjectId::new(), ProjectId::new(), ProjectId::new());
         let k = known(&[(a, &all, true, true), (b, &shop, true, false), (c, &part, true, false)]);
         let quiet = wanted(&k);
-        assert_eq!(quiet.iter().map(|(id, w)| (*id, w.up)).collect::<BTreeMap<_, _>>(), [(b, 0), (c, 2)].into());
-        assert_eq!(wanted(&known(&[(a, &all, false, false), (c, &part, true, false)]))[&c].up, 0, "the one above isn't trusted");
+        assert_eq!(quiet.iter().map(|(id, w)| (*id, &w.top)).collect::<BTreeMap<_, _>>(), [(b, &shop), (c, &all)].into());
+        assert_eq!(wanted(&known(&[(a, &all, false, false), (c, &part, true, false)]))[&c].top, part, "the one above isn't trusted");
         // Windows doesn't tell capitals apart.
         let shop = if cfg!(windows) { PathBuf::from("c:/work/shop") } else { shop };
         let mut one = chat(a, vec![shop], 5);
