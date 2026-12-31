@@ -279,7 +279,7 @@ impl One {
             // What was clicked stays where it is, unless what it opened wouldn't be seen.
             if let At::Row(at, down) = self.at {
                 let (y, now) = (self.top(n), self.top(self.row(at)) + down);
-                self.at = At::Row(key, now.max((y + high + EDGES - self.high).min(y - EDGES)) - y);
+                self.at = At::Row(key, now.max((y + high + EDGES - self.high).min(y - EDGES)).max(0.0) - y);
             }
         }
         let wanted = match self.at {
@@ -863,6 +863,26 @@ mod tests {
             let last = h.get_all_by_label_contains("Command").map(|n| n.rect().bottom()).fold(0.0, f32::max);
             assert!(last < 600.0 && y(&h, "Ran 3 commands") > 0.0, "all of it is seen: {last}");
         }
+    }
+
+    #[test]
+    fn older_ones_do_not_move_what_was_opened_in_a_short_chat() {
+        let mut all = vec![];
+        for n in 0..3 {
+            let tool: ToolId = format!("t{n}").into();
+            all.push(EventBody::ToolStarted { tool: tool.clone(), name: "Bash".into(), what: ToolKind::Command, title: format!("Command {n}"), input: Default::default() });
+            all.push(EventBody::ToolEnded { tool, ok: true, output: "fine".into(), files: vec![] });
+        }
+        // The steps fit when they are open, but not all that is below them.
+        all.push(EventBody::Text { block: "end".into(), text: format!("The end{}", "\nof it".repeat(17)) });
+        let all = events(100, [sent(1, "Do it", MessageState::Sent), all].concat());
+        let mut h = shown(know(all.clone(), ChatState::Done, vec![]));
+        now(&mut h, all.clone(), true);
+        click(&mut h, "Ran 3 commands");
+        let read = y(&h, "Ran 3 commands");
+        assert!((0.0..200.0).contains(&read), "{read}");
+        now(&mut h, [events(1, (1..60).map(said).collect()), all].concat(), false);
+        assert!((y(&h, "Ran 3 commands") - read).abs() < 1.0, "{read}, then {}", y(&h, "Ran 3 commands"));
     }
 
     /// Run by hand with `--nocapture` for the times.
