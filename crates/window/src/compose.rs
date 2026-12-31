@@ -231,7 +231,10 @@ impl State {
                 if on { d.send(here, chat, when); ui.ctx().request_repaint(); }
                 ui.memory_mut(|m| m.request_focus(id));
             }
-            Some(Act::Stop) => { here.tell(Command::Stop { chat }); }
+            Some(Act::Stop) => {
+                here.tell(Command::Stop { chat });
+                ui.memory_mut(|m| m.request_focus(id));
+            }
             Some(Act::Set(setting)) => { here.tell(Command::Set { chat, setting }); }
             Some(Act::Out(folder)) => Folders { out: vec![folder], ..Folders::default() }.tell(here, line, folders),
             // Tests and pictures open nothing and leave the clipboard alone.
@@ -678,6 +681,9 @@ mod tests {
         for (words, how) in [("Send now", When::Now), ("After this turn", When::After)] { write(&mut h, "a"); click(&mut h, words); assert_eq!(sent(&h).last().unwrap().2, how); }
         click(&mut h, "Stop");
         assert_eq!(told(&h).last(), Some(&Command::Stop { chat: chat(2) }));
+        h.event(Input::Text("Do it like this".into()));
+        h.run_steps(1);
+        assert_eq!(draft(&mut h).typed, "Do it like this", "who stops it says next what to do instead");
 
         let mut known = scene::known(false);
         agent(&mut known, |a| (a.send_now, a.joins_turn, a.permissions) = (false, false, vec![]));
