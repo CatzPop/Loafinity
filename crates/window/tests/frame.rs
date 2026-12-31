@@ -375,3 +375,18 @@ fn next_chat_stays_in_the_pane_in_use() {
     for _ in 0..2 { press(&mut h, Modifiers::ALT, Key::ArrowDown); }
     assert_eq!((on(&mut h), open(&mut h)[0]), (1, chat(0).0));
 }
+
+/// On a slow PC, or with a pen, all of a click can come in one frame.
+#[test]
+fn after_a_click_on_send_the_keyboard_is_in_the_box() {
+    for at_once in [false, true] {
+        let mut h = scene("finished");
+        let pos = h.get_by_role_and_label(Role::Button, "Send").rect().center();
+        let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        for e in [egui::Event::PointerMoved(pos), button(true), button(false), egui::Event::PointerGone] { h.event(e); if !at_once { h.step(); } }
+        h.run_steps(2);
+        h.event(egui::Event::Text("More of it".into()));
+        h.run_steps(2);
+        assert!(h.query_all_by_value("More of it").next().is_some(), "at once {at_once}");
+    }
+}

@@ -7,12 +7,12 @@
 #[path = "../../view/tests/world/mod.rs"]
 mod world;
 
-use loaf_core::{command::{Command, Talk}, event::{EventBody, Permissions}, ids::{ChatId, MessageId}, status::ChatState};
+use loaf_core::{command::{Command, Talk}, event::{Attachment, EventBody, Permissions}, ids::{ChatId, MessageId}, status::ChatState};
 use loaf_view::{Known, Options, View};
 use loaf_window::SCREEN;
 use serde_json::{Value, json};
 use std::{cell::RefCell, ffi::{OsStr, OsString}, os::windows::ffi::OsStrExt, path::PathBuf, ptr::{null, null_mut}, sync::{Arc, Mutex, mpsc}, time::{Duration, Instant}};
-use windows_sys::{Win32::{Foundation::*, Graphics::{Dwm::*, Gdi::*}, System::{DataExchange::COPYDATASTRUCT, StationsAndDesktops::*, Threading::*}, UI::{Accessibility::*, HiDpi::GetDpiForWindow, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*}}, core::BOOL};
+use windows_sys::{Win32::{Foundation::*, Graphics::{Dwm::*, Gdi::*}, System::{DataExchange::COPYDATASTRUCT, Pipes::GetNamedPipeServerProcessId, StationsAndDesktops::*, Threading::*}, UI::{Accessibility::*, HiDpi::GetDpiForWindow, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*}}, core::BOOL};
 use world::World;
 
 /// On a PC at 100% one start of a program can take half a minute.
@@ -473,21 +473,50 @@ impl Program<'_> {
     /// Any window of it, whatever stands in it.
     fn part(&self, class: &'static str) -> Option<HWND> { let mut l = Part { pid: self.pid, class, found: null_mut() }; unsafe { EnumDesktopWindows(self.desk.desk, Some(part), &raw mut l as LPARAM); } (!l.found.is_null()).then_some(l.found) }
     fn ends(&self) { until("it ends", || (!self.runs()).then_some(())); }
+    /// How long the processor worked for it.
+    fn worked(&self) -> Duration { unsafe { let mut t: [FILETIME; 4] = std::mem::zeroed(); let [a, b, c, d] = &mut t; GetProcessTimes(self.process, a, b, c, d); Duration::from_nanos([t[2], t[3]].iter().map(|t| (u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime)) * 100).sum()) } }
+    /// A question was played to its end, or there is nothing on this PC to play it with.
+    fn sounded(&self) -> bool { let s = self.said(); s.contains("it sounded: YourTurn") || s.contains("sound: YourTurn") && s.contains("no sound: ") }
     fn said(&self) -> String { std::fs::read_to_string(&self.log).unwrap_or_default() }
 }
+
+#[link(name = "ntdll")]
+unsafe extern "system" { fn NtSuspendProcess(process: HANDLE) -> i32; fn NtResumeProcess(process: HANDLE) -> i32; }
+/// A program that stands still until this is dropped. What is posted to its window meanwhile waits.
+struct Still(HANDLE);
+impl Still {
+    fn new(pid: u32) -> Self {
+        assert!(pid != 0 && pid != std::process::id());
+        // SAFETY: a program of this test; the handle is its own.
+        unsafe { let p = OpenProcess(PROCESS_SUSPEND_RESUME, 0, pid); assert!(!p.is_null() && NtSuspendProcess(p) >= 0); Self(p) }
+    }
+    fn window(w: HWND) -> Self { let mut pid = 0; unsafe { GetWindowThreadProcessId(w, &mut pid); } Self::new(pid) }
+    fn engine(w: &World) -> Self {
+        use std::os::windows::io::AsRawHandle;
+        let pipe = until("the engine", || std::fs::File::options().read(true).write(true).open(format!(r"\\.\pipe\{}", w.pipe)).ok());
+        let mut pid = 0;
+        assert!(unsafe { GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut pid) } != 0);
+        Self::new(pid)
+    }
+}
+impl Drop for Still { fn drop(&mut self) { unsafe { NtResumeProcess(self.0); CloseHandle(self.0); } } }
 
 /// In points from the left top of what is in the window, without the user's mouse. All of it at once: as that is elsewhere, Windows tells the window right after the
 /// move that the mouse left it, and a click after that counts nowhere. A box that is clicked so takes only what is typed at once: `egui` takes the keyboard out of it
 /// when the mouse leaves in the same frame.
 fn click(window: HWND, x: i32, y: i32) {
+    let _still = Still::window(window);
     let at = |n: i32| n * unsafe { GetDpiForWindow(window) } as i32 / 96;
     // A move to where it was already isn't told on.
     for (m, w, x) in [(WM_MOUSEMOVE, 0, x + 1), (WM_MOUSEMOVE, 0, x), (WM_LBUTTONDOWN, 1, x), (WM_LBUTTONUP, 0, x)] { unsafe { PostMessageW(window, m, w, (at(y) << 16 | at(x)) as LPARAM); } }
 }
-fn middle(window: HWND) -> (i32, i32) { let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 }; let of = unsafe { GetClientRect(window, &mut r); GetDpiForWindow(window) } as i32; (r.right * 48 / of, r.bottom * 48 / of) }
+/// In points too. A small screen leaves less than the usual 1280 by 800, so what is to be clicked is counted from here.
+fn right_bottom(window: HWND) -> (i32, i32) { let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 }; let of = unsafe { GetClientRect(window, &mut r); GetDpiForWindow(window) } as i32; (r.right * 96 / of, r.bottom * 96 / of) }
+fn middle(window: HWND) -> (i32, i32) { let (x, y) = right_bottom(window); (x / 2, y / 2) }
 /// As a screen keyboard types: the key says nothing, and the letter comes with it. Of a real key Windows puts the letter behind all that is posted, also behind the end of
 /// that key, and then `winit` drops it.
-fn write(window: HWND, words: &str) { for c in words.encode_utf16() { for (m, w, l) in [(WM_KEYDOWN, VK_PACKET.into(), 1), (WM_CHAR, c.into(), 1), (WM_KEYUP, VK_PACKET.into(), 0xC000_0001_u32 as LPARAM)] { unsafe { PostMessageW(window, m, w, l); } } } }
+/// It stands still meanwhile: when it looks between the key and its letter, `winit` drops the letter.
+fn write(window: HWND, words: &str) { let _still = Still::window(window); for c in words.encode_utf16() { for (m, w, l) in [(WM_KEYDOWN, VK_PACKET.into(), 1), (WM_CHAR, c.into(), 1), (WM_KEYUP, VK_PACKET.into(), 0xC000_0001_u32 as LPARAM)] { unsafe { PostMessageW(window, m, w, l); } } } }
 /// What stands in the box of one of the chats, as the engine has it.
 fn draft(k: &Known) -> Option<String> { Some(k.settings.as_ref()?.iter().find(|(n, _)| n.starts_with("draft "))?.1["text"].as_str()?.to_owned()) }
 
@@ -559,7 +588,7 @@ fn the_icon_opens_the_window_counts_the_questions_and_quits() {
     one_opened(&w);
     // The taskbar comes only now, as after a login. Then all is there that changed before.
     tells(&w, "it asks", start(&w, "ask me"), |k| k.list.your_turn.len() == 1);
-    until("it is heard", || p.said().contains("it sounded: YourTurn").then_some(()));
+    until("it is heard", || p.sounded().then_some(()));
     assert!(bar.icon().is_none());
     bar.comes(&p);
     let amber = loaf_look::AMBER.to_array();
@@ -648,9 +677,10 @@ fn what_is_split_and_typed_just_before_a_quit_is_there_again() {
     let window = p.window();
     one_opened(&w);
     // "Split", and the box on the right, as fast as a user could.
-    click(window, 1180, 25);
+    let (x, y) = right_bottom(window);
+    click(window, x - 100, 25);
     std::thread::sleep(Duration::from_millis(300));
-    click(window, 1040, 725);
+    click(window, x - 240, y - 75);
     let began = Instant::now();
     write(window, "abc");
     bar.pick(QUIT);
@@ -662,6 +692,103 @@ fn what_is_split_and_typed_just_before_a_quit_is_there_again() {
     p.window();
     let there = asks(&w, "the settings", vec![], |k| Some((draft(k), k.settings.as_ref()?.get("open")?["panes"]["all"].as_array()?.len())));
     assert_eq!(there, (Some("abc".into()), 2));
+}
+
+#[test]
+fn in_the_tray_it_costs_nothing_and_the_keyboard_comes_back() {
+    let count = json!({ "when": "count", "do": [{ "count": { "to": 100_000, "per_block": 1000 } }] });
+    let ask = json!({ "when": "ask", "do": [{ "question": { "text": "Which colour?", "options": ["Red", "Blue"] } }, { "text": "thanks" }] });
+    let w = World::new(Talk::Claude, &json!({ "every_ms": 50, "turns": [count, ask] }));
+    w.old_chat(message());
+    let desk = Desktop::new();
+    let env = [("LOAF_TRAY", "unseen"), ("LOAF_LOG", "warn,loaf_window=debug")];
+    let p = desk.start(&w, &env);
+    let window = p.window();
+    one_opened(&w);
+    let (x, y) = right_bottom(window);
+    // With nothing in it, "Send" gives the box the keyboard.
+    let mut clicked = None::<Instant>;
+    until("the keyboard is in the box", || {
+        if clicked.is_none_or(|c| c.elapsed() > Duration::from_secs(20)) { click(window, x - 133, y - 41); std::thread::sleep(Duration::from_millis(500)); write(window, "ab"); clicked = Some(Instant::now()); }
+        asks(&w, "the settings", vec![], |k| k.settings.as_ref().map(|_| draft(k))).filter(|d| d == "ab")
+    });
+    let to_the_tray = || { unsafe { PostMessageW(window, WM_CLOSE, 0, 0); } until("it is hidden", || p.find(None).is_none().then_some(())); std::thread::sleep(Duration::from_secs(1)); };
+    let back = || { let second = desk.start(&w, &env); until("it is open", || p.find(None)); second.ends(); };
+    to_the_tray();
+    back();
+    write(window, "cd");
+    asks(&w, "the keyboard is in the box again", vec![], |k| draft(k).filter(|d| d == "abcd"));
+
+    tells(&w, "it works", start(&w, "count"), working);
+    // Of one processor. `LOAF_LONG`: over half a minute.
+    let part = |secs| { let (at, before) = (Instant::now(), p.worked()); std::thread::sleep(Duration::from_secs(secs)); (p.worked() - before).as_secs_f64() / at.elapsed().as_secs_f64() };
+    let open = part(5);
+    to_the_tray();
+    let hidden = part(if std::env::var_os("LOAF_LONG").is_some() { 30 } else { 8 });
+    println!("of one processor: open {open:.3}, in the tray {hidden:.3}");
+    assert!(hidden < 0.05 && hidden < open / 2.0, "open {open}, in the tray {hidden}");
+    assert!(asks(&w, "the chat", vec![], |k| Some(working(k))), "it still works");
+
+    back();
+    unsafe { ShowWindow(window, SW_SHOWMINNOACTIVE); }
+    until("it is minimized", || (unsafe { IsIconic(window) } != 0).then_some(()));
+    tells(&w, "it asks", start(&w, "ask me"), |k| k.list.your_turn.len() == 1);
+    until("a question is heard while it is minimized", || p.sounded().then_some(()));
+}
+
+/// The engine stands still, so it takes the picture only when the window is in the tray.
+#[test]
+fn a_new_chat_that_waits_for_its_picture_starts_in_the_tray() {
+    let w = World::new(Talk::Claude, &json!({}));
+    let shot = w.shop().join("shot.png");
+    image::RgbaImage::new(300, 200).save(&shot).unwrap();
+    let desk = Desktop::new();
+    let p = desk.start(&w, &[("LOAF_TRAY", "unseen"), ("LOAF_LOG", "warn,loaf_window=debug")]);
+    let window = p.window();
+    // The page for a new chat comes by itself, as there is no chat.
+    asks(&w, "it is known what the agent can do", vec![], |k| k.agents.iter().any(|a| a.id.0 == "fake" && a.abilities.images).then_some(()));
+    let (x, y) = middle(window);
+    // The keyboard is in the box already.
+    write(window, "go");
+    // In one frame with the click after it the box would lose the keyboard before it takes them.
+    std::thread::sleep(Duration::from_secs(1));
+    let mut clicked = None::<Instant>;
+    let picker = until("the picker", || {
+        if clicked.is_none_or(|c| c.elapsed() > Duration::from_secs(3)) { click(window, x - 125, y + 98); clicked = Some(Instant::now()); }
+        p.find(Some("#32770"))
+    });
+    // What is typed before it is ready is gone again.
+    let name = shot.to_str().unwrap();
+    let still = RefCell::new(None);
+    let mut typed = None::<Instant>;
+    until("it is picked", || {
+        if p.find(Some("#32770")).is_none() { return Some(()); }
+        if typed.is_some_and(|t| t.elapsed() < Duration::from_secs(1)) { return None; }
+        let mut edit: HWND = null_mut();
+        unsafe extern "system" fn edits(w: HWND, to: LPARAM) -> BOOL { let mut c = [0_u16; 8]; unsafe { let n = GetClassNameW(w, c.as_mut_ptr(), 8); if String::from_utf16_lossy(&c[..n as usize]) == "Edit" && IsWindowVisible(w) != 0 { *(to as *mut HWND) = w; return 0; } } 1 }
+        unsafe { EnumChildWindows(picker, Some(edits), &raw mut edit as LPARAM); }
+        if edit.is_null() { return None; }
+        if words(edit) == name { still.borrow_mut().get_or_insert_with(|| Still::engine(&w)); unsafe { PostMessageW(picker, WM_COMMAND, IDOK as WPARAM, 0); } }
+        else { let mut n = 0; unsafe { SendMessageTimeoutW(edit, WM_SETTEXT, 0, wide(name).as_ptr() as LPARAM, SMTO_ABORTIFHUNG, 5000, &mut n); } }
+        typed = Some(Instant::now());
+        None
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    // "Start" stays where it is when the file comes above it.
+    // Both in one frame, as on a slow PC: the click counts all the same.
+    let both = Still::window(window);
+    click(window, x - 205, y + 98);
+    unsafe { PostMessageW(window, WM_CLOSE, 0, 0); }
+    drop(both);
+    until("it is hidden", || p.find(None).is_none().then_some(()));
+    drop(still);
+    let v = View::start(Options { pipe: w.pipe.clone(), screen: SCREEN.into(), engine: None }, || {}).unwrap();
+    let chat = until("it starts", || v.known().chats.keys().next().copied());
+    v.show([chat]);
+    let with = until("its message", || v.known().open.get(&chat).and_then(|o| o.events.iter().find_map(|e| match &e.body { EventBody::MessageAdded { text, attachments, .. } => Some((text.clone(), attachments.clone())), _ => None })));
+    assert!(with.0 == "go" && matches!(with.1[..], [Attachment::Image { .. }]), "{with:?}");
+    assert!(p.find(None).is_none(), "it stays in the tray");
+    v.finish(Duration::from_secs(10));
 }
 
 /// Which window, and what.

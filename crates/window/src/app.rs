@@ -215,10 +215,13 @@ impl App {
 
         let mut here = Here { known, engine: &self.engine, now, first, page, just_opened, open: (page == Page::Chats).then(|| self.open.panes.chat()).flatten(), place: self.place, arrived: false, go: vec![] };
         let (mut bars, mut place) = (vec![], Rect::NOTHING);
+        let was_away = self.screens.system.hidden();
         self.screens.system.frame(ctx, &mut here);
+        // The frame in which it goes to the tray is still a whole one: a click on "Start" just before the one on the cross can be in it too.
+        let away = was_away && self.screens.system.hidden();
         self.screens.compose.frame(ctx, &here);
-        if self.screens.system.hidden() || page != Page::NewChat { self.screens.new_chat.hear(ctx, &mut here); }
-        if self.screens.system.hidden() {
+        if away || page != Page::NewChat { self.screens.new_chat.hear(ctx, &mut here); }
+        if away {
             let go = here.go;
             self.was_hidden = true;
             for go in go { self.go(go, known); }
@@ -289,12 +292,15 @@ impl App {
         let focus = ctx.memory(|m| m.focused());
         let (pressed, typed) = ctx.input(|i| (i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| place.contains(p)), i.events.iter().any(|e| matches!(e, egui::Event::Text(_)))));
         // What is typed in the list changes no pane.
-        let typed = typed && focus.and_then(|id| ctx.read_response(id)).is_some_and(|r| place.contains(r.rect.center()));
+        let at = focus.and_then(|id| ctx.read_response(id));
+        // Where all of a click came in this frame, only asking takes the keyboard out of a box that just got it, as after "Send".
+        if let Some(id) = focus { ctx.memory_mut(|m| if !m.has_focus(id) { m.request_focus(id); }); }
+        let typed = typed && at.as_ref().is_some_and(|r| place.contains(r.rect.center()));
         if !self.open.panes.all.is_empty() && (pressed || typed) { self.chose = true; }
         self.quiet = self.quiet.saturating_sub(1);
         if std::mem::replace(&mut self.focus, focus) == focus || self.quiet > 0 { return; }
         // An open list lies above another pane than its own.
-        let Some(r) = focus.and_then(|id| ctx.read_response(id)).filter(|r| r.layer_id.order == egui::Order::Background && place.contains(r.rect.center())) else { return };
+        let Some(r) = at.filter(|r| r.layer_id.order == egui::Order::Background && place.contains(r.rect.center())) else { return };
         let mut x = place.left();
         for (n, width) in self.open.panes.widths(place.width()).into_iter().enumerate() {
             x += width;
