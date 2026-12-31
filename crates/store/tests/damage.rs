@@ -84,8 +84,11 @@ fn a_second_engine_is_kept_out() {
     let dir = tempfile::tempdir().unwrap();
     let s = Store::open(dir.path().join(FILE)).unwrap();
     assert!(matches!(Store::open(dir.path().join(FILE)), Err(Error::InUse)));
-    // One that is just ending is waited for.
-    let ending = std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(200)); drop(s); });
+    // One that is just ending is waited for, but only a second. So here only the lock is held: to close a whole history can take longer on a busy disk.
+    drop(s);
+    let lock = fs::File::options().write(true).open(dir.path().join(format!("{FILE}.lock"))).unwrap();
+    lock.lock().unwrap();
+    let ending = std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(200)); drop(lock); });
     let from = Instant::now();
     Store::open(dir.path().join(FILE)).unwrap();
     assert!(from.elapsed() > Duration::from_millis(100));

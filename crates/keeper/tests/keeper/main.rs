@@ -154,7 +154,8 @@ impl Run {
 impl Drop for Run {
     fn drop(&mut self) {
         if let Some(k) = &self.keeper { k.kill(); k.is_gone(); }
-        for _ in 0..100 { if fs::remove_dir_all(self.dir.path()).is_ok() { return; } std::thread::sleep(Duration::from_millis(20)); }
+        let by = Instant::now() + Duration::from_secs(20);
+        while fs::remove_dir_all(self.dir.path()).is_err() && Instant::now() < by { std::thread::sleep(Duration::from_millis(20)); }
     }
 }
 

@@ -3,7 +3,7 @@
 use loaf_core::{command::{AgentSetup, Talk}, event::*, ids::*, plugin::Env};
 use loaf_view::Engine;
 use serde_json::Value;
-use std::{path::PathBuf, process::{Child, Command, Stdio}, sync::Mutex, time::Duration};
+use std::{path::PathBuf, process::{Child, Command, Stdio}, sync::Mutex, time::{Duration, Instant}};
 
 // Ending a program by force, in each system's own way.
 #[cfg_attr(windows, path = "windows.rs")]
@@ -88,6 +88,7 @@ impl Drop for World {
         for log in std::fs::read_dir(self.dir.path().join("data/runs")).into_iter().flatten().flatten().map(|f| f.path()).filter(|p| p.extension().is_some_and(|e| e == "log")) {
             if let Some(run) = log.file_stem().and_then(|s| s.to_str()) { system::end(&format!("loaf-keeper-{run}"), &format!("{run}.spec")); }
         }
-        for _ in 0..100 { if std::fs::remove_dir_all(self.dir.path()).is_ok() { return; } std::thread::sleep(Duration::from_millis(20)); }
+        let by = Instant::now() + Duration::from_secs(20);
+        while std::fs::remove_dir_all(self.dir.path()).is_err() && Instant::now() < by { std::thread::sleep(Duration::from_millis(20)); }
     }
 }

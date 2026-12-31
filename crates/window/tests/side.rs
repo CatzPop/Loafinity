@@ -50,7 +50,17 @@ impl Screen {
         }
     }
     /// What the frame keeps and tells by itself is done, so the next command is one of the list.
-    fn quiet(&mut self) { self.frames(40); self.until("all is told", |k| k.asked.values().all(|a| a.command == Command::AskAgent { agent: "fake".into() })); }
+    /// Only a frame reads an answer, and one can come after the first forty.
+    fn quiet(&mut self) {
+        let began = Instant::now();
+        loop {
+            self.frames(40);
+            let k = self.view().known();
+            if k.asked.values().all(|a| a.command == Command::AskAgent { agent: "fake".into() }) { return self.frames(2); }
+            assert!(began.elapsed() < Duration::from_secs(120), "never: all is told\nlink {:?}\nasked {:?}\nchats {:?}", k.link, k.asked, k.chats);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
 
     fn find(&self, words: &str) -> Option<Rect> { self.0.query_all_by_label_contains(words).map(|n| n.rect()).find(|r| r.left() < 310.0) }
     fn at(&self, words: &str) -> Rect { self.find(words).unwrap_or_else(|| panic!("{words} isn't in the list")) }
