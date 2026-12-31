@@ -96,10 +96,10 @@ async fn an_order_holds_until_the_engine_refuses_it_and_the_next_try_takes_the_l
     s.quiet();
     assert!(s.above("shop-1", "shop-2"));
 
-    e.state().refuse = Some(failed("the disk is full"));
+    e.state().refuse_asked = Some(failed("the disk is full"));
     let began = s.time();
     s.menu("shop-1", "Move down");
-    s.until("refused", refused);
+    s.until("refused", |k| k.asked.values().any(|a| matches!((&a.command, &a.how), (Command::OrderProjects { .. }, How::Refused(_)))));
     assert!(s.time() - began < TOLD, "it doesn't wait for that");
     assert!(s.above("shop-1", "shop-2"), "it jumps back at once");
     assert!(s.says("The project wasn't moved: the disk is full."));
@@ -124,7 +124,7 @@ async fn an_order_holds_until_the_engine_refuses_it_and_the_next_try_takes_the_l
     // Two at once are said one after the other.
     s.quiet();
     for project in ["shop-3", "shop-4"] {
-        e.state().refuse = Some(failed(&format!("no to {project}")));
+        e.state().refuse_asked = Some(failed(&format!("no to {project}")));
         s.menu(project, "Remove from the list");
         s.until("refused", |k| k.asked.values().any(|a| a.how == How::Refused(failed(&format!("no to {project}")))));
     }

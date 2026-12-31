@@ -7,12 +7,12 @@
 #[path = "../../view/tests/world/mod.rs"]
 mod world;
 
-use loaf_core::{command::{Command, Talk}, event::{Attachment, EventBody, Permissions}, ids::{ChatId, MessageId}, status::ChatState};
+use loaf_core::{command::{Command, Talk, When}, event::{Attachment, EventBody, Permissions}, ids::{ChatId, MessageId}, status::ChatState};
 use loaf_view::{Known, Options, View};
 use loaf_window::SCREEN;
 use serde_json::{Value, json};
 use std::{cell::RefCell, ffi::{OsStr, OsString}, os::windows::ffi::OsStrExt, path::PathBuf, ptr::{null, null_mut}, sync::{Arc, Mutex, mpsc}, time::{Duration, Instant}};
-use windows_sys::{Win32::{Foundation::*, Graphics::{Dwm::*, Gdi::*}, System::{DataExchange::COPYDATASTRUCT, Pipes::GetNamedPipeServerProcessId, StationsAndDesktops::*, Threading::*}, UI::{Accessibility::*, HiDpi::GetDpiForWindow, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*}}, core::BOOL};
+use windows_sys::{Win32::{Foundation::*, Graphics::{Dwm::*, Gdi::*}, System::{DataExchange::COPYDATASTRUCT, Pipes::GetNamedPipeServerProcessId, ProcessStatus::*, StationsAndDesktops::*, Threading::*}, UI::{Accessibility::*, HiDpi::GetDpiForWindow, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*}}, core::BOOL};
 use world::World;
 
 /// On a PC at 100% one start of a program can take half a minute.
@@ -474,11 +474,21 @@ impl Program<'_> {
     fn part(&self, class: &'static str) -> Option<HWND> { let mut l = Part { pid: self.pid, class, found: null_mut() }; unsafe { EnumDesktopWindows(self.desk.desk, Some(part), &raw mut l as LPARAM); } (!l.found.is_null()).then_some(l.found) }
     fn ends(&self) { until("it ends", || (!self.runs()).then_some(())); }
     /// How long the processor worked for it.
-    fn worked(&self) -> Duration { unsafe { let mut t: [FILETIME; 4] = std::mem::zeroed(); let [a, b, c, d] = &mut t; GetProcessTimes(self.process, a, b, c, d); Duration::from_nanos([t[2], t[3]].iter().map(|t| (u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime)) * 100).sum()) } }
+    fn worked(&self) -> Duration { worked(self.process) }
     /// A question was played to its end, or there is nothing on this PC to play it with.
     fn sounded(&self) -> bool { let s = self.said(); s.contains("it sounded: YourTurn") || s.contains("sound: YourTurn") && s.contains("no sound: ") }
     fn said(&self) -> String { std::fs::read_to_string(&self.log).unwrap_or_default() }
 }
+
+/// The pid of the engine that runs.
+fn engine(w: &World) -> u32 {
+    use std::os::windows::io::AsRawHandle;
+    let pipe = until("the engine", || std::fs::File::options().read(true).write(true).open(format!(r"\\.\pipe\{}", w.pipe)).ok());
+    let mut pid = 0;
+    assert!(unsafe { GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut pid) } != 0);
+    pid
+}
+fn worked(process: HANDLE) -> Duration { unsafe { let mut t: [FILETIME; 4] = std::mem::zeroed(); let [a, b, c, d] = &mut t; GetProcessTimes(process, a, b, c, d); Duration::from_nanos([t[2], t[3]].iter().map(|t| (u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime)) * 100).sum()) } }
 
 #[link(name = "ntdll")]
 unsafe extern "system" { fn NtSuspendProcess(process: HANDLE) -> i32; fn NtResumeProcess(process: HANDLE) -> i32; }
@@ -491,13 +501,7 @@ impl Still {
         unsafe { let p = OpenProcess(PROCESS_SUSPEND_RESUME, 0, pid); assert!(!p.is_null() && NtSuspendProcess(p) >= 0); Self(p) }
     }
     fn window(w: HWND) -> Self { let mut pid = 0; unsafe { GetWindowThreadProcessId(w, &mut pid); } Self::new(pid) }
-    fn engine(w: &World) -> Self {
-        use std::os::windows::io::AsRawHandle;
-        let pipe = until("the engine", || std::fs::File::options().read(true).write(true).open(format!(r"\\.\pipe\{}", w.pipe)).ok());
-        let mut pid = 0;
-        assert!(unsafe { GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut pid) } != 0);
-        Self::new(pid)
-    }
+    fn engine(w: &World) -> Self { Self::new(engine(w)) }
 }
 impl Drop for Still { fn drop(&mut self) { unsafe { NtResumeProcess(self.0); CloseHandle(self.0); } } }
 
@@ -741,6 +745,45 @@ fn in_the_tray_it_costs_nothing_and_the_keyboard_comes_back() {
     until("it is minimized", || (unsafe { IsIconic(window) } != 0).then_some(()));
     tells(&w, "it asks", start(&w, "ask me"), |k| k.list.your_turn.len() == 1);
     until("a question is heard while it is minimized", || p.sounded().then_some(()));
+}
+
+/// What the window costs, with 200 old chats. `cargo build --release -p loaf-window --examples`, then
+/// `cargo test --release -p loaf-window --test program -- --ignored --nocapture what_it_costs`; the last numbers are in `docs/look/README.md`.
+#[test]
+#[ignore = "it measures, and only a release build tells"]
+fn what_it_costs() {
+    let w = World::new(Talk::Claude, &json!({ "every_ms": 50, "turns": [{ "when": "count", "do": [{ "count": { "to": 1_000_000, "per_block": 1000 } }] }] }));
+    for _ in 0..200 { w.old_chat(message()); }
+    let desk = Desktop::new();
+    // A window is shown with its first picture in it.
+    let start_it = || { let at = Instant::now(); let p = desk.start(&w, &[]); let window = until("its window", || p.find(None)); (p, window, at.elapsed()) };
+    let (p, window, first) = start_it();
+    one_opened(&w);
+    p.close(window);
+    let (p, window, again) = start_it();
+    println!("the first picture, after {first:?} without an engine, {again:?} with one");
+    come_to(window);
+    std::thread::sleep(Duration::from_secs(3));
+
+    let mb = |p: HANDLE| unsafe { let mut m: PROCESS_MEMORY_COUNTERS_EX = std::mem::zeroed(); m.cb = size_of_val(&m) as u32; assert!(K32GetProcessMemoryInfo(p, (&raw mut m).cast(), m.cb) != 0); (m.PrivateUsage >> 20, m.WorkingSetSize >> 20) };
+    let engine = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, engine(&w)) };
+    let part = |what: &str| {
+        let (at, one, two) = (Instant::now(), worked(p.process), worked(engine));
+        std::thread::sleep(Duration::from_secs(10));
+        let of = |now: Duration, before: Duration| (now - before).as_secs_f64() / at.elapsed().as_secs_f64();
+        let (one, two) = (of(worked(p.process), one), of(worked(engine), two));
+        println!("{what}: of one processor {one:.4}, its engine {two:.4}; memory of its own and in use, MB: {:?}, its engine {:?}", mb(p.process), mb(engine));
+        one
+    };
+    let rest = part("at rest");
+    let open = asks(&w, "the open chat", vec![], |k| k.chats.keys().max().copied());
+    let send = Command::Send { chat: open, text: "count".into(), attachments: vec![], when: When::Soon };
+    let work = |k: &Known| k.chats.values().filter(|c| c.state == ChatState::Working).count();
+    tells(&w, "the open one works", send, |k| work(k) == 1);
+    for n in 2..=10 { tells(&w, "one more works", start(&w, "count"), |k| work(k) == n); }
+    let ten = part("ten chats work");
+    unsafe { CloseHandle(engine); }
+    assert!(rest < 0.01 && ten < 1.0, "at rest {rest}, with ten chats {ten}");
 }
 
 /// The engine stands still, so it takes the picture only when the window is in the tray.

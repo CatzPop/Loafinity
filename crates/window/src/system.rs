@@ -752,6 +752,8 @@ mod tests {
         let first = std::thread::spawn({ let (p, g) = (pipe.clone(), given_up.clone()); move || runtime().block_on(listen(&p, || false, &g)) });
         let here = runtime();
         let since = Instant::now();
+        // A call says no too while nobody listens yet.
+        while here.block_on(loaf_pipe::connect(&pipe, Duration::from_millis(100))).is_err() { assert!(since.elapsed() < Duration::from_secs(30)); }
         let calls = |wanted| while here.block_on(call(&pipe)) != wanted { assert!(since.elapsed() < Duration::from_secs(30)); std::thread::sleep(Duration::from_millis(20)); };
         calls(false);
         std::thread::spawn({ let p = pipe.clone(); move || runtime().block_on(listen(&p, || true, &tokio::sync::Notify::new())) });

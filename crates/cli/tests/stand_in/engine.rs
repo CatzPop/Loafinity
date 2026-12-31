@@ -21,6 +21,8 @@ pub struct State {
     answers: HashMap<CommandId, Result<Reply, Problem>>,
     /// Give this answer to the next command that isn't a look.
     pub refuse: Option<Problem>,
+    /// The same for the next one that a user asks for: a window also keeps settings and asks agents by itself, whenever it gets to it.
+    pub refuse_asked: Option<Problem>,
     /// Do the next command, but hang up instead of answering.
     pub hang_up_before_answer: bool,
     /// From the next command on it can't run any more, see `bye`.
@@ -104,6 +106,7 @@ impl State {
         use Command as C;
         let looks = matches!(command, C::List | C::Agents | C::PublicAgents | C::Usage { .. } | C::Search { .. } | C::History { .. } | C::Watch { .. });
         if !looks && let Some(p) = self.refuse.take() { return Err(p); }
+        if !looks && !matches!(command, C::KeepSetting { .. } | C::AskAgent { .. }) && let Some(p) = self.refuse_asked.take() { return Err(p); }
         let of = match &command { C::Send { chat, .. } | C::TakeBack { chat, .. } | C::Settle { chat, .. } | C::Answer { chat, .. } | C::Stop { chat } | C::Resume { chat } | C::Close { chat } | C::Delete { chat } | C::Set { chat, .. } | C::Rename { chat, .. } | C::File { chat, .. } | C::Looked { chat, .. } | C::Watch { chat, .. } | C::History { chat, .. } => Some(*chat), _ => None };
         if of.is_some_and(|of| !self.picture.chats.iter().any(|c| c.id == of)) { return Err(Problem::NotThere { what: "chat".into() }); }
         self.done.push(command.clone());

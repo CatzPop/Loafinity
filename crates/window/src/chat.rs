@@ -38,8 +38,12 @@ struct One {
     /// How high the part under the rows was, and what the rows are seen in.
     tail: f32,
     high: f32,
+    /// Left free above the first row. A chat that doesn't fill its place stands just above the box, where the next words come.
+    space: f32,
     /// By the number of any step in it: folded steps that are open.
     unfolded: BTreeSet<u64>,
+    /// The row that was just opened, until it is known how high it became.
+    opened: Option<u64>,
     drafts: HashMap<AskId, Draft>,
     /// When something first stood under the rows, for its movement.
     began: HashMap<egui::Id, f64>,
@@ -267,19 +271,32 @@ impl One {
         let width = (ui.available_width() - 2.0 * EDGES).clamp(0.0, COLUMN);
         if self.width != width { self.width = width; for r in &mut self.built.rows { r.high = None; } }
         self.high = ui.available_height();
+        if let Some(key) = self.opened && let n = self.row(key) && let Some(high) = self.built.rows.get(n).and_then(|r| r.high) {
+            self.opened = None;
+            // What was clicked stays where it is, unless what it opened wouldn't be seen.
+            if let At::Row(at, down) = self.at {
+                let (y, now) = (self.top(n), self.top(self.row(at)) + down);
+                self.at = At::Row(key, now.max((y + high + EDGES - self.high).min(y - EDGES)) - y);
+            }
+        }
         let wanted = match self.at {
-            At::End => self.total() - self.high,
-            At::Row(key, down) => self.top(self.row(key)) + down,
+            At::End => { self.space = 0.0; self.space = (self.high - self.total()).max(0.0); self.total() - self.high }
+            At::Row(key, down) => {
+                let y = self.top(self.row(key)) + down;
+                // What is free above is for who sees it: once out of sight it is gone.
+                let gone = self.space.min(y.max(0.0));
+                self.space -= gone;
+                y - gone
+            }
         }.max(0.0);
         let (mut other, mut toggled) = (false, None);
         let out = ScrollArea::vertical().id_salt(("chat", line.id)).auto_shrink(false).vertical_scroll_offset(wanted).show_viewport(ui, |ui, seen| {
             let before = self.total();
-            // A chat that doesn't fill its place stands just above the box, where the next words come.
-            let all = ui.max_rect().translate(vec2(0.0, (self.high - before).max(0.0)));
+            let all = ui.max_rect();
             let left = all.left() + (all.width() - width) / 2.0;
             let place = |y: f32| Rect::from_min_size(pos2(left, all.top() + y), vec2(width, 10_000.0));
-            if open.more { ui.new_child(UiBuilder::new().max_rect(place(2.0))).label(side("Loading older messages")); }
-            let mut y = EDGES;
+            if open.more { ui.new_child(UiBuilder::new().max_rect(place(self.space + 2.0))).label(side("Loading older messages")); }
+            let mut y = self.top(0);
             for n in 0..self.built.rows.len() {
                 let high = self.built.rows[n].high.unwrap_or(GUESS);
                 if y + high >= seen.top() && y <= seen.bottom() {
@@ -303,11 +320,14 @@ impl One {
         });
         let (offset, end) = (out.state.offset.y, self.total() - out.inner_rect.height());
         self.high = out.inner_rect.height();
-        // A click that opens something leaves it where it is.
-        if offset >= end - 1.0 && toggled.is_none() || self.at == At::End && offset >= wanted - 0.5 && toggled.is_none() { self.at = At::End; }
+        // After a click that opens something it is held by a row, also at the end.
+        if offset >= end - 1.0 && toggled.is_none() || self.at == At::End && offset >= wanted - 0.5 && toggled.is_none() {
+            other |= self.at != At::End && self.space > 0.0;
+            self.at = At::End;
+        }
         // Held by the same row until the user scrolls: another one may still get its height.
         else if self.at == At::End || toggled.is_some() || (offset - wanted).abs() > 0.5 {
-            let mut y = EDGES;
+            let mut y = self.top(0);
             for r in &self.built.rows {
                 let next = y + r.high.unwrap_or(GUESS) + MESSAGE_GAP;
                 self.at = At::Row(r.key, offset - y);
@@ -318,7 +338,8 @@ impl One {
         if let Some(n) = toggled && let What::Did(steps) = &self.built.rows[n].what {
             let was = steps.iter().any(|s| self.unfolded.contains(&s.seq));
             for s in steps { self.unfolded.remove(&s.seq); }
-            if !was && let Some(s) = steps.first() { self.unfolded.insert(s.seq); }
+            if !was && let Some(s) = steps.first() { self.unfolded.insert(s.seq); self.opened = Some(self.built.rows[n].key); }
+            self.built.rows[n].high = None;
             ui.ctx().request_repaint();
         }
         // Drawn once more before anybody sees it, now that the heights are known.
@@ -341,7 +362,7 @@ impl One {
 
     /// The row that holds this key: the last one that doesn't begin after it.
     fn row(&self, key: u64) -> usize { self.built.rows.partition_point(|r| r.key <= key).saturating_sub(1) }
-    fn top(&self, row: usize) -> f32 { EDGES + self.built.rows[..row.min(self.built.rows.len())].iter().map(|r| r.high.unwrap_or(GUESS) + MESSAGE_GAP).sum::<f32>() }
+    fn top(&self, row: usize) -> f32 { EDGES + self.space + self.built.rows[..row.min(self.built.rows.len())].iter().map(|r| r.high.unwrap_or(GUESS) + MESSAGE_GAP).sum::<f32>() }
     fn total(&self) -> f32 { self.top(self.built.rows.len()) + self.tail + EDGES }
 
     /// `true`: it was clicked to open or fold.
@@ -812,6 +833,40 @@ mod tests {
         h.state_mut().place = Some((id(), 40));
         h.run_steps(4);
         assert!((0.0..60.0).contains(&y(&h, "Answer 40 ")) && h.state().place.is_none(), "what a search found");
+    }
+
+    #[test]
+    fn what_is_opened_is_seen_and_moves_no_more_than_it_has_to() {
+        let mut steps = sent(1, "Do it", MessageState::Sent);
+        for n in 0..3 {
+            let tool: ToolId = format!("t{n}").into();
+            steps.push(EventBody::ToolStarted { tool: tool.clone(), name: "Bash".into(), what: ToolKind::Command, title: format!("Command {n}"), input: Default::default() });
+            steps.push(EventBody::ToolEnded { tool, ok: true, output: "fine".into(), files: vec![] });
+        }
+        // Without and with something above it that fills the screen.
+        for long in [false, true] {
+            let before: Vec<_> = if long { (100..150).map(said).collect() } else { vec![] };
+            let all = |after: usize| [before.clone(), steps.clone(), vec![EventBody::Text { block: "end".into(), text: format!("The end{}", "\nof it".repeat(after)) }]].concat();
+            let mut h = shown(know(events(1, all(12)), ChatState::Done, vec![]));
+            let (line, end) = (y(&h, "Ran 3 commands"), y(&h, "The end"));
+            assert!(line > 200.0, "it all stands just above the box: {line}");
+            click(&mut h, "Ran 3 commands");
+            assert!(has(&h, "Command 2") && (y(&h, "Ran 3 commands") - line).abs() < 1.0, "there is room: {line}, then {}", y(&h, "Ran 3 commands"));
+            click(&mut h, "Ran 3 commands");
+            assert!((y(&h, "Ran 3 commands") - line).abs() < 1.0 && (y(&h, "The end") - end).abs() < 1.0, "folded again");
+            // To the end, and followed from there on. Nothing empty is above that could be scrolled to.
+            click(&mut h, "Ran 3 commands");
+            wheel(&mut h, -500.0);
+            assert!((y(&h, "The end") - end).abs() < 1.0, "{end}, then {}", y(&h, "The end"));
+            if !long { let first = y(&h, "Do it"); wheel(&mut h, 500.0); assert!((y(&h, "Do it") - first).abs() < 1.0 || first < 0.0, "{first}, then {}", y(&h, "Do it")); wheel(&mut h, -500.0); }
+            now(&mut h, events(1, [all(12), vec![EventBody::Text { block: "more".into(), text: "More of it".into() }]].concat()), false);
+            assert!((530.0..580.0).contains(&y(&h, "More of it")), "{}", y(&h, "More of it"));
+
+            let mut h = shown(know(events(1, all(0)), ChatState::Done, vec![]));
+            click(&mut h, "Ran 3 commands");
+            let last = h.get_all_by_label_contains("Command").map(|n| n.rect().bottom()).fold(0.0, f32::max);
+            assert!(last < 600.0 && y(&h, "Ran 3 commands") > 0.0, "all of it is seen: {last}");
+        }
     }
 
     /// Run by hand with `--nocapture` for the times.

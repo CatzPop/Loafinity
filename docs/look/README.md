@@ -16,3 +16,10 @@ with the background switch, is not part of the app. "Dark" is the chosen backgro
 - Movement tells something and is short (under 0.4 s, except the state marks): a new message slides in, a line of the list glides to its new place, text comes in as
   it is written. None of it when the system asks for less movement, and nothing is drawn again while nothing moves.
 - Simple and compact. No neon, no clutter, no popups.
+
+## What it costs
+Measured on 2026-12-31 with a release build, 200 old chats, 16 processors, on a desktop that nobody sees (`what_it_costs` in `crates/window/tests/program.rs`
+says how to do it again):
+- The first picture: half a second after the start, with or without an engine that runs already; 1.6 s while other builds kept all processors busy.
+- At rest: 0.0000 of one processor in 10 s, its engine too. Ten chats that write 20 times a second, one of them open: 0.15 of one processor, its engine 0.02.
+- Memory of its own: 190 to 205 MB, also with ten chats at work. Its engine: 3 to 5 MB. Agents and keepers not counted.
