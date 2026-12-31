@@ -411,22 +411,18 @@ mod tray {
 
 #[cfg(windows)]
 mod frames {
-    use super::{NAME, OUTSIDE, held};
-    use windows_sys::{Win32::{Foundation::{HWND, LPARAM}, System::Threading::GetCurrentThreadId, UI::WindowsAndMessaging::*}, core::BOOL};
+    use super::{OUTSIDE, held};
+    use std::sync::atomic::{AtomicIsize, Ordering};
+    use windows_sys::Win32::{Foundation::HWND, UI::WindowsAndMessaging::*};
 
     const TIMER: usize = 0x10AF;
     const EVERY_MS: u32 = 200;
 
-    unsafe extern "system" fn find(window: HWND, found: LPARAM) -> BOOL {
-        let mut name = [0_u16; 32];
-        // SAFETY: `name` is as long as is said, and `found` is the pointer `keep` gives, which outlives this call.
-        unsafe {
-            let n = GetWindowTextW(window, name.as_mut_ptr(), name.len() as i32);
-            if String::from_utf16_lossy(&name[..n.max(0) as usize]) != NAME { return 1; }
-            *(found as *mut HWND) = window;
-        }
-        0
-    }
+    /// Not looked up by its name: a lost one is only taken away when the next one is there, and has the same.
+    static WINDOW: AtomicIsize = AtomicIsize::new(0);
+    pub fn is(window: isize) { WINDOW.store(window, Ordering::Relaxed); }
+    /// The window there is now.
+    pub(super) fn mine() -> Option<HWND> { Some(WINDOW.load(Ordering::Relaxed) as HWND).filter(|w| !w.is_null()) }
 
     unsafe extern "system" fn tick(window: HWND, _: u32, _: usize, _: u32) {
         let wants = OUTSIDE.get().and_then(|o| held(&o.ctx).clone()).is_some_and(|c| c.has_requested_repaint_for(&egui::ViewportId::ROOT));
@@ -441,13 +437,6 @@ mod frames {
         unsafe { if on { SetTimer(window, TIMER, EVERY_MS, Some(tick)); } else { KillTimer(window, TIMER); } }
     }
 
-    /// The window of this thread.
-    pub(super) fn mine() -> Option<HWND> {
-        let mut window: HWND = std::ptr::null_mut();
-        // SAFETY: `find` writes only to `window`, during this call.
-        unsafe { EnumThreadWindows(GetCurrentThreadId(), Some(find), &raw mut window as LPARAM); }
-        (!window.is_null()).then_some(window)
-    }
 }
 /// The other systems give frames to a hidden window too.
 #[cfg(not(windows))]
@@ -460,6 +449,8 @@ mod frames { pub fn keep(_on: bool) {} }
 pub mod place {
     use super::frames::mine;
     use windows_sys::Win32::{Foundation::RECT, Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromRect}, UI::WindowsAndMessaging::*};
+
+    pub use super::frames::is;
 
     /// The screen that has most of `r`: all of it, and without the taskbar.
     fn screen(r: &RECT, or: u32) -> Option<(RECT, RECT)> {

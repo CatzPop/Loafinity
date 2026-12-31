@@ -20,6 +20,8 @@ use eframe::{EframeWinitApplication, UserEvent, egui_wgpu::{SurfaceErrorAction, 
 use loaf_window::{App, Engine, SCREEN, scene, shot::{self, Shot}};
 use serde::{Deserialize, Serialize};
 use std::{any::Any, cell::{Cell, RefCell}, env, panic::{AssertUnwindSafe, catch_unwind, resume_unwind}, path::{Path, PathBuf}, process::ExitCode, sync::{Arc, Mutex, PoisonError, atomic::{AtomicBool, Ordering}}, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
+#[cfg(windows)]
+use winit::raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
 use tracing_subscriber::{Layer, filter::LevelFilter, fmt::writer::{BoxMakeWriter, MakeWriterExt}, layer::SubscriberExt, util::SubscriberInitExt};
 use winit::{application::ApplicationHandler, event::{DeviceEvent, DeviceId, StartCause, WindowEvent}, event_loop::{ActiveEventLoop, EventLoop}, platform::run_on_demand::EventLoopExtRunOnDemand, window::WindowId};
 
@@ -208,6 +210,7 @@ fn one_window(events: &mut EventLoop<UserEvent>, goes: &Goes, folder: &Path, pip
         let place: Option<Place> = c.storage.and_then(|s| eframe::get_value(s, PLACE));
         #[cfg(windows)]
         {
+            if let Ok(RawWindowHandle::Win32(w)) = c.window_handle().map(|w| w.as_raw()) { loaf_window::place::is(w.hwnd.get()); }
             if let Some(at) = place.as_ref().and_then(|p| p.pixels) { loaf_window::place::put(at); }
             if again && quiet { loaf_window::place::below(); }
         }
