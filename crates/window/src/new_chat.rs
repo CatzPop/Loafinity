@@ -112,8 +112,8 @@ impl State {
         });
     }
 
-    /// Takes what came since the last frame.
-    fn hear(&mut self, ctx: &Context, here: &mut Here) {
+    /// Takes what came since the last frame. In the tray nothing is drawn, but this goes on.
+    pub(crate) fn hear(&mut self, ctx: &Context, here: &mut Here) {
         if !self.filled && let Some(s) = &here.known.settings {
             self.filled = true;
             // What isn't understood is as good as nothing: it's only what is chosen at first.

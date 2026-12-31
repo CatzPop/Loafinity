@@ -22,6 +22,8 @@ const NAME: &str = "Loafinity";
 const AT_LOGIN: &str = "--at-login";
 /// So long a quit without an engine to talk with is waited for.
 const QUITS_WITHIN: Duration = Duration::from_secs(10);
+/// So many seconds sounds wait for the settings, which may not come at all. After that a question is heard.
+const UNREAD: f64 = 2.0;
 
 /// What the user asked for outside the window: in the tray, or by starting the program again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -129,9 +131,14 @@ fn start_with_computer(name: &str, what: Start) -> Result<bool> {
     b.set_app_name(name).set_app_path(program.to_str().context("the folder of the program has a name that can't be written down")?).set_args(&[AT_LOGIN]);
     b.set_windows_enable_mode(auto_launch::WindowsEnableMode::CurrentUser).set_macos_launch_mode(auto_launch::MacOSLaunchMode::LaunchAgent).set_linux_launch_mode(auto_launch::LinuxLaunchMode::XdgAutostart);
     let auto = b.build()?;
-    match what { Start::Set(true) => auto.enable()?, Start::Set(false) => auto.disable()?, Start::Renew if auto.is_enabled()? => auto.enable()?, Start::Renew | Start::Look => {} }
-    Ok(auto.is_enabled()?)
+    let on = || -> Result<bool> { Ok(auto.is_enabled()? && !put_off(name)) };
+    match what { Start::Set(true) => auto.enable()?, Start::Set(false) => auto.disable()?, Start::Renew if on()? => auto.enable()?, Start::Renew | Start::Look => {} }
+    on()
 }
+
+/// Whether the user put it off in the settings of the desktop: on Linux those may leave its file there, with a line more. `auto-launch` looks only for the file.
+fn put_off(name: &str) -> bool { cfg!(target_os = "linux") && dirs::home_dir().and_then(|h| std::fs::read_to_string(h.join(".config/autostart").join(format!("{name}.desktop"))).ok()).is_some_and(|f| says_off(&f)) }
+fn says_off(file: &str) -> bool { file.lines().filter_map(|l| l.split_once('=')).any(|(k, v)| matches!((k.trim(), v.trim()), ("Hidden", "true") | ("X-GNOME-Autostart-enabled", "false"))) }
 
 /// Looks whether the program starts with the computer, or changes it first. Beside the window: it is a file or the registry.
 pub(crate) fn login(what: Start) {
@@ -180,6 +187,8 @@ pub struct State {
     tray: tray::Tray,
     /// What the sound goes by; `None`: nothing was known yet, and what is so at the start makes no sound.
     heard: Option<Heard>,
+    /// Since when the settings are not known.
+    unread: Option<f64>,
     ended: bool,
     /** For tests: as if there was one. */ no_icon: bool,
     /** Not in the tray yet, but it belongs there: started at login, or the window before this one was there. */ to_hide: bool,
@@ -210,12 +219,9 @@ impl State {
         // Without a taskbar, as just after the login, it doesn't take it.
         if !self.tray.show(here.known.list.your_turn.len()) { ctx.request_repaint_after(Duration::from_secs(2)); }
 
-        // While nobody knows whether the user wants sounds, they wait.
-        if let (Some(now), Some(on)) = (Heard::of(here.known), settings::sound(here.known)) {
-            let looks_at = here.open.filter(|_| ctx.input(|i| i.focused));
-            if let Some(sound) = self.heard.as_ref().and_then(|h| now.since(h, looks_at)) && on { chime(sound); }
-            self.heard = Some(now);
-        }
+        let looks_at = here.open.filter(|_| ctx.input(|i| i.focused));
+        let on = self.wants_sound(ctx, here.known);
+        if let Some(sound) = self.hear(here.known, on, looks_at) { chime(sound); }
 
         for w in std::mem::take(&mut *held(&o.wants)) {
             match w { Want::Open => self.open(ctx), Want::Quit { stop_chats } => here.go(Go::Quit { stop_chats }) }
@@ -227,7 +233,7 @@ impl State {
             else { o.leaving.store(true, Ordering::Relaxed); vanish(ctx); }
         } else if self.to_hide && !leaving {
             // Once: each time asks for another frame.
-            if there { self.hide(ctx); self.to_hide = false; } else if self.tray.none() || !can_hide() { self.to_hide = false; frames::unseen(false); }
+            if there { self.hide(ctx); self.to_hide = false; } else if self.tray.none() || !can_hide() { self.stay(); }
         }
     }
 
@@ -235,10 +241,31 @@ impl State {
 
     fn open(&mut self, ctx: &Context) {
         tracing::debug!("out of the tray");
-        (self.to_hide, self.hidden) = (false, false);
-        frames::keep(false);
-        frames::unseen(false);
+        self.stay();
         for c in [ViewportCommand::Visible(true), ViewportCommand::Minimized(false), ViewportCommand::Focus] { ctx.send_viewport_cmd(c); }
+    }
+
+    /// Not in the tray, and not on the way there.
+    fn stay(&mut self) { (self.to_hide, self.hidden) = (false, false); frames::keep(false); frames::unseen(false); }
+
+    /// `None`: nobody knows yet.
+    fn wants_sound(&mut self, ctx: &Context, known: &Known) -> Option<bool> {
+        let on = settings::sound(known);
+        if on.is_some() || !known.told { self.unread = None; return on; }
+        let time = ctx.input(|i| i.time);
+        let left = UNREAD - (time - *self.unread.get_or_insert(time));
+        if left > 0.0 { ctx.request_repaint_after(Duration::from_secs_f64(left)); return None; }
+        Some(true)
+    }
+
+    /// What sounds now. While `on` isn't known it waits, and comes after that.
+    fn hear(&mut self, known: &Known, on: Option<bool>, looks_at: Option<ChatId>) -> Option<Sound> {
+        let now = Heard::of(known)?;
+        let Some(old) = &self.heard else { self.heard = Some(now); return None };
+        let on = on?;
+        let sound = now.since(old, looks_at);
+        self.heard = Some(now);
+        sound.filter(|_| on)
     }
 
     fn quit(&mut self, ctx: &Context, here: &mut Here) {
@@ -614,6 +641,26 @@ mod tests {
         assert_eq!(next(&known, None), None, "a pause isn't the end");
         change(&mut known, 4, |c| c.state = ChatState::YourTurn);
         assert_eq!(next(&known, None), Some(Sound::YourTurn), "a question in a pause is one too");
+    }
+
+    #[test]
+    fn a_question_is_heard_also_when_the_settings_never_come() {
+        let mut known = scene::known(false);
+        known.settings = None;
+        let (mut s, ctx) = (State::default(), Context::default());
+        let mut at = |known: &Known, time| { let _ = ctx.run(egui::RawInput { time: Some(time), ..Default::default() }, |_| {}); let on = s.wants_sound(&ctx, known); s.hear(known, on, None) };
+        assert_eq!(at(&known, 1.0), None, "what was so already");
+        change(&mut known, 3, |c| c.state = ChatState::YourTurn);
+        assert_eq!(at(&known, 2.0), None, "they may still come");
+        assert_eq!(at(&known, 3.1), Some(Sound::YourTurn));
+        assert_eq!(at(&known, 3.2), None, "once");
+    }
+
+    #[test]
+    fn what_the_user_put_off_in_the_settings_of_the_desktop_stays_off() {
+        let file = "[Desktop Entry]\nName=Loafinity\nExec=/opt/loaf-window --at-login\nTerminal=false";
+        assert!(!says_off(file) && !says_off(&format!("{file}\nHidden=false\nX-GNOME-Autostart-enabled=true\n")));
+        assert!(says_off(&format!("{file}\nHidden=true\n")) && says_off(&format!("{file}\nX-GNOME-Autostart-enabled = false")));
     }
 
     #[test]

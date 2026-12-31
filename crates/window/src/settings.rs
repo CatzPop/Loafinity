@@ -63,6 +63,8 @@ impl Form {
         if let Some(page) = &p.page { about.push(format!("Read about it: {}", one_line(page, 200))); }
         Self { id: Some(p.id.clone()), about, name: one_line(&p.name, 80), command: command_line(&s.program.to_string_lossy(), &s.args), talk: at(s.talk), env: s.env.0.iter().map(|(n, v)| format!("{n}={v}\n")).collect(), ..Self::new() }.begun_with()
     }
+    /// The agent it changes was removed meanwhile, on another screen.
+    fn lost(&self, agents: &[AgentLine]) -> bool { self.old.as_ref().is_some_and(|o| agents.iter().all(|a| a.id != o.id)) }
     fn typed(&self) -> [String; 3] { [self.name.clone(), self.command.clone(), self.env.clone()] }
     fn begun_with(mut self) -> Self { self.was = self.typed(); self }
     fn setup(&self, agents: &[AgentLine]) -> Result<AgentSetup, String> {
@@ -229,7 +231,8 @@ impl State {
             }
             ui.add_space(12.0);
         }
-        if self.form.as_ref().is_some_and(|f| f.old.is_none()) { rule(ui); self.form(ui, here); return; }
+        // One that lost its agent has no line to stand under. What was typed stays.
+        if self.form.as_ref().is_some_and(|f| f.old.is_none() || f.lost(&here.known.agents)) { rule(ui); self.form(ui, here); return; }
         let add = line(ui, "add", |ui| { ui.label(side("Any agent that speaks ACP can be added with its name and start command.")); }, |ui| {
             // From the right.
             let own = button(ui, Kind::Small, "Add agent").clicked();
@@ -274,6 +277,8 @@ impl State {
         ui.scope(|ui| {
             ui.spacing_mut().item_spacing.y = 10.0;
             for a in &f.about { ui.label(side(a)); }
+            let lost = f.lost(&here.known.agents);
+            if lost { ui.label(side("This agent was removed meanwhile. When you save it, it is added again.")); }
             let saving = f.saving.is_some();
             ui.add_enabled_ui(!saving, |ui| {
                 let name = Input { id: Id::new("agent name"), hint: "Name", lines: 0, enter_ends: true }.show(ui, &mut f.name);
@@ -287,7 +292,7 @@ impl State {
                 if saving { ui.label(side("Starting it once to ask what it can do. A download can take a few minutes.")); }
                 else if button(ui, Kind::Main, "Save").clicked() {
                     match f.setup(&here.known.agents) {
-                        Ok(agent) => { f.wrong = None; f.saving = Some(here.ask(Command::AddAgent { agent, change: f.old.is_some() })); }
+                        Ok(agent) => { f.wrong = None; f.saving = Some(here.ask(Command::AddAgent { agent, change: f.old.is_some() && !lost })); }
                         Err(why) => f.wrong = Some(why),
                     }
                 }
@@ -539,6 +544,25 @@ mod tests {
         assert_eq!(h.state().state.form.as_ref().unwrap().name, "Claude");
         refuses(&mut h, id);
         assert!(says(&h, "Grok 2: No luck."));
+    }
+
+    #[test]
+    fn a_form_whose_agent_is_removed_elsewhere_is_still_there() {
+        let mut h = page();
+        change(&mut h, 1);
+        write(&mut h, "agent name", "Grok 2");
+        Arc::make_mut(&mut h.state_mut().known.agents).retain(|a| a.id.0 != "grok");
+        h.run_steps(3);
+        assert!(says(&h, "removed meanwhile"));
+        change(&mut h, 0);
+        assert!(says(&h, "Save this first, or cancel it."));
+        click(&mut h, "Save");
+        assert!(matches!(told(&h).last(), Some(Command::AddAgent { agent, change: false }) if agent.id.0 == "grok" && agent.name == "Grok 2"), "{:?}", told(&h));
+        let id = saving(&h);
+        refuses(&mut h, id);
+        click(&mut h, "Cancel");
+        change(&mut h, 0);
+        assert_eq!(h.state().state.form.as_ref().unwrap().name, "Claude");
     }
 
     #[test]
