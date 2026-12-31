@@ -11,6 +11,11 @@ fn program(file: &Path, more: &[&str]) -> Output {
 
 const BACK: Rgba<u8> = Rgba([0x0d, 0x0d, 0x0d, 0xff]);
 
+/// Something to draw.
+fn frame(ctx: &egui::Context) {
+    egui::CentralPanel::default().frame(egui::Frame::new().fill(loaf_look::BACK).inner_margin(24.0)).show(ctx, |ui| ui.label(egui::RichText::new("Loafinity").color(loaf_look::TEXT).size(22.0)));
+}
+
 fn bright(picture: &RgbaImage) -> usize { picture.pixels().filter(|p| p.0[0] > 0xc0).count() }
 
 #[test]
@@ -69,7 +74,7 @@ fn colours_places_and_time_are_as_drawn() {
 
 #[test]
 fn the_same_twice() {
-    let picture = || shot::take(&Shot { width: 200, height: 100, ..Shot::default() }, &egui::Context::default(), loaf_window::frame).unwrap();
+    let picture = || shot::take(&Shot { width: 200, height: 100, ..Shot::default() }, &egui::Context::default(), frame).unwrap();
     assert!(picture() == picture());
 }
 
@@ -99,7 +104,7 @@ fn zoomed_it_still_fills_the_picture() {
 fn many_at_once() {
     std::thread::scope(|s| for n in 1..=8 {
         s.spawn(move || for _ in 0..4 {
-            let picture = shot::take(&Shot { width: 50 * n, height: 40, ..Shot::default() }, &egui::Context::default(), loaf_window::frame).unwrap();
+            let picture = shot::take(&Shot { width: 50 * n, height: 40, ..Shot::default() }, &egui::Context::default(), frame).unwrap();
             assert_eq!((picture.dimensions(), picture.get_pixel(0, 0)), ((50 * n, 40), &BACK));
         });
     });
@@ -108,7 +113,7 @@ fn many_at_once() {
 #[test]
 fn after_a_panic_and_inside_another() {
     let small = Shot { width: 30, height: 30, ..Shot::default() };
-    let one = || shot::take(&small, &egui::Context::default(), loaf_window::frame).unwrap();
+    let one = || shot::take(&small, &egui::Context::default(), frame).unwrap();
     assert!(std::panic::catch_unwind(|| shot::take(&small, &egui::Context::default(), |_| panic!("made up"))).is_err());
     shot::take(&small, &egui::Context::default(), |_| assert_eq!(one().dimensions(), (30, 30))).unwrap();
 }

@@ -1,7 +1,7 @@
 //! All that is known at one moment. A new one is made at each change and shares what stayed the same, so taking and keeping one costs nothing.
 
 use crate::{GitLine, OpenChat};
-use loaf_core::{Millis, command::*, event::Limit, ids::*, status::ChatState};
+use loaf_core::{Millis, command::*, event::{Event, Limit, Live}, ids::*, status::ChatState};
 use serde_json::Value;
 use std::{cmp::Reverse, collections::BTreeMap, path::PathBuf, sync::Arc, time::Instant};
 
@@ -83,6 +83,19 @@ pub enum How {
 }
 
 impl Known {
+    /// Without an engine, for pictures and tests: the list follows from `picture`, and each open chat from its events and what is being written in it.
+    pub fn made_up(picture: Picture, open: impl IntoIterator<Item = (ChatId, Vec<Event>, Vec<Live>)>) -> Self {
+        let chats = picture.chats.into_iter().map(|c| (c.id, Arc::new(c))).collect();
+        let projects = picture.projects.into_iter().map(|p| (p.id, Arc::new(p))).collect();
+        let open = open.into_iter().map(|(chat, events, writing)| {
+            let mut o = OpenChat::default();
+            o.begin(events, false);
+            for w in writing { o.write(w); }
+            (chat, Arc::new(o))
+        }).collect();
+        Self { link: Link::On { engine: "made up".into() }, told: true, list: Arc::new(List::of(&chats, &projects)), chats: Arc::new(chats), projects: Arc::new(projects), agents: Arc::new(picture.agents), open, settings: Some(Arc::default()), ..Self::default() }
+    }
+
     /// Messages for this chat that aren't among its events: on their way, or refused.
     pub fn sending(&self, chat: ChatId) -> impl Iterator<Item = (CommandId, &Asked)> {
         self.asked.iter().filter(move |(_, a)| !a.landed && !matches!(a.how, How::Done(_)) && matches!(&a.command, Command::Send { chat: c, .. } if *c == chat)).map(|(id, a)| (*id, &**a))
