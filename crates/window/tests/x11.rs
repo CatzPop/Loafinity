@@ -167,13 +167,18 @@ fn a_window_that_filled_the_screen_does_so_again_out_of_the_tray() {
         window = p.called(&w, &env);
         until("it fills the screen again", || p.is(&window, state).then_some(()));
     }
+    // The second time the program did it itself.
+    p.click_cross(&window);
+    p.hidden();
+    window = p.called(&w, &env);
+    until("it fills the screen each time", || p.is(&window, FULL).then_some(()));
     p.click_cross(&window);
     p.hidden();
     drop(p);
 
     // At login too, after one that was ended in the tray.
     let mut p = s.start(&w, &env, &["--at-login"]);
-    until("it is in the tray", || (p.log().matches("to the tray").count() == 4).then_some(()));
+    until("it is in the tray", || (p.log().matches("to the tray").count() == 6).then_some(()));
     p.hidden();
     let window = p.called(&w, &env);
     until("it fills the screen after a login", || p.is(&window, FULL).then_some(()));

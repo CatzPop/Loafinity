@@ -237,7 +237,11 @@ impl State {
         }
     }
 
-    fn hide(&mut self, ctx: &Context) { tracing::debug!("to the tray"); self.hidden = true; frames::keep(true); ctx.send_viewport_cmd(ViewportCommand::Visible(false)); }
+    fn hide(&mut self, ctx: &Context) { tracing::debug!("to the tray"); self.hidden = true; frames::keep(true);
+        // `winit` believes that it stays so while it is hidden, and wouldn't do it again.
+        if cfg!(target_os = "linux") { ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false)); }
+        ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+    }
 
     fn open(&mut self, ctx: &Context) {
         tracing::debug!("out of the tray");
@@ -291,6 +295,19 @@ impl State {
 /// For a window that closes: gone at once, as what still has to end can take a while on a busy PC. Not on Wayland, which hides none. How it stood is
 /// taken before this (`Window::stands` in `main.rs`).
 pub fn vanish(ctx: &Context) { ctx.send_viewport_cmd(ViewportCommand::Visible(false)); }
+
+/// Whether this window of X11 fills the screen without a title, also when the desktop did that. `None`: X11 doesn't say.
+#[cfg(target_os = "linux")]
+pub fn full_screen(window: u32) -> Option<bool> {
+    use x11rb::{connection::Connection as _, protocol::xproto::{AtomEnum, ConnectionExt as _}, rust_connection::RustConnection};
+    static X11: OnceLock<Option<RustConnection>> = OnceLock::new();
+    let x = X11.get_or_init(|| x11rb::connect(None).ok().map(|c| c.0)).as_ref()?;
+    let atom = |name: &[u8]| Some(x.intern_atom(false, name).ok()?.reply().ok()?.atom);
+    let (state, full) = (atom(b"_NET_WM_STATE")?, atom(b"_NET_WM_STATE_FULLSCREEN")?);
+    x.flush().ok()?;
+    let all = x.get_property(false, window, state, AtomEnum::ATOM, 0, 64).ok()?.reply().ok()?;
+    Some(all.value32().is_some_and(|mut a| a.any(|a| a == full)))
+}
 
 /// Wayland lets no program hide its window.
 fn can_hide() -> bool { !cfg!(target_os = "linux") || std::env::var_os("WAYLAND_DISPLAY").is_none_or(|w| w.is_empty()) }

@@ -24,6 +24,8 @@ pub use here::{Engine, Go, Here, Page, Tab, mark, word};
 pub use system::{begin, drawn_by, give_up, leaves, vanish, wake};
 #[cfg(windows)]
 pub use system::place;
+#[cfg(target_os = "linux")]
+pub use system::full_screen;
 
 // For the screens to come. Without this cargo calls them unused; a line goes when its library is used, or turns out not to be needed.
 use pulldown_cmark as _;

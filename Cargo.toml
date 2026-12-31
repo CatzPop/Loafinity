@@ -58,6 +58,8 @@ tray-icon = { version = "0.24", default-features = false }
 # The version `wgpu` has.
 windows = { version = "0.58", default-features = false }
 winit = "0.30"
+# The version `winit` has.
+x11rb = { version = "0.13", default-features = false }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

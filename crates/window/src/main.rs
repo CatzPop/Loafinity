@@ -218,7 +218,7 @@ fn one_window(events: &mut EventLoop<UserEvent>, goes: &Goes, folder: &Path, pip
         let _ = again;
         goes.came.set(true);
         let full = place.as_ref().is_some_and(|p| p.fullscreen);
-        Ok(Box::new(Window { goes, lost, focused: false, ctx, from: goes.time.get(), asked: !quiet, to_fill: (quiet || cfg!(windows)) && place.as_ref().is_some_and(|p| p.maximized), place, seen: None, moved: false, gone: false, to_full: quiet && full, hid: None }) as _)
+        Ok(Box::new(Window { goes, lost, focused: false, ctx, from: goes.time.get(), asked: !quiet, to_fill: (quiet || cfg!(windows)) && place.as_ref().is_some_and(|p| p.maximized), place, seen: None, moved: false, gone: false, to_full: quiet && full, hid: None, x11: x11(c) }) as _)
     })), events);
     TROUBLE.lock().unwrap_or_else(PoisonError::into_inner).take();
     let mut window = Guarded { window: Some(window), broke: None };
@@ -318,18 +318,32 @@ impl Place {
 /// `place`: as it was kept last. `seen`: where the window stood in the last frame, and `moved`: that isn't kept yet. `to_fill`: it filled the
 /// screen, and does so again when the user opens it. `from`: its clock begins here. `asked`: the user started it.
 /// On Windows it always fills the screen only now: one that is made so doesn't always keep the place to go back to.
-struct Window<'a> { goes: &'a Goes, lost: Arc<AtomicBool>, from: f64, asked: bool, focused: bool, ctx: egui::Context, place: Option<Place>, seen: Option<Seen>, moved: bool, to_fill: bool, /** The same for one without its title bar, on Mac and Linux. */ to_full: bool, /** The card is lost, and it closes itself. */ gone: bool, /** On Linux: how it stood just before it was hidden. */ hid: Option<Place> }
+struct Window<'a> { goes: &'a Goes, lost: Arc<AtomicBool>, from: f64, asked: bool, focused: bool, ctx: egui::Context, place: Option<Place>, seen: Option<Seen>, moved: bool, to_fill: bool, /** The same for one without its title bar, on Mac and Linux. */ to_full: bool, /** The card is lost, and it closes itself. */ gone: bool, /** On Linux: how it stood just before it was hidden. */ hid: Option<Place>, /** Its number there. */ x11: Option<u32> }
 /// On Wayland no window knows where it is.
 type Seen = (Option<egui::Rect>, egui::Vec2, Option<bool>);
 
 /// So long after it was moved the place is kept.
 const SETTLES: Duration = Duration::from_secs(2);
 
+#[cfg(target_os = "linux")]
+fn x11(c: &eframe::CreationContext<'_>) -> Option<u32> {
+    use winit::raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
+    match c.window_handle().ok()?.as_raw() { RawWindowHandle::Xlib(w) => u32::try_from(w.window).ok(), RawWindowHandle::Xcb(w) => Some(w.window.get()), _ => None }
+}
+#[cfg(not(target_os = "linux"))]
+fn x11(_: &eframe::CreationContext<'_>) -> Option<u32> { None }
+
 impl Window<'_> {
+    /// `known`: what `winit` says.
+    fn full(&self, known: bool) -> bool {
+        #[cfg(target_os = "linux")]
+        if let Some(full) = self.x11.and_then(loaf_window::full_screen) { return full; }
+        known
+    }
     /// Taken before it is hidden: on Linux one that is hidden no longer knows that it filled the screen, nor always where it stood.
     fn stands(&self, ctx: &egui::Context) -> Option<Place> {
         if !cfg!(target_os = "linux") { return None; }
-        Some(Place::seen(ctx).map_or_else(|| self.place.clone().unwrap_or_default(), |p| p.keep(self.place.as_ref(), ctx.zoom_factor())))
+        Some(Place::seen(ctx).map_or_else(|| self.place.clone().unwrap_or_default(), |p| Place { fullscreen: self.full(p.fullscreen), ..p }.keep(self.place.as_ref(), ctx.zoom_factor())))
     }
     fn show(&mut self, ctx: &egui::Context) {
         ctx.input(|i| { self.goes.focused.set(i.focused); self.goes.time.set(i.time); });
@@ -343,13 +357,13 @@ impl Window<'_> {
         if seen.is_some() && std::mem::replace(&mut self.seen, seen) != seen { self.moved = true; }
         // Each time: a frame in between forgets the wish of the one before.
         if self.moved { ctx.request_repaint_after(SETTLES + Duration::from_millis(100)); }
-        let stood = self.stands(ctx);
         let mut app = self.goes.app.borrow_mut();
         let Some(app) = &mut *app else { return };
         let Engine::Real(view) = &app.engine else { return };
         let known = view.known();
         app.frame(ctx, &known, SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64));
-        if app.hidden() || loaf_window::leaves() { self.hid = self.hid.take().or(stood); }
+        // What was asked of the window in this frame happens only after it.
+        if app.hidden() || loaf_window::leaves() { self.hid = self.hid.take().or_else(|| self.stands(ctx)); }
         else if let Some(p) = self.hid.take() { (self.to_fill, self.to_full) = (self.to_fill || p.maximized, self.to_full || p.fullscreen); ctx.request_repaint(); }
     }
 }
@@ -379,7 +393,7 @@ impl eframe::App for Window<'_> {
         // Also when the card is lost: eframe wrote its own over what was kept.
         self.moved = false;
         let Some(now) = eframe::get_value::<Place>(storage, PLACE) else { return };
-        let mut place = self.hid.clone().unwrap_or_else(|| now.keep(self.place.as_ref(), self.ctx.zoom_factor()));
+        let mut place = self.hid.clone().unwrap_or_else(|| Place { fullscreen: self.full(now.fullscreen), ..now }.keep(self.place.as_ref(), self.ctx.zoom_factor()));
         place.maximized |= self.to_fill;
         place.fullscreen |= self.to_full;
         #[cfg(windows)]

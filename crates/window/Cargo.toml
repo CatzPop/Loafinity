@@ -61,6 +61,8 @@ tray-icon.workspace = true
 # A tray over D-Bus, without GTK.
 [target.'cfg(target_os = "linux")'.dependencies]
 ksni.workspace = true
+# Whether the window fills the screen: `winit` knows that only when it did so itself.
+x11rb.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 # Only to take the card from the window in a test.
