@@ -92,7 +92,11 @@ pub fn choice(ui: &mut Ui, id: impl std::hash::Hash, options: &[&str], chosen: &
     if touch.focus { focus_ring(ui, rect, 2); }
 
     let picked = Popup::menu(&r).gap(4.0).frame(list_frame()).show(|ui| choices(ui, options, *chosen)).and_then(|l| l.inner);
-    if let Some(n) = picked && n != *chosen { *chosen = n; r.mark_changed(); }
+    if let Some(n) = picked {
+        // A click closes it by itself, a key doesn't.
+        Popup::close_id(ui.ctx(), Popup::default_response_id(&r));
+        if n != *chosen { *chosen = n; r.mark_changed(); }
+    }
     r
 }
 
@@ -106,8 +110,9 @@ fn choices(ui: &mut Ui, options: &[&str], chosen: usize) -> Option<usize> {
     // Room for the tick on the right.
     let width = words.iter().map(|w| w.size().x).fold(60.0, f32::max) + 8.0 + 34.0;
     let mut picked = None;
-    ui.spacing_mut().item_spacing.y = 0.0;
-    for (n, words) in words.into_iter().enumerate() {
+    // A long list scrolls: it opens above or below its choice, where at least about half of the window is free.
+    let high = ui.ctx().content_rect().height() * 0.45;
+    egui::ScrollArea::vertical().max_height(high).min_scrolled_height(high).show(ui, |ui| for (n, words) in words.into_iter().enumerate() {
         let (rect, r) = ui.allocate_exact_size(vec2(width, 27.0), Sense::click());
         r.widget_info(|| WidgetInfo::selected(WidgetType::SelectableLabel, true, n == chosen, options[n]));
         let touch = touch(ui, &r);
@@ -117,8 +122,9 @@ fn choices(ui: &mut Ui, options: &[&str], chosen: usize) -> Option<usize> {
             let at = pos2(rect.right() - 14.0, rect.center().y);
             ui.painter().line(vec![at + vec2(-4.0, 0.0), at + vec2(-1.5, 3.0), at + vec2(4.0, -3.5)], Stroke::new(1.5_f32, SIDE));
         }
+        if touch.focus && r.gained_focus() { r.scroll_to_me(None); }
         if r.clicked() { picked = Some(n); }
-    }
+    });
     picked
 }
 

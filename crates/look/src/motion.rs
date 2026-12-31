@@ -3,7 +3,7 @@
 //! The time is always egui's own (`ctx.input(|i| i.time)`), so a picture of any moment can be made. Whatever moves asks for its next frame itself; when nothing
 //! moves, nothing asks.
 
-use egui::{Context, Id, Rect, Response, Ui, emath::TSTransform, vec2};
+use egui::{Context, Id, Rect, Response, Ui, UiBuilder, emath::TSTransform, vec2};
 use std::time::Duration;
 
 /// Seconds a button takes to change under the mouse.
@@ -95,14 +95,21 @@ pub(crate) fn ease_in_out(x: f32) -> f32 { bezier([0.42, 0.0, 0.58, 1.0], x) }
 /// Quick at first, then coming to rest.
 pub(crate) fn arrive(x: f32) -> f32 { bezier([0.2, 0.8, 0.3, 1.0], x) }
 
+/// Draws `add` this far below its place; what comes next stays where it is. Also at rest it goes this way: the parts in it are known by the same ids then,
+/// and a click isn't lost when it falls on the end of a movement.
+fn moved<R>(ui: &mut Ui, down: f32, there: f32, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let place = ui.available_rect_before_wrap().translate(vec2(0.0, down));
+    let mut inner = ui.new_child(UiBuilder::new().max_rect(place));
+    if there < 1.0 { inner.multiply_opacity(there); }
+    let r = add(&mut inner);
+    ui.advance_cursor_after_rect(inner.min_rect().translate(vec2(0.0, -down)));
+    r
+}
+
 /// Something new that slides in and fades in, such as a message that came at `since`.
 pub fn slide_in<R>(ui: &mut Ui, since: f64, add: impl FnOnce(&mut Ui) -> R) -> R {
     let there = arrive(progress(ui, since, SLIDE));
-    if there >= 1.0 { return add(ui); }
-    ui.with_visual_transform(TSTransform::from_translation(vec2(0.0, 12.0 * (1.0 - there))), |ui| {
-        ui.multiply_opacity(there);
-        add(ui)
-    }).inner
+    moved(ui, 12.0 * (1.0 - there), there, add)
 }
 
 #[derive(Clone, Copy)]
@@ -120,9 +127,8 @@ pub fn glide<R>(ui: &mut Ui, id: Id, y: f32, add: impl FnOnce(&mut Ui) -> R) -> 
     place.frame = frame;
     ui.data_mut(|d| d.insert_temp(id, place));
     let away = shown(&place) - y;
-    if away.abs() < 0.1 { return add(ui); }
-    ui.ctx().request_repaint();
-    ui.with_visual_transform(TSTransform::from_translation(vec2(0.0, away)), add).inner
+    if away != 0.0 { ui.ctx().request_repaint(); }
+    moved(ui, away, 1.0, add)
 }
 
 /// What the mouse or the keyboard does with a part.

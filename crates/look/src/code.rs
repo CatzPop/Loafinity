@@ -20,7 +20,11 @@ pub fn code<'a>(ui: &mut Ui, lines: impl IntoIterator<Item = (Change, &'a str)>)
     let (all, _) = ui.allocate_exact_size(vec2(width, CODE_LINE * lines.len() as f32), Sense::hover());
     for (n, (change, line)) in lines.into_iter().enumerate() {
         let rect = Rect::from_min_size(all.min + vec2(0.0, CODE_LINE * n as f32), vec2(width, CODE_LINE));
-        if !ui.is_rect_visible(rect) { continue; }
+        if !ui.is_rect_visible(rect) {
+            // Each line keeps its id while scrolling, so what is selected stays selected.
+            ui.skip_ahead_auto_ids(1);
+            continue;
+        }
         let back = match change { Change::Same => Color32::TRANSPARENT, Change::Added => ADDED, Change::Removed => REMOVED };
         ui.painter().rect_filled(rect, 0.0, back);
         set(ui, rect.min + vec2(SIDES, (CODE_LINE - line.size().y) / 2.0), line);
