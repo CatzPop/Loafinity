@@ -1,51 +1,79 @@
 //! The git line of a project: how many files changed, and how many commits are to push and to pull.
 //!
 //! - Git runs only in the folder of a project the user trusts, because a repository can name programs that git runs. That is the one question of
-//!   `docs/design.md`; there is no second one for git.
-//! - It has a thread of its own, one git at a time. It looks when a chat of the project changed, and when a file of the repository itself did, as after
-//!   a commit or a push in a terminal. A file the user edits while no chat does anything is seen with the next of these.
+//!   `docs/design.md`; there is no second one for git. A repository that begins above the project counts only when a trusted project holds it all.
+//! - It looks when a chat of the project changed, and when a file of the repository itself did, as after a commit or a push in a terminal. A file the
+//!   user edits while no chat does anything is seen with the next of these.
 //! - It never fetches and never writes: "to pull" is what the last fetch knew.
+//! - One thread decides and never touches a disk. Each look has a thread of its own, so a disk that hangs holds up only its own project.
 //! - No git, no repository, a failure or a slow disk: no line. Why is only in the log.
 
 use crate::Known;
-use loaf_core::{Millis, ids::ProjectId};
-use std::{collections::BTreeMap, ffi::OsString, io::{self, BufRead, BufReader}, path::{Path, PathBuf}, process::{Child, Command, Stdio}, sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel}, time::{Duration, Instant, SystemTime}};
+use loaf_core::ids::ProjectId;
+use std::{collections::BTreeMap, ffi::OsString, hash::{DefaultHasher, Hash, Hasher}, io::{self, BufRead, BufReader}, mem::discriminant, path::{Path, PathBuf}, process::{Child, Command, Stdio}, sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel}, time::{Duration, Instant, SystemTime}};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct GitLine { pub changed: u32, pub to_push: u32, pub to_pull: u32 }
+pub struct GitLine {
+    pub changed: u32,
+    /// For a branch that follows none of a server: its commits that are on no branch of a server, if there is any.
+    pub to_push: u32,
+    pub to_pull: u32,
+}
 
 /// Tells the view of a line; `None` takes it away.
 pub(crate) type Tell = Box<dyn Fn(ProjectId, Option<GitLine>) + Send>;
 
-/// The projects git may run in. The number only says that something happened in one of their chats.
-type Wanted = BTreeMap<ProjectId, (PathBuf, Millis)>;
+/// A project git may run in.
+#[derive(Clone, PartialEq)]
+struct Want {
+    folder: PathBuf,
+    /// The repository may begin so many folders above it.
+    up: usize,
+    /// Another number when something happened in one of its chats.
+    chats: u64,
+}
+type Wanted = BTreeMap<ProjectId, Want>;
 
-pub(crate) struct Git { wanted: Wanted, to: Sender<Wanted> }
+enum Event { Want(Wanted), Found { id: ProjectId, nr: u64, found: Found }, End }
+enum Found { Same, Looked { line: io::Result<GitLine>, marks: Marks } }
+
+pub(crate) struct Git { wanted: Wanted, to: Sender<Event> }
 
 impl Git {
     pub fn new(tell: Tell) -> Self { Self::with(tell, Pace::default()) }
     fn with(tell: Tell, pace: Pace) -> Self {
         let (to, from) = channel();
-        // Without a thread there are no lines, and all else works. It ends when this is dropped.
-        if let Err(e) = std::thread::Builder::new().name("git".into()).spawn(move || Looker { tell, pace, all: BTreeMap::new() }.run(&from)) { tracing::warn!("no thread for git: {e}"); }
+        let l = Looker { tell, pace, all: BTreeMap::new(), nr: 0, to: to.clone() };
+        // Without a thread there are no lines, and all else works.
+        if let Err(e) = std::thread::Builder::new().name("git".into()).spawn(move || l.run(&from)) { tracing::warn!("no thread for git: {e}"); }
         Self { wanted: Wanted::new(), to }
     }
     /// Called on the view's thread each time a chat, a project or a setting of the screen changed. It must not wait: git gets a thread of its own.
     pub fn look(&mut self, known: &Known) {
         let wanted = wanted(known);
-        if wanted != self.wanted { self.wanted = wanted.clone(); self.to.send(wanted).ok(); }
+        if wanted != self.wanted { self.wanted = wanted.clone(); self.to.send(Event::Want(wanted)).ok(); }
     }
+}
+impl Drop for Git { fn drop(&mut self) { self.to.send(Event::End).ok(); } }
+
+/// Only from what is known: this runs on the view's thread and may not ask a disk.
+fn wanted(known: &Known) -> Wanted {
+    let trusted: Vec<_> = known.projects.values().filter(|p| p.trusted && p.folder.is_absolute()).map(|p| (p, key(&p.folder))).collect();
+    let mut chats: BTreeMap<ProjectId, DefaultHasher> = BTreeMap::new();
+    for c in known.chats.values() {
+        // It may work in the folder of another project too.
+        let more = c.folders.iter().map(|f| key(f)).flat_map(|f| trusted.iter().filter(move |t| t.1 == f).map(|t| t.0.id));
+        // Not the time alone: that stands still for a while after the clock was set back.
+        for p in std::iter::once(c.project).chain(more) { (c.id, c.changed, discriminant(&c.state)).hash(chats.entry(p).or_default()); }
+    }
+    trusted.iter().filter(|(p, _)| !p.removed).map(|(p, k)| {
+        let up = trusted.iter().filter_map(|(_, above)| k.strip_prefix(above).ok()).map(|rest| rest.components().count()).max().unwrap_or(0);
+        (p.id, Want { folder: p.folder.clone(), up, chats: chats.get(&p.id).map_or(0, |h| h.finish()) })
+    }).collect()
 }
 
-fn wanted(known: &Known) -> Wanted {
-    let mut all: Wanted = known.projects.values().filter(|p| p.trusted && !p.removed && p.folder.is_absolute()).map(|p| (p.id, (p.folder.clone(), 0))).collect();
-    for c in known.chats.values() {
-        if let Some(w) = all.get_mut(&c.project) { w.1 = w.1.max(c.changed); }
-        // It may work in the folder of another project too.
-        for f in &c.folders { for w in all.values_mut().filter(|w| w.0 == *f) { w.1 = w.1.max(c.changed); } }
-    }
-    all
-}
+/// Two spellings of one folder give the same one, as in the store. On a Mac only the disk could tell, so there a second spelling may be missed.
+fn key(folder: &Path) -> PathBuf { if cfg!(windows) { folder.to_string_lossy().replace('/', "\\").to_lowercase().into() } else { folder.into() } }
 
 #[derive(Clone, Copy)]
 struct Pace {
@@ -53,83 +81,142 @@ struct Pace {
     most: Duration,
     /// Between two looks at a project at least so long, and ten times as long as the last one took.
     rest: Duration,
-    /// So often the files of the repositories are asked for their time.
+    /// So often the files of a repository are asked for their time.
     files: Duration,
+    /// After a failure that may pass by itself, and twice as long after each next one.
+    again: Duration,
 }
-impl Default for Pace { fn default() -> Self { Self { most: Duration::from_secs(20), rest: Duration::from_secs(3), files: Duration::from_secs(5) } } }
+impl Default for Pace { fn default() -> Self { Self { most: Duration::from_secs(20), rest: Duration::from_secs(3), files: Duration::from_secs(5), again: Duration::from_secs(30) } } }
+/// The longest time between two tries.
+const HOUR: Duration = Duration::from_secs(3600);
+/// So many looks at once. One that hangs doesn't count.
+const AT_ONCE: usize = 4;
 
 /// Files of the repository that change with a commit, a push, a fetch or another branch, and what was seen of each.
 type Marks = Vec<(PathBuf, Option<(SystemTime, u64)>)>;
 
-struct Project { folder: PathBuf, touched: Millis, due: bool, not_before: Instant, marks: Marks, told: Option<GitLine> }
+struct Project { want: Want, due: bool, not_before: Instant, files_at: Instant, again: Option<Instant>, fails: u32, marks: Marks, told: Option<GitLine>, busy: Option<Busy> }
+struct Busy { nr: u64, since: Instant, hangs: bool }
 
-struct Looker { tell: Tell, pace: Pace, all: BTreeMap<ProjectId, Project> }
+impl Project {
+    /// When it is looked at next, if nothing happens before.
+    fn next(&self) -> Option<Instant> {
+        if self.busy.is_some() { None } else if self.due { Some(self.not_before) } else { self.again.into_iter().chain((!self.marks.is_empty()).then_some(self.files_at)).min() }
+    }
+}
+
+struct Looker { tell: Tell, pace: Pace, all: BTreeMap<ProjectId, Project>, nr: u64, to: Sender<Event> }
 
 impl Looker {
-    fn run(mut self, from: &Receiver<Wanted>) {
-        let mut files_at = Instant::now();
+    fn run(mut self, from: &Receiver<Event>) {
         loop {
-            // The next look, or the next time the files are asked. With neither there is nothing to wake up for.
-            let look = self.all.values().filter(|p| p.due).map(|p| p.not_before).min();
-            let files = self.all.values().any(|p| !p.due && !p.marks.is_empty()).then_some(files_at);
-            let got = match look.into_iter().chain(files).min() {
-                Some(at) => from.recv_timeout(at.saturating_duration_since(Instant::now())),
-                None => from.recv().map_err(|_| RecvTimeoutError::Disconnected),
-            };
+            // With nothing to look at it doesn't wake up.
+            let got = match self.go() { Some(at) => from.recv_timeout(at.saturating_duration_since(Instant::now())), None => from.recv().map_err(|_| RecvTimeoutError::Disconnected) };
             match got {
-                Ok(w) => { self.want(from.try_iter().last().unwrap_or(w)); continue; }
-                Err(RecvTimeoutError::Disconnected) => return,
+                Ok(Event::Want(w)) => self.want(w),
+                Ok(Event::Found { id, nr, found }) => self.found(id, nr, found),
+                Ok(Event::End) | Err(RecvTimeoutError::Disconnected) => return,
                 Err(RecvTimeoutError::Timeout) => {}
             }
-            let now = Instant::now();
-            if files_at <= now {
-                for p in self.all.values_mut().filter(|p| !p.due) { p.due = p.marks.iter().any(|(f, seen)| mark(f) != *seen); }
-                files_at = Instant::now() + self.pace.files;
-            }
-            // One, and then again what is wanted: it may have changed meanwhile.
-            let next = self.all.iter().filter(|(_, p)| p.due && p.not_before <= now).min_by_key(|(_, p)| p.not_before).map(|(id, _)| *id);
-            if let Some(id) = next { self.look(id); }
         }
+    }
+
+    /// Starts what is due, and says when to come back.
+    fn go(&mut self) -> Option<Instant> {
+        let (now, most) = (Instant::now(), self.pace.most + self.pace.most / 4);
+        for (id, p) in &mut self.all {
+            // Git is given up in time by itself, so the disk hangs.
+            if let Some(b) = p.busy.as_mut().filter(|b| !b.hangs && b.since + most <= now) { b.hangs = true; if p.told.take().is_some() { (self.tell)(*id, None); } }
+        }
+        let mut room = AT_ONCE.saturating_sub(self.all.values().filter(|p| p.busy.as_ref().is_some_and(|b| !b.hangs)).count());
+        let mut next: Vec<_> = self.all.iter().filter_map(|(id, p)| Some((p.next()?, *id))).collect();
+        next.sort();
+        let mut later = None;
+        for (at, id) in next {
+            // Without room it goes on when one is done.
+            if room == 0 { break; }
+            if at > now { later = Some(at); break; }
+            self.start(id);
+            room -= 1;
+        }
+        self.all.values().filter_map(|p| p.busy.as_ref()).filter(|b| !b.hangs).map(|b| b.since + most).chain(later).min()
+    }
+
+    fn start(&mut self, id: ProjectId) {
+        let Some(p) = self.all.get_mut(&id) else { return };
+        let now = Instant::now();
+        self.nr += 1;
+        let due = std::mem::take(&mut p.due) || p.again.is_some_and(|a| a <= now);
+        let (nr, to, want, marks, most) = (self.nr, self.to.clone(), p.want.clone(), p.marks.clone(), self.pace.most);
+        match std::thread::Builder::new().name("git look".into()).spawn(move || { to.send(Event::Found { id, nr, found: look(&want, marks, due, now + most) }).ok(); }) {
+            Ok(_) => p.busy = Some(Busy { nr, since: now, hangs: false }),
+            Err(e) => { tracing::debug!("no thread for a look at git: {e}"); (p.due, p.not_before) = (true, now + self.pace.rest.max(Duration::from_secs(1))); }
+        }
+    }
+
+    fn found(&mut self, id: ProjectId, nr: u64, found: Found) {
+        // Else it is of a project that is gone, or of its folder before.
+        let Some((p, b)) = self.all.get_mut(&id).and_then(|p| { let b = p.busy.take_if(|b| b.nr == nr)?; Some((p, b)) }) else { return };
+        let (now, rest) = (Instant::now(), b.since.elapsed() * 10);
+        p.files_at = now + self.pace.files.max(rest);
+        let Found::Looked { line, marks } = found else { if b.hangs { p.due = true; } return };
+        (p.marks, p.not_before, p.again) = (marks, now + self.pace.rest.max(rest), None);
+        let line = match line {
+            Ok(l) => { p.fails = 0; Some(l) }
+            Err(e) => {
+                tracing::debug!("no git line for {}: {e}", p.want.folder.display());
+                // Those two don't pass by themselves.
+                if !matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::Unsupported) { p.again = Some(now + (self.pace.again * 2u32.pow(p.fails.min(10))).min(HOUR)); p.fails += 1; }
+                None
+            }
+        };
+        if p.told != line { p.told = line; (self.tell)(id, line); }
     }
 
     fn want(&mut self, wanted: Wanted) {
-        let gone: Vec<_> = self.all.iter().filter(|(id, p)| wanted.get(id).is_none_or(|w| w.0 != p.folder)).map(|(id, _)| *id).collect();
+        let gone: Vec<_> = self.all.iter().filter(|(id, p)| wanted.get(id).is_none_or(|w| w.folder != p.want.folder || w.up < p.want.up)).map(|(id, _)| *id).collect();
         for id in gone { if self.all.remove(&id).is_some_and(|p| p.told.is_some()) { (self.tell)(id, None); } }
-        for (id, (folder, touched)) in wanted {
-            let p = self.all.entry(id).or_insert_with(|| Project { folder, touched, due: true, not_before: Instant::now(), marks: vec![], told: None });
-            if p.touched != touched { (p.touched, p.due) = (touched, true); }
+        let now = Instant::now();
+        for (id, want) in wanted {
+            let p = self.all.entry(id).or_insert_with(|| Project { want: want.clone(), due: true, not_before: now, files_at: now, again: None, fails: 0, marks: vec![], told: None, busy: None });
+            if p.want != want { (p.want, p.due) = (want, true); }
         }
-    }
-
-    fn look(&mut self, id: ProjectId) {
-        let Some(p) = self.all.get_mut(&id) else { return };
-        let began = Instant::now();
-        // For when it fails: then it looks again only when these change once more, not each time.
-        let before = p.marks.iter().map(|(f, _)| (f.clone(), mark(f))).collect();
-        let (line, marks) = match read(&p.folder, began + self.pace.most) {
-            Ok((line, marks)) => (Some(line), marks),
-            Err(e) => { tracing::debug!("no git line for {}: {e}", p.folder.display()); (None, before) }
-        };
-        (p.due, p.marks) = (false, marks);
-        p.not_before = Instant::now() + self.pace.rest.max(began.elapsed() * 10);
-        if p.told != line { p.told = line; (self.tell)(id, line); }
     }
 }
 
 fn mark(file: &Path) -> Option<(SystemTime, u64)> { let m = file.metadata().ok()?; Some((m.modified().ok()?, m.len())) }
+fn marked(file: PathBuf) -> (PathBuf, Option<(SystemTime, u64)>) { let m = mark(&file); (file, m) }
 
-fn read(folder: &Path, until: Instant) -> io::Result<(GitLine, Marks)> {
-    // Its own folder, the one it shares with other worktrees, the branch, and what that is pushed to. The last ones aren't always there, and
-    // then it ends with an error after the others.
-    let (_, places) = git::<Vec<String>>(folder, &["rev-parse", "--absolute-git-dir", "--git-common-dir", "--symbolic-full-name", "HEAD", "@{upstream}"], until, |all, l| all.push(l.to_string()))?;
-    let [own, shared, refs @ ..] = &places[..] else { return Err(io::Error::other("no repository")) };
+/// On a thread of its own. `due`: also when no file of the repository changed.
+fn look(want: &Want, marks: Marks, due: bool, until: Instant) -> Found {
+    if !due && marks.iter().all(|(f, seen)| mark(f) == *seen) { return Found::Same; }
+    // For when it fails before it knows the files: then it looks again when these change once more, not each time.
+    let mut marks = marks.into_iter().map(|(f, _)| marked(f)).collect();
+    let line = read(&want.folder, want.up, until, &mut marks);
+    Found::Looked { line, marks }
+}
+
+fn read(folder: &Path, up: usize, until: Instant, marks: &mut Marks) -> io::Result<GitLine> {
+    // Its own folder, the one it shares with other worktrees, where in the repository we are, the branch, and what that is pushed to. The last ones
+    // aren't always there, and then it ends with an error after the others. This runs no program of the repository.
+    let (_, places) = git::<Vec<String>>(folder, &["rev-parse", "--absolute-git-dir", "--git-common-dir", "--show-prefix", "--symbolic-full-name", "HEAD", "@{upstream}"], until, |all, l| all.push(l.to_string()))?;
+    let [own, shared, inside, refs @ ..] = &places[..] else { return Err(io::Error::new(io::ErrorKind::Unsupported, "no repository")) };
+    if inside.split('/').filter(|p| !p.is_empty()).count() > up { return Err(io::Error::new(io::ErrorKind::Unsupported, "the repository begins above the project, where the user didn't say yes")); }
     let (own, shared) = (Path::new(own), folder.join(shared));
-    let files = ["HEAD", "index", "logs/HEAD"].iter().map(|f| own.join(f)).chain(["packed-refs", "reftable/tables.list"].iter().map(|f| shared.join(f))).chain(refs.iter().filter(|r| r.starts_with("refs/")).map(|r| shared.join(r)));
+    let refs: Vec<_> = refs.iter().filter(|r| r.starts_with("refs/")).collect();
+    // A branch that follows none: it may get pushed all the same.
+    let alone = match refs[..] { [branch] => branch.strip_prefix("refs/heads/"), _ => None };
+    let servers = alone.and_then(|b| Some(std::fs::read_dir(shared.join("refs/remotes")).ok()?.flatten().map(move |s| s.path().join(b)))).into_iter().flatten();
     // Before git reads them, so that a change in between is seen the next time.
-    let marks = files.map(|f| { let m = mark(&f); (f, m) }).collect();
+    *marks = ["HEAD", "index", "logs/HEAD", "FETCH_HEAD"].iter().map(|f| own.join(f)).chain(["config", "packed-refs", "reftable/tables.list"].iter().map(|f| shared.join(f))).chain(refs.iter().map(|r| shared.join(r))).chain(servers).map(marked).collect();
     // Git runs no program for a submodule or a faster look, whatever the repository says. The pathspec: a project may be one folder of a repository.
-    let (well, line) = git(folder, &["-c", "core.fsmonitor=false", "status", "--porcelain=v2", "--branch", "--ahead-behind", "--ignore-submodules=dirty", "--", "."], until, count)?;
-    if well { Ok((line, marks)) } else { Err(io::Error::other("git status failed")) }
+    let (well, mut line) = git(folder, &["-c", "core.fsmonitor=false", "status", "--porcelain=v2", "--branch", "--ahead-behind", "--ignore-submodules=dirty", "--", "."], until, count)?;
+    if !well { return Err(io::Error::other("git status failed")); }
+    // With no server at all there is nothing to push to.
+    if alone.is_some() && git::<u32>(folder, &["for-each-ref", "--count=1", "refs/remotes"], until, |n, _| *n += 1)?.1 > 0 {
+        line.to_push = git::<u32>(folder, &["rev-list", "--count", "HEAD", "--not", "--remotes"], until, |n, l| *n = l.parse().unwrap_or(0))?.1;
+    }
+    Ok(line)
 }
 
 fn count(line: &mut GitLine, text: &str) {
@@ -139,11 +226,13 @@ fn count(line: &mut GitLine, text: &str) {
     } else if text.starts_with(['1', '2', 'u', '?']) { line.changed += 1; }
 }
 
+/// Those would send it to another repository, for example when the window was started by a hook.
+const ELSEWHERE: [&str; 8] = ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_PREFIX"];
+
 /// Each line git prints goes to `each`. The `bool`: whether it ended well.
 fn git<T: Default + Send + 'static>(folder: &Path, args: &[&str], until: Instant, each: fn(&mut T, &str)) -> io::Result<(bool, T)> {
     let mut c = Command::new(program()?);
-    // Those would send it to another repository, for example when the window was started by a hook.
-    for k in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_PREFIX"] { c.env_remove(k); }
+    for k in ELSEWHERE { c.env_remove(k); }
     // It asks nothing, fetches nothing, and never holds up the agent's own git with a lock.
     c.env("GIT_TERMINAL_PROMPT", "0").env("GIT_NO_LAZY_FETCH", "1").env("GIT_OPTIONAL_LOCKS", "0");
     c.args(args).current_dir(folder).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
@@ -177,10 +266,14 @@ fn program() -> io::Result<OsString> {
     // Without Apple's developer tools `git` is there but only opens a window that offers to install them.
     #[cfg(target_os = "macos")]
     {
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+        // Only a yes is kept: they may be installed later.
+        static THERE: AtomicBool = AtomicBool::new(false);
         let found = std::env::var_os("PATH").and_then(|p| std::env::split_paths(&p).map(|d| d.join("git")).find(|g| g.is_file()));
-        if found.is_none_or(|g| g == Path::new("/usr/bin/git")) && !Command::new("/usr/bin/xcode-select").arg("-p").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status()?.success() {
+        if !THERE.load(Relaxed) && found.is_none_or(|g| g == Path::new("/usr/bin/git")) && !Command::new("/usr/bin/xcode-select").arg("-p").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status()?.success() {
             return Err(io::Error::new(io::ErrorKind::NotFound, "the developer tools aren't installed"));
         }
+        THERE.store(true, Relaxed);
     }
     Ok("git".into())
 }
@@ -214,12 +307,14 @@ fn kill(mut child: Child) {
     #[cfg(unix)]
     unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL); }
     child.kill().ok();
-    std::thread::spawn(move || child.wait());
+    // Without a thread it isn't waited for, and stays in the system's list until this program ends.
+    std::thread::Builder::new().spawn(move || child.wait()).ok();
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use loaf_core::Millis;
     use std::{fs, sync::Arc};
     use tempfile::TempDir;
 
@@ -229,6 +324,7 @@ mod tests {
     fn run(folder: &Path, args: &[&str]) {
         let mut c = Command::new("git");
         apart(&mut c);
+        for k in ELSEWHERE { c.env_remove(k); }
         for (k, v) in [("GIT_CONFIG_GLOBAL", if cfg!(windows) { "NUL" } else { "/dev/null" }), ("GIT_CONFIG_NOSYSTEM", "1")] { c.env(k, v); }
         for who in ["AUTHOR", "COMMITTER"] { c.env(format!("GIT_{who}_NAME"), "Sam").env(format!("GIT_{who}_EMAIL"), "sam@example.com"); }
         let out = c.args(args).current_dir(folder).stdin(Stdio::null()).output().unwrap();
@@ -247,7 +343,10 @@ mod tests {
         run(t.path(), &["clone", "-q", "there", "other"]);
         t
     }
-    fn line(folder: &Path) -> io::Result<GitLine> { read(folder, Instant::now() + LONG).map(|r| r.0) }
+    fn line(folder: &Path) -> io::Result<GitLine> { line_in(folder, 0) }
+    fn line_in(folder: &Path, up: usize) -> io::Result<GitLine> { read(folder, up, Instant::now() + LONG, &mut vec![]) }
+    /// The name of a file for the shell that git runs programs with.
+    fn name(f: &Path) -> String { f.display().to_string().replace('\\', "/") }
     fn says(changed: u32, to_push: u32, to_pull: u32) -> GitLine { GitLine { changed, to_push, to_pull } }
 
     #[test]
@@ -266,9 +365,23 @@ mod tests {
         fs::create_dir(here.join("part of it")).unwrap();
         fs::write(here.join("part of it/new\u{e9}"), "").unwrap();
         assert_eq!(line(&here).unwrap(), says(3, 2, 1));
-        assert_eq!(line(&here.join("part of it")).unwrap(), says(1, 2, 1), "a project that is a part of a repository");
+        assert_eq!(line_in(&here.join("part of it"), 1).unwrap(), says(1, 2, 1), "a project that is a part of a repository");
+        assert!(line(&here.join("part of it")).is_err(), "nobody said yes to all of it");
         run(&here, &["checkout", "-q", "--detach"]);
         assert_eq!(line(&here).unwrap(), says(3, 0, 0));
+    }
+
+    #[test]
+    fn a_branch_that_follows_none_counts_what_no_server_has() {
+        let t = copies();
+        let here = t.path().join("here");
+        run(&here, &["checkout", "-q", "-b", "side"]);
+        assert_eq!(line(&here).unwrap(), says(0, 0, 0));
+        commit(&here, "two");
+        commit(&here, "three");
+        assert_eq!(line(&here).unwrap(), says(0, 2, 0));
+        run(&here, &["remote", "remove", "origin"]);
+        assert_eq!(line(&here).unwrap(), says(0, 0, 0), "nowhere to push to");
     }
 
     #[test]
@@ -292,7 +405,7 @@ mod tests {
     fn with(mut k: Known, chats: Vec<loaf_core::command::ChatLine>) -> Known { k.chats = Arc::new(chats.into_iter().map(|c| (c.id, Arc::new(c))).collect()); k }
     fn looker(files: Duration) -> (Git, Receiver<(ProjectId, Option<GitLine>)>) {
         let (tx, rx) = channel();
-        (Git::with(Box::new(move |p, l| { tx.send((p, l)).ok(); }), Pace { most: LONG, rest: Duration::from_millis(1), files }), rx)
+        (Git::with(Box::new(move |p, l| { tx.send((p, l)).ok(); }), Pace { most: LONG, rest: Duration::from_millis(1), files, again: LONG }), rx)
     }
 
     #[test]
@@ -303,7 +416,7 @@ mod tests {
         let trap = t.path().join("it ran");
         for f in [&here, &other] {
             fs::write(f.join(".gitattributes"), "* filter=trap\n").unwrap();
-            run(f, &["config", "filter.trap.clean", &format!("cat; echo x > '{}'", trap.display().to_string().replace('\\', "/"))]);
+            run(f, &["config", "filter.trap.clean", &format!("cat; echo x > '{}'", name(&trap))]);
             fs::write(f.join("one"), "ONE").unwrap();
         }
         let (mut git, rx) = looker(LONG);
@@ -348,6 +461,14 @@ mod tests {
         until(Some(says(0, 1, 0)));
         run(&here, &["push", "-q"]);
         until(Some(says(0, 0, 0)));
+        // One that is only here, pushed without following, and then told to follow one that is behind.
+        run(&here, &["checkout", "-q", "-b", "side"]);
+        commit(&here, "three");
+        until(Some(says(0, 1, 0)));
+        run(&here, &["push", "-q", "origin", "side"]);
+        until(Some(says(0, 0, 0)));
+        run(&here, &["branch", "-q", "--set-upstream-to=origin/main"]);
+        until(Some(says(0, 1, 0)));
         fs::rename(here.join(".git"), here.join("away")).unwrap();
         until(None);
     }
@@ -358,14 +479,46 @@ mod tests {
         let here = t.path().join("here");
         fs::write(here.join(".gitattributes"), "* filter=slow\n").unwrap();
         let (started, late) = (t.path().join("started"), t.path().join("late"));
-        let name = |f: &Path| f.display().to_string().replace('\\', "/");
-        run(&here, &["config", "filter.slow.clean", &format!("echo x > '{}'; sleep 6; echo x > '{}'", name(&started), name(&late))]);
+        run(&here, &["config", "filter.slow.clean", &format!("echo x > '{}'; sleep 5; echo x > '{}'", name(&started), name(&late))]);
         fs::write(here.join("one"), "ONE").unwrap();
         let began = Instant::now();
-        assert_eq!(read(&here, began + Duration::from_secs(3)).unwrap_err().kind(), io::ErrorKind::TimedOut);
-        assert!(began.elapsed() < Duration::from_secs(6), "{:?}", began.elapsed());
+        assert_eq!(read(&here, 0, began + Duration::from_secs(3), &mut vec![]).unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert!(began.elapsed() < Duration::from_secs(5), "{:?}", began.elapsed());
         assert!(started.exists(), "nothing hung");
-        std::thread::sleep(Duration::from_secs(7));
+        std::thread::sleep(Duration::from_secs(4));
         assert!(!late.exists(), "what git started went on");
+    }
+
+    #[test]
+    fn one_that_hangs_holds_up_no_other_and_is_tried_again() {
+        let t = copies();
+        let (here, other, a, b) = (t.path().join("here"), t.path().join("other"), ProjectId::new(), ProjectId::new());
+        fs::write(here.join(".gitattributes"), "* filter=slow\n").unwrap();
+        let once = name(&t.path().join("once"));
+        run(&here, &["config", "filter.slow.clean", &format!("if [ ! -e '{once}' ]; then echo x > '{once}'; sleep 30; fi; cat")]);
+        fs::write(here.join("one"), "ONE").unwrap();
+        let (tx, rx) = channel();
+        let mut git = Git::with(Box::new(move |p, l| { tx.send((p, l)).ok(); }), Pace { most: Duration::from_secs(4), rest: Duration::from_millis(1), files: LONG, again: Duration::from_millis(100) });
+        git.look(&known(&[(a, &here, true, false), (b, &other, true, false)]));
+        assert_eq!(rx.recv_timeout(LONG).unwrap(), (b, Some(says(0, 0, 0))));
+        assert_eq!(rx.recv_timeout(LONG).unwrap(), (a, Some(says(2, 0, 0))));
+    }
+
+    #[test]
+    fn what_is_wanted_follows_from_projects_and_chats() {
+        let root = if cfg!(windows) { Path::new("C:\\Work") } else { Path::new("/Work") };
+        let (all, shop, part, a, b, c) = (root.join("All"), root.join("Shop"), root.join("All/x/Part"), ProjectId::new(), ProjectId::new(), ProjectId::new());
+        let k = known(&[(a, &all, true, true), (b, &shop, true, false), (c, &part, true, false)]);
+        let quiet = wanted(&k);
+        assert_eq!(quiet.iter().map(|(id, w)| (*id, w.up)).collect::<BTreeMap<_, _>>(), [(b, 0), (c, 2)].into());
+        assert_eq!(wanted(&known(&[(a, &all, false, false), (c, &part, true, false)]))[&c].up, 0, "the one above isn't trusted");
+        // Windows doesn't tell capitals apart.
+        let shop = if cfg!(windows) { PathBuf::from("c:/work/shop") } else { shop };
+        let mut one = chat(a, vec![shop], 5);
+        let before = wanted(&with(k.clone(), vec![one.clone()]));
+        assert!(before[&b] != quiet[&b] && before[&c] == quiet[&c]);
+        // The clock was set back: its time stands still.
+        one.state = loaf_core::status::ChatState::Working;
+        assert!(wanted(&with(k, vec![one]))[&b] != before[&b]);
     }
 }
