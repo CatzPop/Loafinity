@@ -24,6 +24,8 @@ fn hello_brings_the_models() {
     assert_eq!(short(&out), ["abilities", "ready ForTurn"]);
     let Out::Abilities(a) = &out[0] else { panic!() };
     assert_eq!((a.version.as_deref(), a.models[1].id.as_str(), a.models[1].name.as_str(), a.models[1].efforts.len()), (Some("2.1.354"), "opus", "Opus 5.6", 5));
+    // Claude names the model in use like this.
+    assert_eq!(["claude-opus-5-6", "claude-sonnet-5-6"].map(|m| a.model(m).map(|m| m.id.as_str())), [Some("opus"), Some("sonnet")]);
     assert_eq!(a.permissions, [Permissions::AskFirst, Permissions::EditsOk, Permissions::Auto, Permissions::PlanOnly]);
 }
 

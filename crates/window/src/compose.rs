@@ -418,6 +418,8 @@ fn settings(ui: &mut Ui, here: &Here, line: &ChatLine, can: &Abilities) -> Optio
     let (known, chat) = (here.known, line.id);
     let mut act = None;
     let model = asked(known, chat, |s| if let Setting::Model(m) = s { Some(m) } else { None }).or(line.model.as_ref());
+    // An agent that chose it by itself may tell its real name, which isn't the one in the list.
+    let model = model.map(|m| can.model(m).map_or(m, |l| &l.id));
     let models = can.models.iter().map(|m| (m.id.clone(), if m.costs_extra { format!("{}, costs extra", m.name) } else { m.name.clone() })).collect();
     if let Some(m) = one_of(ui, "model", models, model.map(|m| (m.clone(), m.clone())), "Model") { act = Some(Act::Set(Setting::Model(m))); }
 
@@ -709,6 +711,19 @@ mod tests {
         h.run_steps(2);
         choose(&mut h, "High effort", "Low effort");
         assert_eq!(set_to(&h), Setting::Effort("low".into()));
+    }
+
+    /// As in a chat that was started without choosing one.
+    #[test]
+    fn a_model_told_by_its_real_name_is_the_one_in_the_list() {
+        let mut known = scene::known(false);
+        Arc::make_mut(Arc::make_mut(&mut known.chats).get_mut(&chat(0)).unwrap()).model = Some("opus-full".into());
+        let mut h = harness(known, 0);
+        choose(&mut h, "High effort", "Low effort");
+        assert_eq!(set_to(&h), Setting::Effort("low".into()));
+        h.get_by_role_and_label(Role::ComboBox, "Opus").click();
+        h.run_steps(3);
+        assert!(h.query_by_role_and_label(Role::Button, "Sonnet").is_some() && h.query_by_label("opus-full").is_none());
     }
 
     #[test]

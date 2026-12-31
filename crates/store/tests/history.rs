@@ -325,6 +325,19 @@ fn pictures_live_as_long_as_a_chat_uses_them() {
     assert_eq!((s.image(&one).unwrap(), s.image(&shared).unwrap()), (None, Some(image)));
 }
 
+/// A message that isn't sent yet is kept by the engine as a setting of the screen.
+#[test]
+fn pictures_of_a_kept_draft_are_not_tidied_away() {
+    let (_dir, mut s) = store();
+    let image = ImageData { mime: "image/png".into(), base64: "iVBORw0KGgo=".into() };
+    let [kept, unused] = s.write(|w| Ok([w.add_image(&image, 5)?, w.add_image(&image, 5)?])).unwrap();
+    let draft = serde_json::json!({ "draft 1": { "text": "look", "with": [{ "what": Attachment::Image { name: kept.clone(), mime: "image/png".into() }, "shown": "a.png" }] } });
+    s.write(|w| { w.set_setting("screen:window", &draft)?; w.tidy(100) }).unwrap();
+    assert_eq!((s.image(&kept).unwrap(), s.image(&unused).unwrap()), (Some(image), None));
+    s.write(|w| { w.set_setting("screen:window", &serde_json::json!({}))?; w.tidy(100) }).unwrap();
+    assert_eq!(s.image(&kept).unwrap(), None, "the draft is gone");
+}
+
 #[test]
 fn a_deleted_chat_is_gone_everywhere() {
     let (_dir, mut s) = store();

@@ -86,7 +86,7 @@ fn keeper_language_1_stays_as_it_is() {
 }
 
 fn abilities() -> Abilities {
-    Abilities { version: Some("1".into()), models: vec![Model { id: "m".into(), name: "M".into(), about: "a".into(), efforts: vec!["low".into()], costs_extra: true }], permissions: vec![Permissions::AskFirst, Permissions::EditsOk, Permissions::Auto], resume: true, joins_turn: true, send_now: true, images: true, ask_limits: true, folders_live: true, tells_background: true, by_key: Some(true), in_plan: vec!["m".into()] }
+    Abilities { version: Some("1".into()), models: vec![Model { id: "m".into(), real: Some("m-1".into()), name: "M".into(), about: "a".into(), efforts: vec!["low".into()], costs_extra: true }], permissions: vec![Permissions::AskFirst, Permissions::EditsOk, Permissions::Auto], resume: true, joins_turn: true, send_now: true, images: true, ask_limits: true, folders_live: true, tells_background: true, by_key: Some(true), in_plan: vec!["m".into()] }
 }
 
 /// Keys go in no log.

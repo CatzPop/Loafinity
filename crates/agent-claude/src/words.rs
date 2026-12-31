@@ -137,7 +137,7 @@ pub fn models(list: &Value) -> Vec<Model> {
     list.as_array().into_iter().flatten().filter_map(|m| {
         let id = text(m, "value")?.to_string();
         let efforts = m["supportedEffortLevels"].as_array().into_iter().flatten().filter_map(|e| e.as_str().map(String::from)).collect();
-        Some(Model { name: text(m, "displayName").unwrap_or(&id).into(), about: text(m, "description").unwrap_or("").into(), efforts, costs_extra: false, id })
+        Some(Model { name: text(m, "displayName").unwrap_or(&id).into(), about: text(m, "description").unwrap_or("").into(), efforts, costs_extra: false, real: text(m, "resolvedModel").map(Into::into), id })
     }).collect()
 }
 

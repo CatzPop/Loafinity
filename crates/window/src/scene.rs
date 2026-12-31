@@ -63,7 +63,7 @@ pub fn known(first: bool) -> Known {
 }
 
 fn agents(first: bool) -> Vec<AgentLine> {
-    let model = |id: &str, name: &str| Model { id: id.into(), name: name.into(), about: String::new(), efforts: ["low", "medium", "high"].map(String::from).into(), costs_extra: false };
+    let model = |id: &str, name: &str| Model { id: id.into(), real: Some(format!("{id}-full")), name: name.into(), about: String::new(), efforts: ["low", "medium", "high"].map(String::from).into(), costs_extra: false };
     let limit = |window: &str, used_percent, hours: u64| Limit { window: window.into(), used_percent, resets_at: Some(NOW + hours * 60 * MINUTE) };
     [
         ("claude", "Claude", Talk::Claude, vec![model("opus", "Opus"), model("sonnet", "Sonnet"), model("haiku", "Haiku")], vec![limit("five_hour", 38.0, 2), limit("week", 21.0, 60)]),

@@ -133,10 +133,17 @@ pub struct Abilities {
 }
 
 impl Abilities {
+    /// The model of the list with this name, or with this real name. Its own choice (`default`) may stand for the same model as another one: then
+    /// it is the other, which says more.
+    pub fn model(&self, name: &str) -> Option<&Model> {
+        let real = |own: bool| self.models.iter().find(|m| m.real.as_deref() == Some(name) && (m.id == "default") == own);
+        self.models.iter().find(|m| m.id == name).or_else(|| real(false)).or_else(|| real(true))
+    }
+
     /// Whether a model is paid on top of the user's plan. One that isn't in the list, because it is new or gone from it, goes by its name. `None`: not known.
     pub fn costs_extra(&self, model: &str) -> Option<bool> {
         let by_name = || (!self.in_plan.is_empty()).then(|| !self.in_plan.iter().any(|p| model.starts_with(p.as_str())));
-        self.models.iter().find(|m| m.id == model).map(|m| m.costs_extra).or_else(by_name)
+        self.model(model).map(|m| m.costs_extra).or_else(by_name)
     }
 
     /// What an agent tells when it is started, with what it can't know yet as it was told before.
@@ -153,6 +160,8 @@ impl Abilities {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Model {
     pub id: String,
+    /// The full name of the model that `id` stands for now, where the agent tells. It may report the model in use by this one.
+    #[serde(default)] pub real: Option<String>,
     pub name: String,
     #[serde(default)] pub about: String,
     #[serde(default)] pub efforts: Vec<String>,
@@ -229,6 +238,17 @@ mod tests {
         assert_eq!(["own-1", "other"].map(|m| a.costs_extra(m)), [Some(false), Some(true)]);
         a.in_plan.clear();
         assert_eq!(a.costs_extra("other"), None);
+    }
+
+    #[test]
+    fn a_model_is_found_by_its_real_name_too() {
+        let listed = |id: &str, real: Option<&str>| Model { id: id.into(), real: real.map(Into::into), costs_extra: id == "big", ..Model::default() };
+        let mut a = Abilities { models: vec![listed("default", Some("big-2")), listed("big", Some("big-2")), listed("own", None)], ..Abilities::default() };
+        let found = |a: &Abilities, name: &str| a.model(name).map(|m| m.id.clone());
+        assert_eq!(["big-2", "big", "default", "own", "big-1"].map(|n| found(&a, n)), [Some("big".into()), Some("big".into()), Some("default".into()), Some("own".into()), None]);
+        assert_eq!(a.costs_extra("big-2"), Some(true));
+        a.models.remove(1);
+        assert_eq!(found(&a, "big-2"), Some("default".into()), "better than none");
     }
 
     // The engine keeps plug-ins of different kinds side by side.

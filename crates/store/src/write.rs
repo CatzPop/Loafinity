@@ -191,10 +191,11 @@ impl<'a> Writer<'a> {
         Ok(())
     }
 
-    /// Forgets the answers to commands, and pictures that never came into a message, from before this time.
+    /// Forgets the answers to commands, and pictures that never came into a message, from before this time. A picture that a setting names stays:
+    /// a screen keeps what isn't sent yet in its settings.
     pub fn tidy(&self, before: Millis) -> Result<()> {
         self.run("DELETE FROM commands WHERE at < ?", [n(before)])?;
-        self.run("DELETE FROM images WHERE at < ? AND NOT EXISTS (SELECT 1 FROM image_uses WHERE image = name)", [n(before)])?;
+        self.run("DELETE FROM images WHERE at < ? AND NOT EXISTS (SELECT 1 FROM image_uses WHERE image = name) AND NOT EXISTS (SELECT 1 FROM settings WHERE instr(value, images.name))", [n(before)])?;
         Ok(())
     }
 

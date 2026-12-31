@@ -146,7 +146,7 @@ impl Config {
         models.values.into_iter().map(|(id, name, about)| {
             // The agent tells the effort levels only of the model in use.
             let efforts = efforts.iter().filter(|_| id == models.current).flat_map(|e| e.values.iter().map(|v| v.0.clone())).collect();
-            Model { id, name, about, efforts, costs_extra: false }
+            Model { id, real: None, name, about, efforts, costs_extra: false }
         }).collect()
     }
 
