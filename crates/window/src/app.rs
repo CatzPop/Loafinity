@@ -12,8 +12,9 @@ use std::{collections::BTreeMap, sync::Arc, time::{Duration, Instant}};
 const OPEN_NOW: &str = "open";
 pub const SCREEN: &str = "window";
 /// What was just changed gets so long to reach the engine when the window closes: on a busy PC one second was too short. Less than the 10 seconds a next
-/// start waits for this one (`only_one` in `system.rs`). On Linux the window is still seen meanwhile (`vanish`).
-const LAST_WORDS: Duration = Duration::from_secs(if cfg!(target_os = "linux") { 1 } else { 5 });
+/// start waits for this one (`only_one` in `system.rs`).
+/// On Linux the window is still seen meanwhile (`vanish`), but that is better than a lost draft.
+const LAST_WORDS: Duration = Duration::from_secs(5);
 /// Seconds: a change is kept when it stays so long, a chat counts as looked at after so long, and an engine that is away may be so for so long unsaid.
 const STAYS: f64 = 1.0;
 const LOOKED: f64 = 2.0;

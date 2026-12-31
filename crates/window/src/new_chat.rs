@@ -400,10 +400,12 @@ impl State {
         if files.is_empty() && self.text.trim().is_empty() { return; }
         if can.images && files.iter().any(|f| matches!(f.picture, Some(Picture::Reading | Picture::Adding(..)))) { self.step = Step::Reading(plan); return; }
         let attachments = files.iter().map(|f| match &f.picture { Some(Picture::There(p)) if can.images => p.clone(), _ => Attachment::Path { path: f.path.to_string_lossy().into_owned() } }).collect();
-        let Plan { agent, folder, model, effort, permissions, trust, files, .. } = plan;
+        // One that was taken out meanwhile may be there again for the next chat.
+        let sent = files.iter().map(|f| f.path.clone()).collect();
+        let Plan { agent, folder, model, effort, permissions, trust, .. } = plan;
         let trust = trust.then(|| here.ask(Command::TrustFolder { folder: folder.clone() }));
         let start = here.ask(Command::Start { agent: agent.clone(), folder, text: Some(self.text.trim().into()), attachments, model, effort, permissions, folders: vec![] });
-        self.step = Step::Starting { start, trust, sent: files };
+        self.step = Step::Starting { start, trust, sent };
         self.wants.agent = Some(agent);
         // Settings that aren't known aren't written over.
         if let (Some(s), Ok(value)) = (&known.settings, serde_json::to_value(&self.wants)) && s.get(LAST) != Some(&value) { here.tell(Command::KeepSetting { screen: SCREEN.into(), name: LAST.into(), value: Some(value) }); }
@@ -501,14 +503,22 @@ fn in_a_terminal(program: &str, args: &[&str]) -> Result<(), String> {
 }
 #[cfg(windows)]
 fn in_a_terminal(program: &str, args: &[&str]) -> Result<(), String> {
-    use windows_sys::Win32::{Foundation::CloseHandle, System::Threading::*};
+    use windows_sys::Win32::{Foundation::CloseHandle, System::{SystemInformation::GetSystemDirectoryW, Threading::*}};
+    use std::os::windows::ffi::OsStrExt;
+    // The system's own, and begun in the user's folder: Windows and cmd look for a program where they are first, and that may be a stranger's project.
+    let mut cmd = [0_u16; 300];
+    // SAFETY: it writes at most what fits.
+    let n = unsafe { GetSystemDirectoryW(cmd.as_mut_ptr(), 260) } as usize;
+    let Some(home) = dirs::home_dir().filter(|_| n > 0 && n < 260) else { return Err(by_hand("the folders of Windows aren't known", program, args)) };
+    for (to, c) in cmd[n..].iter_mut().zip("\\cmd.exe".encode_utf16()) { *to = c; }
+    let home: Vec<u16> = home.as_os_str().encode_wide().chain([0]).collect();
     let mut line: Vec<u16> = format!("cmd.exe {}", in_cmd(program, args)).encode_utf16().chain([0]).collect();
-    // SAFETY: the line ends with a 0 and lives until the call is over; both handles are closed once. Not with `process::Command`: that hands on the input
+    // SAFETY: every text ends with a 0 and lives until the call is over; both handles are closed once. Not with `process::Command`: that hands on the input
     // and output of this program where it has them, as when it was started from a terminal, and then the new window reads and shows nothing.
     unsafe {
         let start = STARTUPINFOW { cb: size_of::<STARTUPINFOW>() as u32, ..std::mem::zeroed() };
         let mut p: PROCESS_INFORMATION = std::mem::zeroed();
-        if CreateProcessW(std::ptr::null(), line.as_mut_ptr(), std::ptr::null(), std::ptr::null(), 0, CREATE_NEW_CONSOLE, std::ptr::null(), std::ptr::null(), &start, &mut p) == 0 {
+        if CreateProcessW(cmd.as_ptr(), line.as_mut_ptr(), std::ptr::null(), std::ptr::null(), 0, CREATE_NEW_CONSOLE, std::ptr::null(), home.as_ptr(), &start, &mut p) == 0 {
             return Err(by_hand(&std::io::Error::last_os_error().to_string(), program, args));
         }
         CloseHandle(p.hThread);
