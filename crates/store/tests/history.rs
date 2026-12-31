@@ -375,3 +375,36 @@ fn settings() {
     s.write(|w| { w.set_setting("size", &1)?; w.set_setting("size", &2) }).unwrap();
     assert_eq!(again(&dir, s).setting::<u32>("size").unwrap(), Some(2));
 }
+
+#[test]
+fn a_removed_project_is_back_with_whatever_goes_on_in_it() {
+    let (_dir, mut s) = store();
+    let (c, run) = (chat(&mut s), RunId::new());
+    let project = s.projects().unwrap()[0].id;
+    let mut back = |e: Vec<EventBody>| {
+        s.write(|w| w.set_removed(project, true)).unwrap();
+        s.write(|w| w.add_events(c, 1, e)).unwrap();
+        !s.projects().unwrap()[0].removed
+    };
+    assert!(back(vec![message(MessageId::new(), "hi")]) && back(vec![EventBody::RunStarted { run, resumed: true }]), "the user goes on");
+    // By itself, while its project is out of the list.
+    assert!(back(vec![EventBody::TurnStarted]) && back(vec![ask("a")]));
+    assert!(!back(vec![EventBody::AskGone { ask: "a".into() }, EventBody::TurnEnded { end: TurnEnd::Finished, need: None }]));
+    assert!(!back(vec![EventBody::RunEnded { run, end: RunEnd::Asked }, EventBody::Closed]));
+    assert!(back(vec![EventBody::Reopened]));
+}
+
+#[test]
+fn a_pause_knows_whether_the_turn_still_has_to_be_stopped() {
+    let (_dir, mut s) = store();
+    let c = chat(&mut s);
+    fn after(s: &mut Store, c: ChatId, e: Vec<EventBody>) -> (bool, bool, bool) { s.write(|w| w.add_events(c, 1, e)).unwrap(); let c = s.chat(c).unwrap().unwrap(); (c.line.paused, c.cut, c.to_stop) }
+    after(&mut s, c, vec![EventBody::TurnStarted]);
+    s.write(|w| w.pause(c, true)).unwrap();
+    assert_eq!(after(&mut s, c, vec![text("still going")]), (true, true, true));
+    assert_eq!(after(&mut s, c, vec![EventBody::TurnEnded { end: TurnEnd::Stopped, need: None }]), (true, true, false));
+    assert_eq!(after(&mut s, c, vec![EventBody::TurnStarted]), (true, true, false), "one it begins by itself is left alone");
+    s.write(|w| { w.pause(c, true)?; w.keep_turn(c) }).unwrap();
+    assert_eq!(after(&mut s, c, vec![text("on")]), (true, false, false));
+    assert_eq!(after(&mut s, c, vec![message(MessageId::new(), "hi")]), (false, false, false));
+}

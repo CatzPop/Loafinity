@@ -14,6 +14,8 @@ fn script(grok: bool) -> Value {
     let mut s = json!({ "turns": [
         { "when": "hang", "do": [{ "text": "here I stay" }, { "hang": "quiet" }] },
         { "when": "run", "do": [{ "tool": { "name": "Bash", "input": { "command": "echo hi" }, "output": "hi", "ask": true } }] },
+        { "when": "slow", "do": [{ "text": "one moment" }, { "wait_for": "ask" }, { "tool": { "name": "Bash", "input": { "command": "echo hi" }, "output": "hi", "ask": true } }, { "wait_for": "end" }, { "text": "all of it" }] },
+        { "when": "deaf", "do": [{ "text": "I hear nothing" }, { "hang": "deaf" }] },
     ] });
     if grok { s["grok"] = json!(true); }
     s
@@ -126,5 +128,71 @@ async fn a_question_stays_also_over_a_restart() {
         assert_eq!(count(&w.history(&chat), |e| matches!(e, EventBody::AskGone { .. } | EventBody::TurnEnded { end: TurnEnd::Stopped, .. })), 0);
         w.loaf(&["close", &chat]);
         assert!(!w.line(&chat).paused);
+    }
+}
+
+/// The engine died before the stop got there, and the agent asked while there was none. What the user allows then goes on, whatever becomes of the engine.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_that_came_while_no_engine_ran_stays_and_so_does_its_turn() {
+    for (talk, grok) in ALL {
+        let mut w = World::new(talk, script(grok));
+        let chat = w.start("slow one");
+        works(&w, &chat);
+        w.kill_engine();
+        w.store().write(|w| w.pause(chat.parse().unwrap(), true)).unwrap();
+        w.go("ask");
+        let logs = || std::fs::read_dir(w.runs()).unwrap().flatten().filter(|f| f.path().extension().is_some_and(|e| e == "log")).map(|f| String::from_utf8_lossy(&std::fs::read(f.path()).unwrap()).into_owned()).collect::<String>();
+        wait_for("the agent asks", || ["can_use_tool", "request_permission"].iter().any(|a| logs().contains(a)));
+        w.start_engine();
+        w.at_rest(&chat);
+        let line = w.line(&chat);
+        assert_eq!((line.state, line.paused, line.asks.len()), (ChatState::YourTurn, true, 1), "{}", w.log());
+        assert_eq!(w.loaf(&["answer", &chat, &line.asks[0].id.0, "--allow"]), json!({ "kind": "ok" }));
+        wait_for("it works on", || count(&w.history(&chat), |e| matches!(e, EventBody::ToolEnded { .. })) == 1);
+        w.kill_engine();
+        w.start_engine();
+        // A stop would be on its way before this one is.
+        w.loaf(&["send", &chat, "later"]);
+        w.go("end");
+        wait_for("all is done", || w.line(&chat).state == ChatState::Done && text(&w.history(&chat)).ends_with("You said: later"));
+        assert!(text(&w.history(&chat)).contains("all of it"));
+        assert_eq!(count(&w.history(&chat), |e| matches!(e, EventBody::AskGone { .. } | EventBody::TurnEnded { end: TurnEnd::Stopped, .. })), 0);
+        assert_eq!(got(&w), ["slow one", "later"], "no turn was cut, so nobody tells it to go on");
+        w.loaf(&["close", &chat]);
+    }
+}
+
+/// Its agent hasn't even said yet that it stopped.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_the_user_is_just_stopping_is_not_told_to_go_on() {
+    let w = World::new(Talk::Claude, script(false));
+    let chat = w.start("deaf one");
+    wait_for("it speaks", || text(&w.history(&chat)) == "I hear nothing");
+    w.loaf(&["stop", &chat]);
+    let mut s = Screen::new(&w, vec![]).await;
+    assert_eq!(did(s.ask(Command::PauseAll).await), (vec![], vec![]));
+    assert_eq!(did(s.ask(Command::GoOn).await), (vec![], vec![]));
+    assert!(!w.line(&chat).paused);
+    w.loaf(&["close", &chat]);
+}
+
+/// The user resumes one chat of those that are paused: what waits in it goes, and nothing else is said to its agent.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resume_takes_the_pause_away() {
+    for (talk, grok) in ALL {
+        let mut w = World::new(talk, script(grok));
+        let chat = w.start("hang on");
+        works(&w, &chat);
+        w.loaf(&["send", &chat, "later", "--after-turn"]);
+        did(Screen::new(&w, vec![]).await.ask(Command::PauseAll).await);
+        stopped(&w, &chat);
+        let (id, resume) = (CommandId::new(), Command::Resume { chat: chat.parse().unwrap() });
+        assert_eq!(Screen::new(&w, vec![]).await.ask_as(id, resume.clone()).await, Ok(Reply::Ok));
+        w.kill_engine();
+        w.start_engine();
+        assert_eq!(Screen::new(&w, vec![]).await.ask_as(id, resume).await, Ok(Reply::Ok));
+        wait_for("it is answered", || text(&w.history(&chat)).ends_with("You said: later") && w.line(&chat).state == ChatState::Done);
+        assert_eq!((w.line(&chat).paused, got(&w)), (false, vec!["hang on".into(), "later".into()]));
+        w.loaf(&["close", &chat]);
     }
 }

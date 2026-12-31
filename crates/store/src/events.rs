@@ -98,7 +98,7 @@ impl Writer<'_> {
         let mut line = line::read(c, chat, &line)?;
         let id = chat.0.as_bytes();
         let mut saved = Vec::with_capacity(new.len());
-        let (mut changed, mut ended, mut by_user) = (0, 0, false);
+        let (mut changed, mut ended, mut seen, mut by_user, mut goes_on, before) = (0, 0, 0, false, false, line.status.state());
         for (at, origin, mut body) in new {
             seq += 1;
             // JSON has no word for infinity: it could be written, but never read again.
@@ -118,15 +118,20 @@ impl Writer<'_> {
             if !matches!(body, EventBody::RunEnded { end: RunEnd::Asked, .. }) { changed = changed.max(at); }
             match &body {
                 EventBody::TurnEnded { end, .. } if *end != TurnEnd::Stopped => ended = seq,
-                EventBody::RunEnded { end, .. } if *end != RunEnd::Asked => ended = seq,
-                EventBody::MessageAdded { .. } | EventBody::Closed => by_user = true,
+                // One that was only idle, as all are after the PC was started again, leaves nothing new to read.
+                EventBody::RunEnded { end, .. } if matches!(end, RunEnd::CouldNotStart { .. }) || *end != RunEnd::Asked && line.status.state() != before => ended = seq,
+                EventBody::MessageAdded { .. } => (by_user, goes_on) = (true, true),
+                // Only the user closes a chat, and that may cut off a turn.
+                EventBody::Closed => (by_user, seen) = (true, seq),
+                EventBody::RunStarted { .. } | EventBody::Reopened => goes_on = true,
                 _ => {}
             }
             saved.push(Event { pos: u(pos), chat, seq: u(seq), at, origin, body });
         }
-        self.run("UPDATE chats SET last_seq = ?, line = ?, changed = max(changed, ?), end_seq = max(end_seq, ?), paused = CASE WHEN ? THEN 0 ELSE paused END WHERE id = ?", params![seq, serde_json::to_string(&line)?, n(changed), ended, by_user, id])?;
+        self.run("UPDATE chats SET last_seq = ?, line = ?, changed = max(changed, ?), end_seq = max(end_seq, ?), seen_seq = max(seen_seq, ?), paused = CASE WHEN ? THEN 0 WHEN ? THEN min(paused, 2) ELSE paused END WHERE id = ?",
+            params![seq, serde_json::to_string(&line)?, n(changed), ended, seen, by_user, !line.status.works(), id])?;
         // Together with that, so that nothing the user should know of is ever hidden with its project.
-        if by_user && line.status.state() != ChatState::Closed || line.status.state().is_open() { self.run("UPDATE projects SET removed = 0 WHERE id = ? AND removed", [project.as_bytes()])?; }
+        if goes_on && line.status.state() != ChatState::Closed || line.status.state().is_open() { self.run("UPDATE projects SET removed = 0 WHERE id = ? AND removed", [project.as_bytes()])?; }
         Ok(saved)
     }
 

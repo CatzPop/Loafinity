@@ -11,7 +11,8 @@ pub(crate) type Step = fn(&Connection) -> Result<()>;
 /// `loaf-core` changes so that an older app can't read what a newer one saved: the number is what makes the older app refuse the file.
 pub(crate) const STEPS: &[Step] = &[|c| Ok(c.execute_batch(include_str!("schema.sql"))?), |c| Ok(c.execute_batch(TWO)?)];
 
-/// `end_seq`: the last event that ended something the user may want to know of. `seen_seq`: the user has seen all up to here. `paused`: 1 = messages are held, 2 = and a turn was stopped for it.
+/// `end_seq`: the last event that ended something the user may want to know of. `seen_seq`: the user has seen all up to here. `paused`: 1 = messages are held,
+/// 2 = and a turn was stopped for it, 3 = and that turn still goes on, so it has to be stopped yet.
 const TWO: &str = "
     ALTER TABLE projects ADD COLUMN place INTEGER NOT NULL DEFAULT 0;
     ALTER TABLE projects ADD COLUMN removed INTEGER NOT NULL DEFAULT 0;

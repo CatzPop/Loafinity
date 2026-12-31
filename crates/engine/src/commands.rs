@@ -58,7 +58,7 @@ impl Heart {
                     Command::Set { chat, setting } => self.set(id, chat, setting),
                     Command::Delete { chat } => self.delete(id, chat),
                     Command::Answer { chat, ask, answer } => self.answer_ask(id, chat, ask, answer),
-                    Command::Resume { chat } => self.resume(id, chat).inspect(|_| self.unpause(chat)),
+                    Command::Resume { chat } => self.resume(id, chat),
                     _ => return,
                 };
                 match done { Ok(true) => Ok(Reply::Ok), Ok(false) => { self.asking.insert(id, vec![screen]); return } Err(e) => Err(e) }
@@ -237,13 +237,24 @@ impl Heart {
     }
 
     /// The agent is started again without a new message. What still waits goes to it. `false`: it isn't known yet whether the last one is still
-    /// there; the answer comes when it is, or when the next one is started.
+    /// there; the answer comes when it is, or when the next one is started. It takes a pause away.
     pub(crate) fn resume(&mut self, id: CommandId, chat: ChatId) -> Result<bool, Problem> {
         let (c, at) = (self.chat(chat)?, now());
         match self.run_of(chat) {
             Some(r) if r.ending_for_somebody() || r.given_up => return Err(failed("the agent of this chat is just being ended; try again in a moment")),
-            Some(r) if !r.is_open() || r.resting() => { r.resuming.push(id); return Ok(false); }
-            Some(_) => return self.add(id, chat, vec![]).map(|()| true),
+            // First the pause, so that no answer says more than is saved.
+            Some(r) if !r.is_open() || r.resting() => {
+                self.store.write(|w| w.unpause(chat))?;
+                if let Some(r) = self.run_of(chat) { r.resuming.push(id); r.stir = true; }
+                self.line_changed(chat);
+                return Ok(false);
+            }
+            Some(_) => {
+                self.done(id, |w| w.unpause(chat))?;
+                if let Some(r) = self.run_of(chat) { r.stir = true; }
+                self.line_changed(chat);
+                return Ok(true);
+            }
             None if c.status.running => return Err(failed(UNREACHABLE)),
             None => {}
         }
@@ -252,6 +263,7 @@ impl Heart {
         events.push(EventBody::RunStarted { run: r.spec.run, resumed: r.spec.resume.is_some() });
         let events = self.store.write(|w| {
             w.add_run(chat, &r.spec, &r.start.spec.log, &r.start.spec.pipe, at)?;
+            w.unpause(chat)?;
             let events = w.add_events(chat, at, events)?;
             w.command_done(id, at, &Ok(Reply::Ok))?;
             Ok(events)
@@ -283,7 +295,7 @@ impl Heart {
         } else if matches!(c.status.state(), ChatState::Waiting | ChatState::Stopped) && matches!(c.line.need, Some(Need::Waiting(_))) {
             // Seen with Claude and Grok: a stop between two turns doesn't end it.
             return Err(failed("only its work in the background still runs, and a stop doesn't end that: close the chat to end it"));
-        } else if let Some(r) = self.run_of(chat) { r.order(id, ToAgent::Stop { command: id }); return Ok(false); }
+        } else if let Some(r) = self.run_of(chat) { r.stopping = c.status.works(); r.order(id, ToAgent::Stop { command: id }); return Ok(false); }
         else if c.status.running { return Err(failed(UNREACHABLE)); }
         self.store.write(|w| w.command_done(id, now(), &Ok(Reply::Ok)))?;
         Ok(true)
@@ -359,7 +371,7 @@ impl Heart {
     pub(crate) fn done<T>(&mut self, id: CommandId, f: impl FnOnce(&Writer) -> loaf_store::Result<T>) -> Result<T, Problem> {
         Ok(self.store.write(|w| { let t = f(w)?; w.command_done(id, now(), &Ok(Reply::Ok))?; Ok(t) })?)
     }
-    fn waits(&self, chat: ChatId) -> Result<bool, Problem> { Ok(self.store.messages(MessageState::Waiting)?.iter().any(|m| m.chat == chat)) }
+    pub(crate) fn waits(&self, chat: ChatId) -> Result<bool, Problem> { Ok(self.store.messages(MessageState::Waiting)?.iter().any(|m| m.chat == chat)) }
 
     // Projects
 
@@ -376,7 +388,9 @@ impl Heart {
     }
     fn remove_project(&mut self, id: CommandId, project: ProjectId) -> Result<Reply, Problem> {
         // Else a question could be hidden with it.
-        if let Some(c) = self.store.chats()?.into_iter().find(|c| c.project == project && (c.state.is_open() || c.paused)) { return Err(failed(&format!("\"{}\" in it still works, waits or needs you; close that chat first", c.title))); }
+        // And one whose message waits for its agent to start is about to work.
+        let waiting = self.store.messages(MessageState::Waiting)?;
+        if let Some(c) = self.store.chats()?.into_iter().find(|c| c.project == project && (c.state.is_open() || c.paused || c.running && waiting.iter().any(|m| m.chat == c.id))) { return Err(failed(&format!("\"{}\" in it still works, waits or needs you; close that chat first", c.title))); }
         self.done(id, |w| w.set_removed(project, true))?;
         self.project_changed(project);
         Ok(Reply::Ok)

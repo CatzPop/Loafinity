@@ -34,7 +34,22 @@ politely, so the agent doesn't wait forever.
 
 ## Commands
 The same for every agent and from every screen: `start`, `send`, `answer`, `stop`, `resume`, `close`, `delete`, `set` (model, effort,
-permissions, extra folders), rename, areas (make, rename, remove, file a chat), add a picture, `list`, `watch`, `search`, `usage`, `agents`. Every command carries an id; the same id twice does it once.
+permissions, extra folders), rename, areas (make, rename, remove, file a chat), projects (add, rename, order, remove), `looked`, pause all and
+go on, settings of a screen (keep, read), add a picture, `list`, `watch`, `search`, `usage`, `agents`. Every command carries an id; the same id twice does it once.
+
+- **A removed project is only marked.** Its chats, history and folder stay. Refused while a chat in it works, waits, is paused or wants the user, also
+  while a message waits for its agent to start. It comes back by itself when a chat in it works or wants the user, or when the user goes on with one;
+  every screen is told. So nothing that needs the user is ever hidden with it.
+- **`looked`: the user has seen a chat up to an event,** for all screens. A chat is `unseen` when a turn ended after that, or its agent did in the middle of
+  something or couldn't start. Not for a turn the user stopped, a chat the user closed, or an idle agent that is gone, as all are after a PC restart.
+- **A pause stops the turn of every chat that works,** because an agent can't be frozen in the middle of one, and holds the messages that wait. It is kept
+  per chat, so also over a restart. It leaves an open question alone: a stop would take that away. A question that comes before the stop
+  went out stays too, and its turn then goes on. A message of the user, `resume` or closing the chat ends the pause of that chat.
+  - `chats.paused` is 1 when only messages are held, 2 when a turn was stopped for the pause (`SavedChat::cut`), and 3 as long as that turn still has to
+    end (`SavedChat::to_stop`): an engine that starts then stops it.
+  - **Going on** sends "go on" only to a chat whose turn was stopped for the pause, behind what waited. A turn the user was stopping stays stopped.
+  - A turn that an agent begins by itself in a paused chat, as after work in the background, isn't stopped before the next pause of all chats.
+- **Settings of a screen:** small values by name, for each kind of screen (`window`, `phone`). The engine keeps them and doesn't look at them.
 
 ## Database
 One SQLite file in the user's app data folder. Only the engine opens it.

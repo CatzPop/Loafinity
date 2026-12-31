@@ -252,7 +252,8 @@ pub struct ChatLine {
     #[serde(default)] pub tokens: Tokens,
     /// Paid on top of a plan, as far as the agent tells.
     #[serde(default)] pub costs_extra: bool,
-    /// A turn ended, or its agent did, and no screen has shown that to the user yet. Not for a turn the user stopped.
+    /// A turn ended, or its agent did in the middle of something, and no screen has shown that to the user yet. Not for a turn the user stopped, and
+    /// not in a chat the user closed.
     #[serde(default)] pub unseen: bool,
     /// By [`Command::PauseAll`]. Until it goes on, or the user writes in it, no message goes to its agent.
     #[serde(default)] pub paused: bool,

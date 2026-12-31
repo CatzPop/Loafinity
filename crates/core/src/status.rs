@@ -119,6 +119,8 @@ impl Status {
     }
 
     pub fn in_turn(&self) -> bool { self.in_turn }
+    /// In a turn, or about to begin one. Also when the state is "your turn", for a question or for a message of which nobody knows whether it arrived.
+    pub fn works(&self) -> bool { self.in_turn || self.state() == ChatState::Working }
     pub fn open_asks(&self) -> impl Iterator<Item = &AskId> { self.asks.iter() }
 }
 

@@ -145,6 +145,10 @@ pub(crate) struct Run {
     /// Something changed that may let a line go out.
     pub stir: bool,
     timer: bool,
+    /// The user stopped its turn, and it hasn't ended yet.
+    pub stopping: bool,
+    /// A pause may want its turn stopped. Looked at when the whole log is read and saved: a question that came first stays.
+    for_pause: bool,
 }
 
 /// What to do after something the keeper said.
@@ -165,14 +169,14 @@ impl Run {
         let start = Start { program, spec: KeeperSpec { run: spec.run, chat, launch: plugin.launch(), log, pipe }, file, fresh: saved == 0 };
         Self {
             chat, agent, talk, spec, start, plugin, link: 0, to: None, goal: None, open: false, lost: 0, at: 0, saved, shown: saved, ready: Readiness::No, was_ready: false, history_has: (HashSet::new(), false), looked_back: false, given_up: false, undelivered: vec![], passed_on: HashSet::new(), not_back: HashSet::new(), on_way: HashSet::new(), taken: HashSet::new(),
-            again: None, orders: vec![], answering: vec![], answered: vec![], resuming: vec![], closing: vec![], deleting: vec![], restarting: vec![], unanswered: vec![], fewer_unanswered: false, unread: false, had: vec![], records: vec![], extra: vec![], order: vec![], unfinished: vec![], tools: HashSet::new(), undone: None, wakes: 0, planned: 0, looked_before: false, allowed_here: (false, false), for_good: HashSet::new(), permissions, pid: 0, began: 0, first_turn: None, first_tool: None, last: 0, resting: false, quitting: false, told_to_end: false, ended: false, abilities: None, stir: false, timer: false,
+            again: None, orders: vec![], answering: vec![], answered: vec![], resuming: vec![], closing: vec![], deleting: vec![], restarting: vec![], unanswered: vec![], fewer_unanswered: false, unread: false, had: vec![], records: vec![], extra: vec![], order: vec![], unfinished: vec![], tools: HashSet::new(), undone: None, wakes: 0, planned: 0, looked_before: false, allowed_here: (false, false), for_good: HashSet::new(), permissions, pid: 0, began: 0, first_turn: None, first_tool: None, last: 0, resting: false, quitting: false, told_to_end: false, ended: false, abilities: None, stir: false, timer: false, stopping: false, for_pause: false,
         }
     }
 
     /// The same run from the start of its log, because something of it couldn't be saved. `saved`: up to there it is.
     fn anew(self, saved: u64) -> Self {
         let new = Self::new(self.chat, (self.agent, self.talk), self.spec, self.start.spec.log, self.start.spec.pipe, self.start.program, saved);
-        Self { shown: self.shown.max(saved), undelivered: self.undelivered, orders: self.orders.into_iter().map(|(c, o, _)| (c, o, None)).collect(), closing: self.closing, deleting: self.deleting, restarting: self.restarting, had: self.had, answering: self.answering, answered: self.answered, resuming: self.resuming, unanswered: self.unanswered, fewer_unanswered: self.fewer_unanswered, given_up: self.given_up, resting: self.resting, quitting: self.quitting, told_to_end: self.told_to_end, ..new }
+        Self { shown: self.shown.max(saved), undelivered: self.undelivered, orders: self.orders.into_iter().map(|(c, o, _)| (c, o, None)).collect(), closing: self.closing, deleting: self.deleting, restarting: self.restarting, had: self.had, answering: self.answering, answered: self.answered, resuming: self.resuming, unanswered: self.unanswered, fewer_unanswered: self.fewer_unanswered, given_up: self.given_up, resting: self.resting, quitting: self.quitting, told_to_end: self.told_to_end, stopping: self.stopping, for_pause: self.for_pause, ..new }
     }
 
     /// Whether the agent is still started like this one was.
@@ -332,6 +336,8 @@ impl Run {
             EventBody::MessageMoved { message, state } => {
                 self.stir |= self.on_way.remove(message);
                 if *state == MessageState::TakenUp { self.taken.insert(*message); } else { self.stir |= self.taken.remove(message); }
+                // One that was to begin the turn, and doesn't.
+                if !matches!(state, MessageState::TakenUp | MessageState::Sent) { self.stopping = false; }
             }
             EventBody::TurnEnded { end: TurnEnd::Failed { .. }, .. } if !self.was_ready && !self.ended && !self.given_up => { self.given_up = true; self.end(); }
             _ => {}
@@ -341,7 +347,7 @@ impl Run {
             EventBody::AskAnswered { ask, answer: Answer::Choice { id, .. } } if self.for_good.contains(&(ask.clone(), id.clone())) => self.allowed_here.0 = true,
             EventBody::TurnStarted => { self.first_turn.get_or_insert(at); self.undone = Some(true); }
             EventBody::SettingChanged { setting: Setting::Permissions(p) } => (self.permissions, self.allowed_here.1) = (*p, false),
-            EventBody::TurnEnded { end, need } => self.undone = Some(*end == TurnEnd::CutOff || matches!(need, Some(Need::Waiting(_)))),
+            EventBody::TurnEnded { end, need } => (self.undone, self.stopping) = (Some(*end == TurnEnd::CutOff || matches!(need, Some(Need::Waiting(_)))), false),
             _ => {}
         }
         match e {
@@ -473,6 +479,7 @@ impl Run {
         matches!(setting, Setting::Folders(_)) || self.was_ready && matches!(self.plugin.compose(&ToAgent::Set { command, setting: setting.clone() }), Err(Refused::NotNow(_)))
     }
     pub fn order(&mut self, command: CommandId, what: ToAgent) { self.orders.push((command, what, None)); self.stir = true; }
+    pub fn look_for_pause(&mut self) { (self.for_pause, self.stir) = (true, true); }
     pub fn close(&mut self, command: CommandId) { self.end_once(); self.closing.push(command); }
     pub fn delete(&mut self, command: CommandId) { self.end_once(); self.deleting.push(command); }
     pub fn quit(&mut self) { self.end_once(); self.quitting = true; }
@@ -545,8 +552,8 @@ impl Heart {
             for r in runs.into_iter().filter(|r| !r.ended) {
                 let mut run = Run::new(c.id, (c.agent.clone(), talk), r.spec, r.log, r.pipe, self.keeper.clone(), r.read_pos);
                 run.unanswered = unanswered.remove(&run.spec.run.to_string()).unwrap_or_default();
-                // The engine may have died before the stop got there. A question that came first stays: with a stop it would be gone, unseen.
-                if c.paused && c.asks.is_empty() && self.store.chat(c.id).is_ok_and(|c| c.is_some_and(|c| in_turn(&c))) { run.order(CommandId::new(), ToAgent::Stop { command: CommandId::new() }); }
+                // The engine may have died before the stop got there.
+                if c.paused { run.look_for_pause(); }
                 self.connect(run, Duration::ZERO);
             }
         }
@@ -724,6 +731,17 @@ impl Heart {
                 }
             }
 
+            // Only here is it known whether the agent asks something: with a stop that would be gone, unseen.
+            if std::mem::take(&mut run.for_pause) {
+                match self.store.chat(chat) {
+                    Ok(Some(c)) if c.to_stop && !c.line.asks.is_empty() => if let Err(e) = self.store.write(|w| w.keep_turn(chat)) { run.for_pause = true; return Err(e); },
+                    Ok(Some(c)) if c.to_stop && c.status.works() => run.order(CommandId::new(), ToAgent::Stop { command: CommandId::new() }),
+                    Ok(_) => {}
+                    Err(e) => { run.for_pause = true; return Err(e); }
+                }
+                continue;
+            }
+
             // One at a time, so that the second answer to a question finds the first one.
             if let Some(i) = run.next_answer() {
                 let (command, what, _) = run.orders[i].clone();
@@ -773,7 +791,7 @@ impl Heart {
                     Err(Refused::CannotDo) if setting => run.had.push((command, Err(Problem::CannotDo))),
                     Err(_) if setting => if let ToAgent::Set { setting, .. } = what { not_now.push((command, setting)); },
                     // Nothing runs any more, which is what was wanted.
-                    Err(e) => { tracing::info!(run = %id, "nothing to stop: {e}"); run.had.push((command, Ok(Reply::Ok))); }
+                    Err(e) => { tracing::info!(run = %id, "nothing to stop: {e}"); run.stopping = false; run.had.push((command, Ok(Reply::Ok))); }
                 }
             }
             let had: Vec<_> = run.had.iter().map(|h| h.0).collect();
@@ -875,9 +893,6 @@ pub(crate) fn sent_in(store: &loaf_store::Store, chat: ChatId, run: RunId) -> lo
 pub(crate) fn no_answer(state: Option<AskState>) -> Problem {
     match state { None => Problem::NotThere { what: "question".into() }, Some(AskState::Gone) => Problem::AskGone, Some(_) => Problem::AlreadyAnswered }
 }
-
-/// In a turn, or about to begin one. Also when the list says "your turn", for a message of which nobody knows whether it arrived.
-pub(crate) fn in_turn(c: &SavedChat) -> bool { c.status.in_turn() || c.line.state == loaf_core::status::ChatState::Working }
 
 /// Whether a stop has anything to stop.
 pub(crate) fn busy(s: &Status) -> bool { s.in_turn() || s.open_asks().next().is_some() || matches!(s.state(), loaf_core::status::ChatState::Working | loaf_core::status::ChatState::Waiting) }
