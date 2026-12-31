@@ -527,21 +527,26 @@ fn in_a_terminal(program: &str, args: &[&str]) -> Result<(), String> {
     }
     Ok(())
 }
-/// It stays open, so what went wrong can be read. With /s only the outermost quotes are taken off.
+/// It stays open, so what went wrong can be read. With /s only the outermost quotes are taken off. The variable keeps `cmd` from taking a program out of the
+/// folder it begins in, as the chats never do (`spawn.rs` in the keeper): that may be another one than theirs.
 #[cfg(windows)]
-fn in_cmd(program: &str, args: &[&str]) -> String { format!("/d /s /k \"\"{program}\" {}\"", args.join(" ")) }
+fn in_cmd(program: &str, args: &[&str]) -> String { format!("/d /s /k \"set \"NoDefaultCurrentDirectoryInExePath=1\"&\"{program}\" {}\"", args.join(" ")) }
 fn by_hand(why: &str, program: &str, args: &[&str]) -> String { format!("{why}. Run this in one yourself: {program} {}", args.join(" ")) }
+/// Each begins in the user's folder: the one this program was started in may be a stranger's project.
 #[cfg(unix)]
 fn terminals(program: &str, args: &[&str]) -> Vec<process::Command> {
-    let line = format!("'{}' {}", program.replace('\'', r"'\''"), args.join(" "));
-    let command = |p: &str, args: &[&str]| { let mut c = process::Command::new(p); c.args(args); c };
+    // Not with a backslash: between single quotes that means something else to fish than to the others.
+    let quoted = |t: &str| format!("'{}'", t.replace('\'', r#"'"'"'"#));
+    let line = format!("{} {}", quoted(program), args.join(" "));
+    let home = dirs::home_dir();
+    let command = |p: &str, args: &[&str]| { let mut c = process::Command::new(p); c.args(args); if let Some(h) = &home { c.current_dir(h); } c };
     if cfg!(target_os = "macos") {
         let script = format!("tell application \"Terminal\" to do script \"{}\"", line.replace('\\', r"\\").replace('"', "\\\""));
         return vec![command("/usr/bin/osascript", &["-e", &script, "-e", "tell application \"Terminal\" to activate"])];
     }
     // Through the user's own shell, as the engine looks for programs: one that was started from a menu lacks folders in its PATH.
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "sh".into());
-    let line = format!("exec sh -c '{}'", format!("{line}; echo; echo 'You can close this window.'; read _").replace('\'', r"'\''"));
+    let line = format!("exec sh -c {}", quoted(&format!("{line}; echo; echo 'You can close this window.'; read _")));
     [("x-terminal-emulator", "-e"), ("gnome-terminal", "--"), ("konsole", "-e"), ("xfce4-terminal", "-x"), ("kitty", "--"), ("alacritty", "-e"), ("xterm", "-e")].into_iter().map(|(p, run)| command(p, &[run, &shell, "-ilc", &line])).collect()
 }
 
@@ -908,15 +913,39 @@ pub(crate) mod tests {
         // The words after the terminal's own.
         #[cfg(unix)]
         let mut c = {
-            let c = terminals(program.to_str().unwrap(), &["auth", "login"]).pop().unwrap();
-            let mut words = c.get_args().map(ToOwned::to_owned).skip(1);
+            let all = terminals(program.to_str().unwrap(), &["auth", "login"]);
+            assert!(all.iter().all(|c| c.get_current_dir() == dirs::home_dir().as_deref()));
+            let mut words = all.last().unwrap().get_args().map(ToOwned::to_owned).skip(1);
             // On a Mac the line stands in a script; there only the quotes were looked at.
             if cfg!(target_os = "macos") { return; }
-            let mut run = process::Command::new(words.next().unwrap());
+            let (shell, words) = (words.next().unwrap(), words.collect::<Vec<_>>());
+            // The user may have any of these.
+            for other in ["bash", "zsh", "fish"] {
+                let Ok(out) = process::Command::new(other).args(&words).stdin(process::Stdio::null()).output() else { println!("{other} isn't there"); continue };
+                assert!(String::from_utf8_lossy(&out.stdout).contains("got auth login"), "{other}: {out:?}");
+                println!("{other} starts it");
+            }
+            let mut run = process::Command::new(shell);
             run.args(words);
             run
         };
         let out = c.stdin(process::Stdio::null()).output().unwrap();
         assert!(String::from_utf8_lossy(&out.stdout).contains("got auth login"), "{out:?}");
+    }
+
+    /// `cmd` looks in the folder it is in before all others, the chats never do: another program there would be signed in than the one they use.
+    #[cfg(windows)]
+    #[test]
+    fn a_sign_in_takes_no_program_from_the_folder_it_begins_in() {
+        use std::os::windows::process::CommandExt;
+        let dir = tempfile::tempdir().unwrap();
+        let [begins, tools] = ["home", "tools"].map(|d| dir.path().join(d));
+        for (d, says) in [(&begins, "another"), (&tools, "the right one")] { std::fs::create_dir(d).unwrap(); std::fs::write(d.join("claude.cmd"), format!("@echo {says}: %*\r\n")).unwrap(); }
+        let path = std::env::join_paths(std::iter::once(tools).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap()))).unwrap();
+        let mut c = process::Command::new("cmd.exe");
+        c.raw_arg(in_cmd("claude", &["auth", "login"])).creation_flags(0x0800_0000).current_dir(&begins).env("PATH", path).env_remove("NoDefaultCurrentDirectoryInExePath");
+        let out = c.stdin(process::Stdio::null()).output().unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert!(said.contains("the right one: auth login") && !said.contains("another"), "{out:?}");
     }
 }
