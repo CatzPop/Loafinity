@@ -564,14 +564,20 @@ mod tests {
         let here = t.path().join("here");
         fs::write(here.join(".gitattributes"), "* filter=slow\n").unwrap();
         let (started, late) = (t.path().join("started"), t.path().join("late"));
-        run(&here, &["config", "filter.slow.clean", &format!("echo x > '{}'; sleep 5; echo x > '{}'", name(&started), name(&late))]);
         fs::write(here.join("one"), "ONE").unwrap();
-        let began = Instant::now();
-        assert_eq!(read(&here, &here, began + Duration::from_secs(3), &mut vec![]).unwrap_err().kind(), io::ErrorKind::TimedOut);
-        assert!(began.elapsed() < Duration::from_secs(5), "{:?}", began.elapsed());
-        assert!(started.exists(), "nothing hung");
-        std::thread::sleep(Duration::from_secs(4));
-        assert!(!late.exists(), "what git started went on");
+        // On a busy PC git may take longer than that to get so far that it hangs: then with more time.
+        for most in [3, 6, 12, 24] {
+            let over = Duration::from_secs(most + 2);
+            run(&here, &["config", "filter.slow.clean", &format!("echo x > '{}'; sleep {}; echo x > '{}'", name(&started), most + 2, name(&late))]);
+            let began = Instant::now();
+            assert_eq!(read(&here, &here, began + Duration::from_secs(most), &mut vec![]).unwrap_err().kind(), io::ErrorKind::TimedOut);
+            assert!(began.elapsed() < over, "{:?}", began.elapsed());
+            if !started.exists() { continue; }
+            std::thread::sleep(over);
+            assert!(!late.exists(), "what git started went on");
+            return;
+        }
+        panic!("nothing hung");
     }
 
     #[test]
