@@ -27,7 +27,7 @@ fn the_program_saves_a_picture() {
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let small = image::open(&file).unwrap().into_rgba8();
     assert_eq!(small.dimensions(), (301, 200));
-    assert_eq!([small.get_pixel(0, 0), small.get_pixel(300, 199)], [&BACK; 2]);
+    assert_eq!([small.get_pixel(0, 0), small.get_pixel(0, 199)], [&BACK; 2], "at the left nothing stands, whatever the letters of the system");
     assert!(small.pixels().all(|p| p.0[3] == 0xff), "nothing shines through");
     assert!(bright(&small) > 50, "the text is there");
 
