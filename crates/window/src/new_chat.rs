@@ -538,8 +538,9 @@ fn terminals(program: &str, args: &[&str]) -> Vec<process::Command> {
     // Not with a backslash: between single quotes that means something else to fish than to the others.
     let quoted = |t: &str| format!("'{}'", t.replace('\'', r#"'"'"'"#));
     let line = format!("{} {}", quoted(program), args.join(" "));
-    let home = dirs::home_dir();
-    let command = |p: &str, args: &[&str]| { let mut c = process::Command::new(p); c.args(args); if let Some(h) = &home { c.current_dir(h); } c };
+    // One that isn't there would keep every terminal from starting.
+    let begins = dirs::home_dir().filter(|h| h.is_dir()).unwrap_or_else(|| "/".into());
+    let command = |p: &str, args: &[&str]| { let mut c = process::Command::new(p); c.args(args).current_dir(&begins); c };
     if cfg!(target_os = "macos") {
         let script = format!("tell application \"Terminal\" to do script \"{}\"", line.replace('\\', r"\\").replace('"', "\\\""));
         return vec![command("/usr/bin/osascript", &["-e", &script, "-e", "tell application \"Terminal\" to activate"])];
@@ -914,7 +915,7 @@ pub(crate) mod tests {
         #[cfg(unix)]
         let mut c = {
             let all = terminals(program.to_str().unwrap(), &["auth", "login"]);
-            assert!(all.iter().all(|c| c.get_current_dir() == dirs::home_dir().as_deref()));
+            assert!(all.iter().all(|c| c.get_current_dir() == Some(&dirs::home_dir().filter(|h| h.is_dir()).unwrap_or_else(|| "/".into()))));
             let mut words = all.last().unwrap().get_args().map(ToOwned::to_owned).skip(1);
             // On a Mac the line stands in a script; there only the quotes were looked at.
             if cfg!(target_os = "macos") { return; }
