@@ -48,7 +48,7 @@ impl View {
         let (tx, shared) = (todo.downgrade(), known.clone());
         let git = Git::new(Box::new(move |project, line| if let Some(t) = tx.upgrade() { t.send(Todo::Git(project, line)).ok(); }));
         let thread = std::thread::Builder::new().name("view".into()).spawn(move || {
-            let w = Worker { o: options, shared, changed: Box::new(changed), known: Known::default(), dirty: false, list_dirty: false, shown: Instant::now(), todo: rx, follow: BTreeMap::new(), out: None, looks: HashMap::new(), follows: 0, sent: HashMap::new(), next_start: Instant::now(), again: false, pause: GRACE, finish: None, git };
+            let w = Worker { o: options, shared, changed: Box::new(changed), known: Known::default(), dirty: false, list_dirty: false, shown: Instant::now(), todo: rx, follow: BTreeMap::new(), out: None, looks: HashMap::new(), follows: 0, sent: HashMap::new(), next_start: Instant::now(), again: false, since: Instant::now(), started: None, told_to_quit: false, pause: GRACE, finish: None, git };
             runtime.block_on(w.run());
         })?;
         Ok(Self { todo, known, thread })
@@ -79,7 +79,7 @@ impl View {
 
 /// How far a chat that is shown is on this connection.
 #[derive(Default)]
-struct Follow { /** One that was left and is shown again is another one: old answers don't count for it. */ nr: u64, state: Step, older: bool, page: Option<u32>, /** Events are wanted from here on. */ reach: Option<u64>, holes: u8 }
+struct Follow { /** One that was left and is shown again is another one: old answers don't count for it. */ nr: u64, state: Step, older: bool, page: Option<u32>, /** So often in a row the connection was lost before a page came. */ lost: u8, /** Events are wanted from here on. */ reach: Option<u64>, holes: u8 }
 #[derive(Default, PartialEq)]
 enum Step { #[default] Not, Reading, All }
 
@@ -113,6 +113,12 @@ struct Worker {
     /// The user wants to try again now, so nothing is waited for.
     again: bool,
     pause: Duration,
+    /// Since when it is tried to get to an engine.
+    since: Instant,
+    /// When this view started one that hasn't said hello yet.
+    started: Option<Instant>,
+    /// An engine was told to quit, and the connection was lost before its answer.
+    told_to_quit: bool,
     finish: Option<Instant>,
     git: Git,
 }
@@ -133,7 +139,7 @@ impl Worker {
     // The connection
 
     async fn connect(&mut self) -> Option<(Reader, Writer, VecDeque<FromEngine>)> {
-        let began = Instant::now();
+        self.since = Instant::now();
         // Since when somebody listens and doesn't talk with us.
         let mut silent = None;
         loop {
@@ -148,22 +154,27 @@ impl Worker {
             if self.known.link == Link::Ended { continue; }
             let pause = match greeted {
                 Greeted::Here { link, engine, picture } => { self.hello(engine, *picture); return Some((link.from, link.to, link.early)); }
+                // It ends, or can't run.
+                Greeted::HungUp(Some(_)) if self.quit() => continue,
                 Greeted::HungUp(Some(why)) => { self.trouble(why); 1000 }
                 Greeted::HungUp(None) => { if silent.get_or_insert_with(Instant::now).elapsed() > PATIENCE { self.trouble("the engine hangs up at once".into()); } 100 }
                 Greeted::Failed(e) => { self.trouble(format!("{e:#}")); 2000 }
                 Greeted::CannotReach(e) if e.kind() == io::ErrorKind::NotFound => {
+                    // One that was just started may not listen yet.
+                    let coming = self.started.is_some_and(|s| s.elapsed() < PATIENCE);
+                    if !coming && self.quit() { continue; }
                     let nobody = || format!("the engine isn't running (nobody listens on {pipe})");
                     match &self.o.engine {
                         None => self.trouble(nobody()),
                         Some(engine) if Instant::now() >= self.next_start => {
                             self.next_start = Instant::now() + self.pause;
                             self.pause = (self.pause * 2).min(MOST);
-                            if let Err(e) = engine.start(&pipe) { self.trouble(format!("the engine can't be started: {e}")); }
+                            match engine.start(&pipe) { Ok(()) => self.started = Some(Instant::now()), Err(e) => self.trouble(format!("the engine can't be started: {e}")) }
                         }
-                        Some(_) if began.elapsed() > PATIENCE && self.known.link == Link::Coming => self.trouble(nobody()),
+                        Some(_) if self.since.elapsed() > PATIENCE && self.known.link == Link::Coming => self.trouble(nobody()),
                         Some(_) => {}
                     }
-                    if began.elapsed() > PATIENCE { 500 } else { 50 }
+                    if self.since.elapsed() > PATIENCE { 500 } else { 50 }
                 }
                 // For a moment it may only be letting somebody else in.
                 Greeted::CannotReach(_) if silent.get_or_insert_with(Instant::now).elapsed() < GRACE => 50,
@@ -171,6 +182,15 @@ impl Worker {
             };
             if !self.wait(Some(Duration::from_millis(pause))).await { return None; }
         }
+    }
+
+    /// There is no engine that could do it. `true`: the user wants it to quit, and that is so now. Nobody is started only for that, unless all chats are
+    /// to be stopped and no engine was told so yet.
+    fn quit(&mut self) -> bool {
+        let quit: Vec<_> = self.known.asked.iter().filter(|(_, a)| a.how == How::OnItsWay).filter_map(|(id, a)| match a.command { Command::Quit { stop_chats } if !stop_chats || self.told_to_quit => Some((*id, stop_chats)), _ => None }).collect();
+        for (id, stop_chats) in &quit { if *stop_chats { self.set_how(*id, How::NoAnswer); } else { self.drop_asked(*id); } }
+        if !quit.is_empty() { self.end(); }
+        !quit.is_empty()
     }
 
     fn trouble(&mut self, why: String) { let l = Link::Trouble { why }; if self.known.link != l { self.known.link = l; self.dirty = true; } }
@@ -241,6 +261,7 @@ impl Worker {
 
     /// The whole picture anew.
     fn hello(&mut self, engine: String, p: Picture) {
+        (self.started, self.told_to_quit) = (None, false);
         let k = &mut self.known;
         (k.link, k.told) = (Link::On { engine }, true);
         k.chats = Arc::new(p.chats.into_iter().map(|c| (c.id, Arc::new(c))).collect());
@@ -263,18 +284,20 @@ impl Worker {
     fn lost(&mut self, why: Option<String>) {
         if let Some(why) = why { tracing::info!("the engine is lost: {why}"); }
         self.out = None;
-        // A page that never came may have been too much for one line.
+        // A page that never comes may be too much for one line.
         for (l, ..) in std::mem::take(&mut self.looks).into_values() {
-            if let Look::Newest(c) | Look::Older(c) = l && let Some(f) = self.follow.get_mut(&c) { f.page = Some((f.page.unwrap_or(PAGE) / 4).max(1)); }
+            if let Look::Newest(c) | Look::Older(c) = l && let Some(f) = self.follow.get_mut(&c) {
+                f.lost += 1;
+                if f.lost > 1 { (f.page, f.lost) = (Some((f.page.unwrap_or(PAGE) / 4).max(1)), 0); }
+            }
         }
         for f in self.follow.values_mut() { (f.state, f.older, f.holes) = (Step::Not, false, 0); }
         self.sent.clear();
         self.dirty = true;
         if self.known.link == Link::Ended { return; }
         self.known.link = Link::Coming;
-        // Not asked again: the next engine isn't meant.
-        let quit: Vec<_> = self.known.asked.iter().filter(|(_, a)| a.how == How::OnItsWay).filter_map(|(id, a)| match a.command { Command::Quit { stop_chats } => Some((*id, stop_chats)), _ => None }).collect();
-        for (id, stop_chats) in quit { if stop_chats { self.set_how(id, How::NoAnswer); } else { self.drop_asked(id); } self.end(); }
+        // Whether it did is seen when it is looked for. One that is still there is asked again, and a next one knows from the history that it isn't meant.
+        self.told_to_quit = self.known.asked.values().any(|a| a.how == How::OnItsWay && matches!(a.command, Command::Quit { .. }));
     }
 
     /// This screen told the engine to quit, and it did.
@@ -313,10 +336,11 @@ impl Worker {
             Todo::Do { id, command, keep } => {
                 if let Command::KeepSetting { screen, name, value } = &command && *screen == self.o.screen { self.set_setting(name, value.clone()); }
                 let how = if self.known.link == Link::Ended { How::Refused(Problem::Failed { text: "the engine was told to quit".into() }) } else { How::OnItsWay };
-                let (on, quit) = (how == How::OnItsWay, matches!(command, Command::Quit { stop_chats: false }));
+                let on = how == How::OnItsWay;
                 Arc::make_mut(&mut self.known.asked).insert(id, Arc::new(Asked { command: command.clone(), since: std::time::Instant::now(), how, keep, landed: false }));
-                // Nobody is started only to be told to quit.
-                if quit && on && self.out.is_none() { self.drop_asked(id); self.end(); } else if on { self.give(id, command); }
+                // Whether there is an engine to quit is looked at once more, and now.
+                if matches!(command, Command::Quit { .. }) && self.out.is_none() { self.again = true; }
+                if on { self.give(id, command); }
             }
             // One that went out already is done all the same.
             Todo::Forget(id) => { self.drop_asked(id); }
@@ -338,8 +362,9 @@ impl Worker {
             Todo::Older(chat) => return self.older(chat),
             Todo::Reach(chat, seq) => { if let Some(f) = self.follow.get_mut(&chat) { f.reach = Some(seq); } return self.complete(chat); }
             Todo::Again => {
-                (self.next_start, self.pause) = (Instant::now(), GRACE);
+                (self.next_start, self.since, self.pause) = (Instant::now(), Instant::now(), GRACE);
                 if self.out.is_none() { (self.known.link, self.again) = (Link::Coming, true); }
+                if self.known.settings.is_none() { self.look(Look::Settings, Command::ScreenSettings { screen: self.o.screen.clone() }); }
                 for (chat, f) in &mut self.follow { if f.state == Step::Not { f.holes = 0; if let Some(o) = self.known.open.get_mut(chat) { Arc::make_mut(o).trouble = None; } } }
                 for chat in self.follow.iter().filter(|(_, f)| f.state == Step::Not).map(|(c, _)| *c).collect::<Vec<_>>() { self.read(chat); }
             }
@@ -419,7 +444,7 @@ impl Worker {
     fn landed(&mut self, chat: ChatId, message: MessageId, text: &str, attachments: &[Attachment]) {
         let is_this = |a: &Asked| matches!(&a.command, Command::Send { chat: c, text: t, attachments: x, .. } if *c == chat && t == text && x == attachments);
         if let Some(id) = self.known.asked.iter().find(|(_, a)| a.how == How::Saved(message)).map(|(id, _)| *id) { return self.saved(id, message); }
-        let first = self.known.asked.iter().find(|(_, a)| a.how == How::OnItsWay && !a.landed && is_this(a)).map(|(id, _)| *id);
+        let first = self.known.asked.iter().find(|(_, a)| matches!(a.how, How::OnItsWay | How::NoAnswer) && !a.landed && is_this(a)).map(|(id, _)| *id);
         if let Some(a) = first.and_then(|id| Arc::make_mut(&mut self.known.asked).get_mut(&id)) { Arc::make_mut(a).landed = true; }
     }
     /// The engine has this message, and it is among the events that are here, or its chat isn't shown.
@@ -478,6 +503,7 @@ impl Worker {
         if self.follow.get(&chat).is_none_or(|f| f.nr != nr) { return; }
         match (look, result) {
             (Look::Newest(_), Ok(Reply::Events { events, more })) => {
+                if let Some(f) = self.follow.get_mut(&chat) { f.lost = 0; }
                 self.with(chat, |o| o.begin(events, more));
                 // What was saved before this answer is in the history now, though maybe further back than this page.
                 let there: Vec<_> = self.known.asked.iter().filter_map(|(id, a)| match (&a.how, &a.command) { (How::Saved(m), Command::Send { chat: c, .. }) if *c == chat => Some((*id, *m)), _ => None }).collect();
@@ -487,14 +513,14 @@ impl Worker {
             }
             (Look::Check(_), Ok(Reply::Events { events, .. })) => {
                 // Another history, for example an older copy that was put back.
-                if self.known.open.get(&chat).and_then(|o| o.events.last()).is_some_and(|ours| events.last() != Some(&**ours)) { self.with(chat, |o| *o = OpenChat::default()); return self.read(chat); }
+                if self.known.open.get(&chat).and_then(|o| o.events.last()).is_some_and(|ours| events.last().is_none_or(|e| (e.pos, e.seq, e.at, &e.origin) != (ours.pos, ours.seq, ours.at, &ours.origin))) { self.with(chat, |o| *o = OpenChat::default()); return self.read(chat); }
                 self.watch(chat);
                 self.complete(chat);
             }
             (Look::Older(_), Ok(Reply::Events { events, more })) => {
                 let mut fits = true;
                 self.with(chat, |o| { o.trouble = None; fits = o.add_older(events, more); });
-                if let Some(f) = self.follow.get_mut(&chat) { f.older = false; }
+                if let Some(f) = self.follow.get_mut(&chat) { (f.older, f.lost) = (false, 0); }
                 if fits { self.complete(chat); }
             }
             (Look::Watch(_), Ok(_)) => { self.with(chat, |o| { o.trouble = None; o.writing_is_old(); }); if let Some(f) = self.follow.get_mut(&chat) { f.state = Step::All; } }

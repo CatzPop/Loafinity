@@ -64,8 +64,15 @@ fn start(program: &std::path::Path, more: &[(OsString, OsString)]) -> io::Result
     let mut c = Command::new(program);
     c.envs(more.iter().cloned()).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     if let Some(home) = program.parent() { c.current_dir(home); }
+    // Open files of this program that Rust didn't open would stay open as long as the engine lives, as in `spawn.rs` of the keeper.
+    let mut most = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    // SAFETY: it only writes in there.
+    let most = if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut most) } == 0 { most.rlim_cur.min(1 << 16) as i32 } else { 1 << 16 };
     // SAFETY: needs no memory and no lock.
-    unsafe { c.pre_exec(|| if libc::setsid() < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }) };
+    unsafe { c.pre_exec(move || {
+        for f in 3..most { libc::fcntl(f, libc::F_SETFD, libc::FD_CLOEXEC); }
+        if libc::setsid() < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
+    }) };
     let mut child = c.spawn()?;
     // Else it stays in the system's list after its end, for as long as this program runs.
     std::thread::spawn(move || child.wait());

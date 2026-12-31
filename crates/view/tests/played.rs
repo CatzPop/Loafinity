@@ -189,3 +189,44 @@ async fn quitting_without_an_engine_and_finishing() {
     eye.finish(Duration::from_secs(20));
     assert!(e.state().done.contains(&setting(7)));
 }
+
+/// Without a connection it isn't known yet whether an engine runs, so it must not be said that it has quit.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_engine_is_told_to_quit_also_while_the_connection_is_made() {
+    let quits = |e: &Engine| e.state().done.iter().filter(|c| matches!(c, Command::Quit { .. })).count();
+    for stop_chats in [false, true] {
+        let e = Engine::start();
+        e.state().slow_hello = Some(Duration::from_secs(1));
+        let eye = Eye::new(&e.pipe, None);
+        eye.tell(Command::Quit { stop_chats });
+        eye.until("quit", |k| k.link == Link::Ended && k.asked.is_empty());
+        assert_eq!(quits(&e), 1);
+        // The answer gets lost, and it is still there: it is asked again.
+        let e = Engine::start();
+        let (chat, eye) = shown(&e).await;
+        { let mut s = e.state(); s.hang_up_before_answer = true; s.refuse = Some(Problem::Failed { text: "one can't be ended".into() }); }
+        let id = eye.tell(Command::Quit { stop_chats });
+        let k = eye.until("refused", |k| k.asked.get(&id).is_some_and(|a| matches!(a.how, How::Refused(_))));
+        assert!(matches!(k.link, Link::On { .. }) && events(&k, chat) == 1);
+    }
+}
+
+/// Nobody answered it before the engine was told to quit, and it had been done all the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_without_an_answer_that_turns_up_is_not_shown_twice() {
+    let mut e = Engine::start();
+    let (chat, eye) = shown(&e).await;
+    { let mut s = e.state(); s.hang_up_before_answer = true; s.bye_after_command = Some("it ends".into()); }
+    eye.say(chat, "saved", When::Soon);
+    e.until("saved", |s| s.events.len() == 2).await;
+    eye.tell(Command::Quit { stop_chats: false });
+    let k = eye.until("quit", |k| k.link == Link::Ended);
+    assert_eq!(k.sending(chat).count(), 1);
+    e.down().await;
+    e.state().bye = None;
+    e.up();
+    eye.again();
+    let k = eye.until("it is there", |k| events(k, chat) == 2);
+    assert_eq!(k.sending(chat).count(), 0);
+    eye.check(true);
+}
