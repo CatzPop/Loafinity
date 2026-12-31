@@ -36,6 +36,8 @@ pub enum Go {
     /// Another tab of the pane this chat is in.
     Tab(ChatId, Tab),
     Page(Page),
+    /// What is still to be kept goes to the engine first, as after it that takes nothing more.
+    Quit { stop_chats: bool },
 }
 
 pub struct Here<'a> {

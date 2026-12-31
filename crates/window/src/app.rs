@@ -46,6 +46,8 @@ pub struct App {
     wide: f32,
     /// What the keyboard is at.
     focus: Option<Id>,
+    /// The window is in the tray; what the keyboard was at before that.
+    away_from: Option<Option<Id>>,
     /// For so many frames it doesn't say which pane is in use: an arrow key of a shortcut moves it too.
     quiet: u8,
     /// What the bars told the engine and when, to say when it isn't done.
@@ -67,7 +69,7 @@ enum Bar { Tab(Tab), Split, Close, Rename, Named(String), PutAway, Reopen, Delet
 
 impl App {
     pub fn new(engine: Engine) -> Self {
-        Self { engine, open: Kept::default(), page: Page::Chats, was: None, kept: None, changed: None, away: None, unread: None, waits: false, alone: Panes::default(), chose: false, wide: f32::INFINITY, focus: None, quiet: 0, told: vec![], place: None, looking: BTreeMap::new(), shown: vec![], rename: None, delete: None, screens: Screens::default() }
+        Self { engine, open: Kept::default(), page: Page::Chats, was: None, kept: None, changed: None, away: None, unread: None, waits: false, alone: Panes::default(), chose: false, wide: f32::INFINITY, focus: None, away_from: None, quiet: 0, told: vec![], place: None, looking: BTreeMap::new(), shown: vec![], rename: None, delete: None, screens: Screens::default() }
     }
 
     pub fn go(&mut self, to: Go, known: &Known) {
@@ -86,6 +88,11 @@ impl App {
             }
             Go::Tab(c, tab) => { (self.page, self.chose) = (Page::Chats, true); self.open.panes.tab(c, tab); }
             Go::Page(p) => self.page = p,
+            Go::Quit { stop_chats } => {
+                self.keep(None);
+                self.screens.compose.keep(known, &self.engine, None);
+                self.engine.tell(Command::Quit { stop_chats });
+            }
         }
         self.settle(known);
     }
@@ -197,6 +204,15 @@ impl App {
         let (mut bars, mut place) = (vec![], Rect::NOTHING);
         self.screens.system.frame(ctx, &mut here);
         self.screens.compose.frame(ctx, &here);
+        if self.screens.system.hidden() {
+            let go = here.go;
+            self.away_from.get_or_insert(self.focus);
+            for go in go { self.go(go, known); }
+            self.show();
+            return self.keep(Some(ctx));
+        }
+        // egui forgets it when it isn't drawn.
+        if let Some(Some(id)) = self.away_from.take() { ctx.memory_mut(|m| m.request_focus(id)); }
         egui::CentralPanel::default().frame(egui::Frame::new().fill(BACK)).show(ctx, |ui| {
             let all = ui.max_rect();
             if !known.told { return waiting(ui, &here, all); }
@@ -330,6 +346,8 @@ fn border(ui: &Ui, id: impl std::hash::Hash, x: f32, y: egui::Rangef, back: impl
 
 /// Before any engine told anything: an empty list would be a lie.
 fn waiting(ui: &mut Ui, here: &Here, all: Rect) {
+    // Without a word it would go out much later, when there is an engine again.
+    if settings::quit_trouble(here.known).is_some() { return part(ui, "quit", Rect::from_center_size(all.center(), vec2(all.width().min(620.0) - 2.0 * EDGES, 140.0)), |ui| { settings::quit_notice(ui, here); }); }
     part(ui, "waiting", Rect::from_center_size(all.center(), vec2(all.width().min(620.0) - 2.0 * EDGES, 140.0)), |ui| match &here.known.link {
         Link::Trouble { why } => {
             ui.label(title("The engine isn't there"));

@@ -4,14 +4,15 @@
 //! with a real engine behind it.
 //!
 //! Closing the window puts it in the tray; without a tray, or where a window can't be hidden (Wayland), the program ends. Chats go on either way.
-//! A hidden window gets no frames from Windows, so a timer gives it one when something changed: the sound and the tray need them.
+//! A hidden window gets no frames from Windows, so a timer gives it one when something changed: the sound and the tray need them. In those nothing is
+//! drawn (`App::frame`), else each mark that moves would cost a whole picture that nobody sees.
 //!
 //! The window can be another one after a while, when the graphics card was lost (`main.rs`): what is in here goes on, and so does the icon in the tray.
 
 use crate::{here::*, settings};
 use anyhow::{Context as _, Result, bail};
 use egui::{Context, ViewportCommand};
-use loaf_core::{command::{ChatLine, Command}, ids::{AskId, ChatId}, status::ChatState};
+use loaf_core::{command::{ChatLine, Command}, ids::{AskId, ChatId, CommandId}, status::ChatState};
 use loaf_view::{How, Known, Link};
 use std::{collections::BTreeMap, fs::{File, OpenOptions, TryLockError}, sync::{Mutex, MutexGuard, OnceLock, PoisonError, atomic::{AtomicBool, Ordering}}, time::{Duration, Instant}};
 
@@ -64,7 +65,8 @@ pub fn begin(at_login: bool, folder: &std::path::Path, pipe: &str) -> Result<boo
     OUTSIDE.set(Outside { lock, at_login, ctx: Mutex::default(), wants: Mutex::default(), login: Mutex::default(), leaving: AtomicBool::new(false), given_up: tokio::sync::Notify::new() }).ok().context("begun twice")?;
     let outside = OUTSIDE.get().context("not begun")?;
     std::thread::Builder::new().name("one copy".into()).spawn(move || if let Err(e) = runtime.block_on(listen(&pipe, || outside.comes(), &outside.given_up)) { tracing::warn!("another copy can't call this one: {e}"); })?;
-    login(None);
+    // One that the system started is where it should be.
+    login(if at_login || cfg!(debug_assertions) { Start::Look } else { Start::Renew });
     Ok(true)
 }
 
@@ -116,23 +118,29 @@ async fn listen(pipe: &str, comes: impl Fn() -> bool, given_up: &tokio::sync::No
 /// `None`: this is no program that has a say in it, but a test or a picture.
 pub(crate) fn at_login() -> Option<Login> { OUTSIDE.get().map(|o| held(&o.login).clone()) }
 
-/// Looks whether the program starts with the computer, after changing it to `on`. Beside the window: it is a file or the registry.
-pub(crate) fn login(on: Option<bool>) {
+/// What to do about starting with the computer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Start { Look, /** When it is on: from now on this program, as an older one may be moved or gone. */ Renew, Set(bool) }
+
+/// Does it for the program of this name, and gives whether it starts now.
+fn start_with_computer(name: &str, what: Start) -> Result<bool> {
+    let program = std::env::current_exe()?;
+    let mut b = auto_launch::AutoLaunchBuilder::new();
+    b.set_app_name(name).set_app_path(program.to_str().context("the folder of the program has a name that can't be written down")?).set_args(&[AT_LOGIN]);
+    b.set_windows_enable_mode(auto_launch::WindowsEnableMode::CurrentUser).set_macos_launch_mode(auto_launch::MacOSLaunchMode::LaunchAgent).set_linux_launch_mode(auto_launch::LinuxLaunchMode::XdgAutostart);
+    let auto = b.build()?;
+    match what { Start::Set(true) => auto.enable()?, Start::Set(false) => auto.disable()?, Start::Renew if auto.is_enabled()? => auto.enable()?, Start::Renew | Start::Look => {} }
+    Ok(auto.is_enabled()?)
+}
+
+/// Looks whether the program starts with the computer, or changes it first. Beside the window: it is a file or the registry.
+pub(crate) fn login(what: Start) {
     let Some(o) = OUTSIDE.get() else { return };
     std::thread::spawn(move || {
         // One after the other, so the last click counts.
         static ONE: Mutex<()> = Mutex::new(());
         let _one = held(&ONE);
-        let done = (|| {
-            let program = std::env::current_exe()?;
-            let mut b = auto_launch::AutoLaunchBuilder::new();
-            b.set_app_name(NAME).set_app_path(program.to_str().context("the folder of the program has a name that can't be written down")?).set_args(&[AT_LOGIN]);
-            b.set_windows_enable_mode(auto_launch::WindowsEnableMode::CurrentUser).set_macos_launch_mode(auto_launch::MacOSLaunchMode::LaunchAgent).set_linux_launch_mode(auto_launch::LinuxLaunchMode::XdgAutostart);
-            let auto = b.build()?;
-            match on { Some(true) => auto.enable()?, Some(false) => auto.disable()?, None => {} }
-            anyhow::Ok(auto.is_enabled()?)
-        })();
-        *held(&o.login) = match done { Ok(on) => Login::Is(on), Err(e) => Login::Trouble(format!("{e:#}")) };
+        *held(&o.login) = match start_with_computer(NAME, what) { Ok(on) => Login::Is(on), Err(e) => Login::Trouble(format!("{e:#}")) };
         o.wake();
     });
 }
@@ -163,7 +171,7 @@ pub(crate) fn leave(ctx: &Context) {
 }
 
 /// The quit that was asked and isn't done yet.
-pub(crate) fn quitting(known: &Known) -> Option<(loaf_core::ids::CommandId, bool, &loaf_view::Asked)> {
+pub(crate) fn quitting(known: &Known) -> Option<(CommandId, bool, &loaf_view::Asked)> {
     known.asked.iter().rev().find_map(|(id, a)| match a.command { Command::Quit { stop_chats } if !matches!(a.how, How::Done(_)) => Some((*id, stop_chats, &**a)), _ => None })
 }
 
@@ -177,10 +185,14 @@ pub struct State {
     /** Not in the tray yet, but it belongs there: started at login, or the window before this one was there. */ to_hide: bool,
     hidden: bool,
     window: Option<Context>,
-    told_of_quit: bool,
+    /// The refused quit the window came up for.
+    told_of_quit: Option<CommandId>,
 }
 
 impl State {
+    /// In the tray: nothing has to be drawn.
+    pub fn hidden(&self) -> bool { self.hidden }
+
     /// Before anything is drawn.
     pub fn frame(&mut self, ctx: &Context, here: &mut Here) {
         if let Some(size) = settings::text_size(here.known) && ctx.zoom_factor() != size.factor() { size.set(ctx); }
@@ -192,18 +204,21 @@ impl State {
                 match std::env::var_os("LOAF_TRAY") { Some(t) if t == "off" => {} Some(t) if t == "unseen" => self.no_icon = true, _ => self.tray.begin(o) }
             }
             self.to_hide = if first { o.at_login } else { self.hidden || self.to_hide };
+            // eframe shows each window after its first frame, before it hears that it has to hide.
+            if self.to_hide { frames::unseen(true); }
         }
-        self.tray.show(here.known.list.your_turn.len());
+        // Without a taskbar, as just after the login, it doesn't take it.
+        if !self.tray.show(here.known.list.your_turn.len()) { ctx.request_repaint_after(Duration::from_secs(2)); }
 
-        let now = Heard::of(here.known);
-        if let Some(now) = now {
+        // While nobody knows whether the user wants sounds, they wait.
+        if let (Some(now), Some(on)) = (Heard::of(here.known), settings::sound(here.known)) {
             let looks_at = here.open.filter(|_| ctx.input(|i| i.focused));
-            if let Some(sound) = self.heard.as_ref().and_then(|h| now.since(h, looks_at)) && settings::sound(here.known) { chime(sound); }
+            if let Some(sound) = self.heard.as_ref().and_then(|h| now.since(h, looks_at)) && on { chime(sound); }
             self.heard = Some(now);
         }
 
         for w in std::mem::take(&mut *held(&o.wants)) {
-            match w { Want::Open => self.open(ctx), Want::Quit { stop_chats } => { here.tell(Command::Quit { stop_chats }); } }
+            match w { Want::Open => self.open(ctx), Want::Quit { stop_chats } => here.go(Go::Quit { stop_chats }) }
         }
         self.quit(ctx, here);
         let (there, leaving) = ((self.no_icon || self.tray.there()) && can_hide(), o.leaving.load(Ordering::Relaxed));
@@ -212,7 +227,7 @@ impl State {
             else { o.leaving.store(true, Ordering::Relaxed); vanish(ctx); }
         } else if self.to_hide && !leaving {
             // Once: each time asks for another frame.
-            if there { self.hide(ctx); self.to_hide = false; } else if self.tray.none() || !can_hide() { self.to_hide = false; }
+            if there { self.hide(ctx); self.to_hide = false; } else if self.tray.none() || !can_hide() { self.to_hide = false; frames::unseen(false); }
         }
     }
 
@@ -222,6 +237,7 @@ impl State {
         tracing::debug!("out of the tray");
         (self.to_hide, self.hidden) = (false, false);
         frames::keep(false);
+        frames::unseen(false);
         for c in [ViewportCommand::Visible(true), ViewportCommand::Minimized(false), ViewportCommand::Focus] { ctx.send_viewport_cmd(c); }
     }
 
@@ -229,7 +245,7 @@ impl State {
         let ended = here.known.link == Link::Ended;
         if ended && !std::mem::replace(&mut self.ended, ended) { return leave(ctx); }
         self.ended = ended;
-        let Some((_, stop_chats, asked)) = quitting(here.known) else { self.told_of_quit = false; return };
+        let Some((id, stop_chats, asked)) = quitting(here.known) else { return };
         let refused = asked.how != How::OnItsWay;
         // With nobody to talk with, chats go on by themselves, as the user wants. To stop them takes an engine.
         let alone = !matches!(here.known.link, Link::On { .. });
@@ -240,7 +256,7 @@ impl State {
             if !stop_chats { return leave(ctx); }
         }
         // Asked in the tray, it must be seen that it didn't work.
-        if !std::mem::replace(&mut self.told_of_quit, true) { self.open(ctx); here.go(Go::Page(Page::Settings)); }
+        if self.told_of_quit.replace(id) != Some(id) { self.open(ctx); here.go(Go::Page(Page::Settings)); }
     }
 }
 
@@ -263,8 +279,8 @@ struct Heard { wants: BTreeMap<ChatId, Vec<AskId>>, finished: Vec<ChatId> }
 impl Heard {
     fn of(known: &Known) -> Option<Self> {
         if !known.told { return None; }
-        let all = || known.chats.values().filter(|c| !c.paused);
-        let finished = |c: &&std::sync::Arc<ChatLine>| c.unseen && matches!(c.state, ChatState::Done | ChatState::Stopped);
+        let all = || known.chats.values();
+        let finished = |c: &&std::sync::Arc<ChatLine>| !c.paused && c.unseen && matches!(c.state, ChatState::Done | ChatState::Stopped);
         Some(Self { wants: all().filter(|c| c.state == ChatState::YourTurn).map(|c| (c.id, c.asks.iter().map(|a| a.id.clone()).collect())).collect(), finished: all().filter(finished).map(|c| c.id).collect() })
     }
     /// What there is to hear since `old`. A chat that finishes under the eyes of the user makes no sound, one that asks always does.
@@ -296,22 +312,41 @@ fn notes(sound: Sound) -> Vec<f32> {
     }).collect()
 }
 
+/// What plays, and what comes after it.
+#[derive(Default)]
+struct Plays { now: Option<Sound>, then: Option<Sound> }
+impl Plays {
+    /// `true`: it can begin. Else it comes later, when it says more than the one that plays.
+    fn wants(&mut self, s: Sound) -> bool {
+        let Some(now) = self.now else { self.now = Some(s); return true };
+        if s > now { self.then = Some(s); }
+        false
+    }
+    fn next(&mut self) -> Option<Sound> { self.now = self.then.take(); self.now }
+}
+
 /// On a thread of its own, one at a time. Without a sound device there is none.
 fn chime(sound: Sound) {
-    static PLAYS: AtomicBool = AtomicBool::new(false);
-    if PLAYS.swap(true, Ordering::Relaxed) { return; }
+    static PLAYS: Mutex<Plays> = Mutex::new(Plays { now: None, then: None });
+    tracing::debug!("sound: {sound:?}");
+    if !held(&PLAYS).wants(sound) { return; }
+    // For tests: all of it, but nobody hears it.
+    let loud = if std::env::var_os("LOAF_SOUND").is_some_and(|s| s == "unheard") { 0.0 } else { 1.0 };
     std::thread::spawn(move || {
-        let play = || -> Result<()> {
+        let play = |sound| -> Result<()> {
             let mut out = rodio::DeviceSinkBuilder::open_default_sink()?;
             out.log_on_drop(false);
             let one = std::num::NonZero::new(1).context("no channel")?;
             let player = rodio::Player::connect_new(out.mixer());
-            player.append(rodio::buffer::SamplesBuffer::new(one, std::num::NonZero::new(RATE).context("no rate")?, notes(sound)));
+            player.append(rodio::buffer::SamplesBuffer::new(one, std::num::NonZero::new(RATE).context("no rate")?, notes(sound).into_iter().map(|n| n * loud).collect::<Vec<_>>()));
             player.sleep_until_end();
             Ok(())
         };
-        if let Err(e) = play() { tracing::info!("no sound: {e:#}"); }
-        PLAYS.store(false, Ordering::Relaxed);
+        let mut next = Some(sound);
+        while let Some(s) = next {
+            match play(s) { Ok(()) => tracing::debug!("it sounded: {s:?}"), Err(e) => tracing::info!("no sound: {e:#}") }
+            next = held(&PLAYS).next();
+        }
     });
 }
 
@@ -359,11 +394,13 @@ mod tray {
         pub fn there(&self) -> bool { self.icon.is_some() }
         /// There is none, and none will come.
         pub fn none(&self) -> bool { !self.there() }
-        pub fn show(&mut self, your_turn: usize) {
-            let Some(i) = &self.icon else { return };
-            if self.shown.replace(your_turn) == Some(your_turn) { return; }
-            i.set_tooltip(Some(says(your_turn))).ok();
-            i.set_icon(Icon::from_rgba(icon(your_turn > 0), ICON, ICON).ok()).ok();
+        /// `false`: try again later.
+        pub fn show(&mut self, your_turn: usize) -> bool {
+            let Some(i) = &self.icon else { return true };
+            if self.shown == Some(your_turn) { return true; }
+            let done = i.set_tooltip(Some(says(your_turn))).is_ok() && i.set_icon(Icon::from_rgba(icon(your_turn > 0), ICON, ICON).ok()).is_ok();
+            if done { self.shown = Some(your_turn); }
+            done
         }
     }
 }
@@ -372,7 +409,7 @@ mod tray {
 mod tray {
     use super::*;
     use ksni::blocking::{Handle, TrayMethods};
-    use std::sync::Arc;
+    use std::sync::{Arc, atomic::AtomicUsize};
 
     struct Item { o: &'static Outside, your_turn: usize }
     impl ksni::Tray for Item {
@@ -392,7 +429,7 @@ mod tray {
 
     /// `None` in it: this desktop has no tray. Asking takes a moment, so it is done beside the window.
     #[derive(Default)]
-    pub struct Tray { icon: Arc<OnceLock<Option<Handle<Item>>>>, shown: Option<usize> }
+    pub struct Tray { icon: Arc<OnceLock<Option<Handle<Item>>>>, shown: Option<usize>, newest: Arc<AtomicUsize> }
 
     impl Tray {
         pub fn begin(&mut self, o: &'static Outside) {
@@ -407,11 +444,15 @@ mod tray {
         pub fn there(&self) -> bool { self.handle().is_some() }
         /// There is none, and none will come.
         pub fn none(&self) -> bool { self.icon.get().is_some() && !self.there() }
-        pub fn show(&mut self, your_turn: usize) {
-            let Some(h) = self.handle().cloned() else { return };
-            if self.shown.replace(your_turn) == Some(your_turn) { return; }
-            // It waits for the tray's own thread.
-            std::thread::spawn(move || { h.update(|i| i.your_turn = your_turn); });
+        /// `false`: try again later. Here it never has to.
+        pub fn show(&mut self, your_turn: usize) -> bool {
+            let Some(h) = self.handle().cloned() else { return true };
+            if self.shown.replace(your_turn) == Some(your_turn) { return true; }
+            self.newest.store(your_turn, Ordering::SeqCst);
+            // It waits for the tray's own thread. The threads may come there in another order, so each brings the newest.
+            let newest = self.newest.clone();
+            std::thread::spawn(move || { h.update(|i| i.your_turn = newest.load(Ordering::SeqCst)); });
+            true
         }
     }
 }
@@ -422,7 +463,7 @@ mod tray {
 mod frames {
     use super::{OUTSIDE, held};
     use std::sync::atomic::{AtomicIsize, Ordering};
-    use windows_sys::Win32::{Foundation::HWND, UI::WindowsAndMessaging::*};
+    use windows_sys::Win32::{Foundation::HWND, Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute}, UI::WindowsAndMessaging::*};
 
     const TIMER: usize = 0x10AF;
     const EVERY_MS: u32 = 200;
@@ -446,10 +487,17 @@ mod frames {
         unsafe { if on { SetTimer(window, TIMER, EVERY_MS, Some(tick)); } else { KillTimer(window, TIMER); } }
     }
 
+    /// Nothing of it is on the screen, also when it counts as shown.
+    pub fn unseen(on: bool) {
+        let (Some(window), on) = (mine(), i32::from(on)) else { return };
+        // SAFETY: it reads one number, as long as it says.
+        let done = unsafe { DwmSetWindowAttribute(window, DWMWA_CLOAK as u32, (&raw const on).cast(), size_of::<i32>() as u32) };
+        if done != 0 { tracing::info!("the window may be seen for a moment: {done:#x}"); }
+    }
 }
 /// The other systems give frames to a hidden window too.
 #[cfg(not(windows))]
-mod frames { pub fn keep(_on: bool) {} }
+mod frames { pub fn keep(_on: bool) {} pub fn unseen(_on: bool) {} }
 
 // Where the window stands, in pixels
 
@@ -562,6 +610,55 @@ mod tests {
         assert_eq!(next(&known, None), Some(Sound::YourTurn), "another question in the same chat");
         change(&mut known, 0, |c| c.asks.clear());
         assert_eq!(next(&known, None), None);
+        change(&mut known, 4, |c| { c.paused = true; c.unseen = true; });
+        assert_eq!(next(&known, None), None, "a pause isn't the end");
+        change(&mut known, 4, |c| c.state = ChatState::YourTurn);
+        assert_eq!(next(&known, None), Some(Sound::YourTurn), "a question in a pause is one too");
+    }
+
+    #[test]
+    fn a_question_sounds_after_what_plays_and_nothing_twice() {
+        let mut p = Plays::default();
+        assert!(p.wants(Sound::Finished) && !p.wants(Sound::Finished) && !p.wants(Sound::YourTurn) && !p.wants(Sound::YourTurn));
+        assert_eq!((p.next(), p.next()), (Some(Sound::YourTurn), None));
+        assert!(p.wants(Sound::YourTurn) && !p.wants(Sound::Finished));
+        assert_eq!(p.next(), None);
+    }
+
+    /// In a program of its own, whose registry is a key that goes away again: nothing on this PC starts at login after it.
+    #[cfg(windows)]
+    #[test]
+    fn it_starts_with_the_computer_when_the_user_wants() {
+        use windows_sys::Win32::System::Registry::*;
+        const ALONE: &str = "LOAF_TEST_LOGIN";
+        let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+        let Some(key) = std::env::var(ALONE).ok() else {
+            let key = format!("Software\\loaf-test-{}", uuid::Uuid::new_v4());
+            let done = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", "system::tests::it_starts_with_the_computer_when_the_user_wants", "--nocapture"]).env(ALONE, &key).output().unwrap();
+            // SAFETY: only the key of this test.
+            unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, wide(&key).as_ptr()); }
+            assert!(done.status.success(), "{}{}", String::from_utf8_lossy(&done.stdout), String::from_utf8_lossy(&done.stderr));
+            return;
+        };
+        let mut own = std::ptr::null_mut();
+        // SAFETY: the texts end with a 0. From here on this program takes `own` for the user's registry.
+        unsafe {
+            assert_eq!(RegCreateKeyExW(HKEY_CURRENT_USER, wide(&key).as_ptr(), 0, std::ptr::null(), 0, KEY_ALL_ACCESS, std::ptr::null(), &mut own, std::ptr::null_mut()), 0);
+            assert_eq!(RegOverridePredefKey(HKEY_CURRENT_USER, own), 0);
+        }
+        let run = wide("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run");
+        let name = format!("{NAME} test");
+        let command = || { let (mut b, mut n) = ([0_u16; 2048], 4096_u32); let r = unsafe { RegGetValueW(own, run.as_ptr(), wide(&name).as_ptr(), RRF_RT_REG_SZ, std::ptr::null_mut(), b.as_mut_ptr().cast(), &mut n) }; (r == 0).then(|| String::from_utf16_lossy(&b[..n as usize / 2 - 1])) };
+        let does = |what| start_with_computer(&name, what).unwrap();
+        assert!(!does(Start::Look) && !does(Start::Renew) && command().is_none(), "nothing changes that by itself");
+        assert!(does(Start::Set(true)));
+        let mine = command().unwrap();
+        assert!(mine.contains(std::env::current_exe().unwrap().to_str().unwrap()) && mine.ends_with(AT_LOGIN), "{mine}");
+        let old = wide("C:\\gone\\old.exe");
+        unsafe { assert_eq!(RegSetKeyValueW(own, run.as_ptr(), wide(&name).as_ptr(), REG_SZ, old.as_ptr().cast(), old.len() as u32 * 2), 0); }
+        assert!(does(Start::Look) && command().unwrap().contains("gone") && does(Start::Renew));
+        assert_eq!(command().unwrap(), mine);
+        assert!(!does(Start::Set(false)) && command().is_none());
     }
 
     #[test]
@@ -618,7 +715,7 @@ mod tests {
     fn nothing_outside_happens_in_a_test() {
         assert!(OUTSIDE.get().is_none());
         assert_eq!(at_login(), None);
-        login(Some(true));
+        login(Start::Set(true));
         assert_eq!(at_login(), None);
     }
 
