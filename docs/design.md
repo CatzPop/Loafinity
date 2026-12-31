@@ -53,9 +53,10 @@ go on, settings of a screen (keep, read), add a picture, `list`, `watch`, `searc
     the next pause gives a new one.
     Claude can also say yes when it had no turn to stop yet, only a message on its way: that turn begins all the same, and the id is taken away too.
   - A stop of the user's that meets the next turn, because the one it was for ended just before, is saved again when it is read in the log.
+    Not when the engine died in between and no screen asks again, or when it is in the log before that end: then a pause takes the turn for its own.
   - A turn for a message the agent had already when the stop came isn't stopped with it. The next pause of all chats does that.
   - **Going on** sends "go on" only to a chat whose turn was stopped for the pause, behind what waited. A turn the user was stopping stays stopped,
-    also when an earlier one was stopped for the pause, and a "go on" that still waits is taken back then. When it
+    also when an earlier one was stopped for the pause, and a "go on" that still waits is taken back then. The user's stop is the last word, even if it stopped nothing. When it
     isn't known yet whether the pause's stop got there, that still goes out if it has to: the turn is stopped once, and goes on once.
   - A turn that an agent begins by itself in a paused chat, as after work in the background, isn't stopped before the next pause of all chats.
 - **Settings of a screen:** small values by name, for each kind of screen (`window`, `phone`). The engine keeps them and doesn't look at them.

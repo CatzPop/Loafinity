@@ -393,6 +393,10 @@ impl Run {
         if self.open && !self.ended && !self.given_up && !self.ending() { self.had.extend(self.resuming.drain(..).map(|c| (c, Ok(Reply::Ok)))); }
         std::mem::take(&mut self.had)
     }
+    /// The commands the agent has now, before they are answered.
+    pub fn just_had(&self) -> Vec<CommandId> { self.had.iter().map(|h| h.0).collect() }
+    /// This stop is in the log, and the turn it was for is over.
+    pub fn stop_is_over(&self, stop: CommandId) -> bool { self.open && !self.given.contains(&stop) && self.passed_on.iter().any(|l| l.0.strip_prefix("stop").is_some_and(|i| i.ends_with(&stop.to_string()))) }
     /// Answers the agent has now. That they are done is saved already.
     pub fn answered(&mut self) -> Vec<CommandId> { std::mem::take(&mut self.answered) }
     /// The same at its end, when it has no more to say: they were saved, and that it ended the chat shows.
@@ -982,6 +986,8 @@ mod tests {
         let yes = || Said::In { line: serde_json::json!({ "type": "control_response", "response": { "subtype": "success", "request_id": format!("stop:{stop}") } }).to_string(), cut: false };
         let mut record = |r: &mut Run, what| { pos += 1; r.record(Record { pos, at: 1, what }); };
         r.refused.clear();
+        (r.open, r.given) = (true, vec![]);
+        assert_eq!((r.stop_is_over(stops[0]), r.stop_is_over(stop)), (true, false));
         record(&mut r, Said::In { line: serde_json::json!({ "type": "command_lifecycle", "command_uuid": MessageId::new(), "state": "started" }).to_string(), cut: false });
         record(&mut r, Said::Out { id: line.id, line: line.line });
         assert_eq!(r.given, [stop]);

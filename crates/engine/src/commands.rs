@@ -298,7 +298,7 @@ impl Heart {
         } else if matches!(c.status.state(), ChatState::Waiting | ChatState::Stopped) && matches!(c.line.need, Some(Need::Waiting(_))) {
             // Seen with Claude and Grok: a stop between two turns doesn't end it.
             return Err(failed("only its work in the background still runs, and a stop doesn't end that: close the chat to end it"));
-        } else if self.run_of(chat).is_some() {
+        } else if self.run_of(chat).is_some_and(|r| !r.stop_is_over(id)) {
             // First saved: a pause, and an engine that is started before the turn has ended, know then that it is the user's. Not a stop that only takes away
             // a question from the background: there is no turn it is meant for.
             if c.status.works() {
@@ -310,7 +310,8 @@ impl Heart {
             if let Some(r) = self.run_of(chat) { r.order(id, ToAgent::Stop { command: id }); }
             return Ok(false);
         }
-        else if c.status.running { return Err(failed(UNREACHABLE)); }
+        // Or it is one from before a restart, asked again.
+        else if c.status.running && self.run_of(chat).is_none() { return Err(failed(UNREACHABLE)); }
         self.store.write(|w| w.command_done(id, now(), &Ok(Reply::Ok)))?;
         Ok(true)
     }
