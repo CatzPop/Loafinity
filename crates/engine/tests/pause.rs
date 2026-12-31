@@ -182,6 +182,43 @@ async fn a_turn_the_user_is_just_stopping_is_not_told_to_go_on() {
     }
 }
 
+/// Its message is held, however often all is paused, and goes alone.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "fails: who stopped a turn is not saved yet"]
+async fn a_second_pause_does_not_take_a_turn_the_user_stops_for_its_own() {
+    for (talk, grok) in ALL {
+        let w = World::new(talk, script(grok));
+        let chat = w.start("deaf one");
+        wait_for("it is at work", || count(&w.history(&chat), |e| matches!(e, EventBody::ToolEnded { .. })) == 1);
+        w.loaf(&["send", &chat, "later", "--after-turn"]);
+        w.loaf(&["stop", &chat]);
+        let mut s = Screen::new(&w, vec![]).await;
+        for _ in 0..2 { did(s.ask(Command::PauseAll).await); }
+        assert!(w.line(&chat).paused);
+        did(s.ask(Command::GoOn).await);
+        assert_eq!(count(&w.history(&chat), |e| matches!(e, EventBody::MessageAdded { .. })), 2, "nobody tells it to go on");
+        w.loaf(&["close", &chat]);
+    }
+}
+
+/// The agent was given the message and says nothing of it yet. The engine dies, and still knows that the user stopped it.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "fails: who stopped a turn is not saved yet"]
+async fn a_stop_before_the_turn_began_is_known_after_a_restart() {
+    let mut w = World::new(Talk::Acp, json!({ "turns": [{ "when": "deaf", "do": [{ "hang": "deaf" }] }] }));
+    let chat = w.start("deaf one");
+    wait_for("it has the message", || got(&w).len() == 1);
+    w.loaf(&["stop", &chat]);
+    w.kill_engine();
+    w.start_engine();
+    w.loaf(&["resume", &chat]);
+    let mut s = Screen::new(&w, vec![]).await;
+    assert_eq!(did(s.ask(Command::PauseAll).await), (vec![], vec![chat.parse().unwrap()]));
+    assert_eq!(did(s.ask(Command::GoOn).await), (vec![], vec![]));
+    assert_eq!(count(&w.history(&chat), |e| matches!(e, EventBody::MessageAdded { .. })), 1);
+    w.loaf(&["close", &chat]);
+}
+
 /// The user resumes one chat of those that are paused: what waits in it goes, and nothing else is said to its agent.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_resume_takes_the_pause_away() {
