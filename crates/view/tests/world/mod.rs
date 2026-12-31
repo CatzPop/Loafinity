@@ -10,11 +10,11 @@ use std::{path::PathBuf, process::{Child, Command, Stdio}, sync::Mutex, time::Du
 #[cfg_attr(unix, path = "unix.rs")]
 mod system;
 
-/// Built by `cargo test -p loaf-view`; with `--test` cargo leaves them out, or as they were.
+/// Each package that uses this builds them under a name of its own. With `--test` cargo leaves them out, or as they were.
 fn program(name: &str) -> PathBuf {
     // How deep a test program lies differs between versions of cargo.
-    let (me, file) = (std::env::current_exe().unwrap(), format!("examples/{name}{}", std::env::consts::EXE_SUFFIX));
-    me.ancestors().map(|a| a.join(&file)).find(|p| p.is_file()).unwrap_or_else(|| panic!("{file} isn't there: run `cargo build -p loaf-view --examples`"))
+    let (me, file) = (std::env::current_exe().unwrap(), format!("examples/{}-{name}{}", env!("CARGO_PKG_NAME").trim_start_matches("loaf-"), std::env::consts::EXE_SUFFIX));
+    me.ancestors().map(|a| a.join(&file)).find(|p| p.is_file()).unwrap_or_else(|| panic!("{file} isn't there: run `cargo build -p {} --examples`", env!("CARGO_PKG_NAME")))
 }
 
 pub struct World { dir: tempfile::TempDir, pub pipe: String, engine: PathBuf, started: Mutex<Vec<Child>> }
@@ -27,8 +27,8 @@ impl World {
         for d in ["data", "agent", "shop"] { std::fs::create_dir(dir.path().join(d)).unwrap(); }
         std::fs::write(dir.path().join("script.json"), script.to_string()).unwrap();
         let args = ["--dialect", match talk { Talk::Claude => "claude", Talk::Acp => "acp" }, "--dir", dir.path().join("agent").to_str().unwrap(), "--script", dir.path().join("script.json").to_str().unwrap()].map(String::from).to_vec();
-        let setup = AgentSetup { id: "fake".into(), name: "Fake".into(), talk, program: program("view-agent"), args, env: Env::default() };
-        let engine = system::own_name(&program("view-engine"), dir.path());
+        let setup = AgentSetup { id: "fake".into(), name: "Fake".into(), talk, program: program("agent"), args, env: Env::default() };
+        let engine = system::own_name(&program("engine"), dir.path());
         let w = Self { dir, pipe: format!("loaf-test-{}", CommandId::new()), engine, started: Mutex::default() };
         let shop = w.shop();
         w.store().write(|w| { w.save_agent(&setup)?; let p = w.project_for(&shop)?; w.trust(p.id, true) }).unwrap();
@@ -51,7 +51,7 @@ impl World {
     /// How a view starts it.
     pub fn engine(&self) -> Engine {
         // Without a shell it doesn't ask that of whoever runs the tests for its PATH.
-        let env = [("LOAF_DATA", self.dir.path().join("data")), ("LOAF_KEEPER", program("view-keeper")), ("SHELL", "/usr/bin/false".into())];
+        let env = [("LOAF_DATA", self.dir.path().join("data")), ("LOAF_KEEPER", program("keeper")), ("SHELL", "/usr/bin/false".into())];
         Engine { program: self.engine.clone(), env: env.map(|(k, v)| (k.into(), v.into())).into() }
     }
     /// Started by the test, for a view that only waits for one.

@@ -96,6 +96,12 @@ impl Known {
         Self { link: Link::On { engine: "made up".into() }, told: true, list: Arc::new(List::of(&chats, &projects)), chats: Arc::new(chats), projects: Arc::new(projects), agents: Arc::new(picture.agents), open, settings: Some(Arc::default()), ..Self::default() }
     }
 
+    /// The same with something the engine didn't do.
+    pub fn refused(mut self, id: CommandId, command: Command, why: Problem) -> Self {
+        Arc::make_mut(&mut self.asked).insert(id, Arc::new(Asked { command, since: Instant::now(), how: How::Refused(why), keep: false, landed: false }));
+        self
+    }
+
     /// Messages for this chat that aren't among its events: on their way, or refused.
     pub fn sending(&self, chat: ChatId) -> impl Iterator<Item = (CommandId, &Asked)> {
         self.asked.iter().filter(move |(_, a)| !a.landed && !matches!(a.how, How::Done(_)) && matches!(&a.command, Command::Send { chat: c, .. } if *c == chat)).map(|(id, a)| (*id, &**a))

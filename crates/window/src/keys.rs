@@ -32,9 +32,10 @@ pub const ALL: &[Shortcut] = &[
 pub(crate) fn pressed(ctx: &Context, back: bool) -> Vec<Does> {
     let mut done = vec![];
     ctx.input_mut(|i| i.events.retain(|e| {
-        let Event::Key { key, pressed: true, modifiers, .. } = e else { return true };
+        let Event::Key { key, pressed: true, modifiers, repeat, .. } = e else { return true };
         let hit = ALL.iter().find(|s| s.does != Does::InTheBox && (back || s.does != Does::Back) && s.keys.logical_key == *key && modifiers.matches_exact(s.keys.modifiers));
-        if let Some(s) = hit { done.push(s.does); }
+        // One that is held goes on only through the list.
+        if let Some(s) = hit && (!repeat || matches!(s.does, Does::Next | Does::Previous)) { done.push(s.does); }
         hit.is_none()
     }));
     done

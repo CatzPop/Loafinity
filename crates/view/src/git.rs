@@ -205,6 +205,31 @@ fn repository(folder: &Path, top: &Path) -> io::Result<PathBuf> {
 
 fn read(folder: &Path, top: &Path, until: Instant, marks: &mut Marks) -> io::Result<GitLine> {
     let dot = repository(folder, top)?;
+    let alone = agree(marks, || places(folder, &dot, until))?;
+    // Git runs no program for a submodule or a faster look, whatever the repository says. The pathspec: a project may be one folder of a repository.
+    let (well, mut line) = git(folder, &["-c", "core.fsmonitor=false", "status", "--porcelain=v2", "--branch", "--ahead-behind", "--ignore-submodules=dirty", "--", "."], until, count)?;
+    if !well { return Err(io::Error::other("git status failed")); }
+    // With no server at all there is nothing to push to.
+    if alone && number(folder, &["for-each-ref", "--count=1", "refs/remotes"], until, |n, _| *n += 1)? > 0 {
+        line.to_push = number(folder, &["rev-list", "--count", "HEAD", "--not", "--remotes"], until, |n, l| *n = l.parse().unwrap_or(0))?;
+    }
+    Ok(line)
+}
+
+/// Which files tell of a change follows from what git says, and that may have changed again before the files are looked at: then nothing would ever tell of
+/// it. So what git says counts only when all of its files were looked at before it said so.
+fn agree(marks: &mut Marks, mut ask: impl FnMut() -> io::Result<(Vec<PathBuf>, bool)>) -> io::Result<bool> {
+    let mut seen: BTreeMap<_, _> = marks.iter().cloned().collect();
+    loop {
+        let (files, alone) = ask()?;
+        let whole = files.iter().all(|f| seen.contains_key(f));
+        *marks = files.into_iter().map(|f| { let m = *seen.entry(f.clone()).or_insert_with(|| mark(&f)); (f, m) }).collect();
+        if whole { return Ok(alone); }
+    }
+}
+
+/// The files that change with a commit, a push, a fetch or another branch, and whether the branch follows none of a server.
+fn places(folder: &Path, dot: &Path, until: Instant) -> io::Result<(Vec<PathBuf>, bool)> {
     // Its own folder, the one it shares with other worktrees, the branch, and what that is pushed to. The last ones aren't always there, and then
     // it ends with an error after the others. This runs no program of the repository.
     let (_, places) = git::<Vec<String>>(folder, &["rev-parse", "--absolute-git-dir", "--git-common-dir", "--symbolic-full-name", "HEAD", "@{upstream}"], until, |all, l| all.push(l.to_string()))?;
@@ -216,16 +241,8 @@ fn read(folder: &Path, top: &Path, until: Instant, marks: &mut Marks) -> io::Res
     // A branch that follows none: it may get pushed all the same.
     let alone = match refs[..] { [branch] => branch.strip_prefix("refs/heads/"), _ => None };
     let servers = alone.and_then(|b| Some(std::fs::read_dir(shared.join("refs/remotes")).ok()?.flatten().map(move |s| s.path().join(b)))).into_iter().flatten();
-    // Before git reads them, so that a change in between is seen the next time.
-    *marks = ["HEAD", "index", "logs/HEAD", "FETCH_HEAD"].iter().map(|f| own.join(f)).chain(["config", "packed-refs", "reftable/tables.list", "refs/remotes"].iter().map(|f| shared.join(f))).chain(refs.iter().map(|r| shared.join(r))).chain(servers).map(marked).collect();
-    // Git runs no program for a submodule or a faster look, whatever the repository says. The pathspec: a project may be one folder of a repository.
-    let (well, mut line) = git(folder, &["-c", "core.fsmonitor=false", "status", "--porcelain=v2", "--branch", "--ahead-behind", "--ignore-submodules=dirty", "--", "."], until, count)?;
-    if !well { return Err(io::Error::other("git status failed")); }
-    // With no server at all there is nothing to push to.
-    if alone.is_some() && number(folder, &["for-each-ref", "--count=1", "refs/remotes"], until, |n, _| *n += 1)? > 0 {
-        line.to_push = number(folder, &["rev-list", "--count", "HEAD", "--not", "--remotes"], until, |n, l| *n = l.parse().unwrap_or(0))?;
-    }
-    Ok(line)
+    let files = ["HEAD", "index", "logs/HEAD", "FETCH_HEAD"].iter().map(|f| own.join(f)).chain(["config", "packed-refs", "reftable/tables.list", "refs/remotes"].iter().map(|f| shared.join(f))).chain(refs.iter().map(|r| shared.join(r))).chain(servers).collect();
+    Ok((files, alone.is_some()))
 }
 
 /// One that couldn't be read is not a 0.
@@ -518,6 +535,27 @@ mod tests {
         until(Some(says(0, 2, 0)));
         fs::rename(here.join(".git"), here.join("away")).unwrap();
         until(None);
+    }
+
+    /// The branch begins to follow one of a server just after git was asked which it follows. That was missed for good: "not seen" (once, on a busy PC).
+    #[test]
+    fn a_change_while_it_looks_is_seen_too() {
+        let t = copies();
+        let here = t.path().join("here");
+        run(&here, &["checkout", "-q", "-b", "side"]);
+        let (dot, mut marks, mut asked) = (repository(&here, &here).unwrap(), vec![], 0);
+        let alone = agree(&mut marks, || {
+            let said = places(&here, &dot, Instant::now() + LONG)?;
+            assert!(said.1 || asked > 0);
+            if asked == 0 { run(&here, &["branch", "-q", "--set-upstream-to=origin/main"]); }
+            asked += 1;
+            Ok(said)
+        }).unwrap();
+        assert!(!alone && marks.iter().all(|(f, seen)| mark(f) == *seen));
+        // The next time the files are known, and git is asked once.
+        asked = 0;
+        agree(&mut marks, || { asked += 1; places(&here, &dot, Instant::now() + LONG) }).unwrap();
+        assert_eq!(asked, 1);
     }
 
     #[test]

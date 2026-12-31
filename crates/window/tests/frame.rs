@@ -3,8 +3,9 @@
 use egui::{Event, Key, Modifiers, Pos2, RawInput, Rect, accesskit::Role, vec2};
 use egui_kittest::kittest::Queryable;
 use loaf_core::command::Command;
+use loaf_core::{command::Problem, ids::CommandId, status::ChatState};
 use loaf_view::{Known, Link};
-use loaf_window::{App, Engine, keys, scene::{self, chat}};
+use loaf_window::{App, Engine, Go, Tab, keys, scene::{self, chat}};
 use std::{cell::RefCell, sync::Arc};
 
 struct World { app: App, known: Known, /** The fonts are there from the second frame on. */ set_up: bool }
@@ -24,6 +25,11 @@ fn told(h: &Harness) -> Vec<Command> { match &h.state().app.engine { Engine::Pla
 fn kept(h: &Harness) -> serde_json::Value { told(h).into_iter().rev().find_map(|c| match c { Command::KeepSetting { value, .. } => value, _ => None }).expect("nothing was kept") }
 fn press(h: &mut Harness, with: Modifiers, key: Key) { h.key_press_modifiers(with, key); h.run_steps(3); }
 fn click(h: &mut Harness, words: &str) { h.get_by_role_and_label(Role::Button, words).click(); h.run_steps(3); }
+/// Something of the list under "More".
+fn menu(h: &mut Harness, words: &str) { click(h, "More"); h.get_by_label(words).click(); h.run_steps(3); }
+fn on(h: &mut Harness) -> u64 { h.run_steps(15); kept(h)["panes"]["on"].as_u64().unwrap() }
+fn settings(open: serde_json::Value) -> Option<Arc<std::collections::BTreeMap<String, serde_json::Value>>> { Some(Arc::new([("open".to_owned(), open)].into())) }
+fn go(h: &mut Harness, to: Go) { let w = h.state_mut(); w.app.go(to, &w.known); h.run_steps(3); }
 /// The chats that are open, from left to right: by the names in the bars, which begin right of the list.
 fn open(h: &mut Harness) -> Vec<uuid::Uuid> { h.run_steps(15); kept(h)["panes"]["all"].as_array().unwrap().iter().map(|p| p["chat"].as_str().unwrap().parse().unwrap()).collect() }
 
@@ -108,7 +114,7 @@ fn settings_that_are_not_known_are_not_written_over() {
 #[test]
 fn the_bar_renames_puts_away_and_deletes() {
     let mut h = scene("wants-to-run");
-    let more = |h: &mut Harness, words: &str| { h.get_by_role_and_label(Role::ComboBox, "More").click(); h.run_steps(3); h.get_by_label(words).click(); h.run_steps(3); };
+    let more = |h: &mut Harness, words: &str| { menu(h, words); };
     more(&mut h, "Rename");
     h.event(Event::Text(" 2".into())); h.run_steps(2);
     press(&mut h, Modifiers::NONE, Key::Enter);
@@ -162,4 +168,177 @@ fn any_size() {
         loaf_look::apply(&ctx);
         for n in 0..3 { let _ = ctx.run(RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)), time: Some(f64::from(n)), ..Default::default() }, |ctx| app.frame(ctx, &known, scene::NOW)); }
     }
+}
+
+#[test]
+fn a_place_in_a_chat_is_shown_on_its_chat_tab() {
+    let mut h = scene("split");
+    go(&mut h, Go::Tab(chat(0), Tab::Code));
+    go(&mut h, Go::Place(chat(0), 2));
+    assert_eq!((open(&mut h), on(&mut h)), (vec![chat(0).0, chat(1).0], 0), "in the pane it is in");
+    assert_eq!(kept(&h)["panes"]["all"][0]["tab"], "chat");
+}
+
+#[test]
+fn settings_that_come_late_bring_back_what_was_open() {
+    let pane = |n| serde_json::json!({ "chat": chat(n), "tab": "code", "share": 1.0 });
+    let was = serde_json::json!({ "panes": { "all": [pane(3), pane(4)], "on": 1 }, "list": 420.0 });
+    let late = || { let mut known = scene::known(false); known.settings = None; let mut h = fresh(known); h.run_steps(40); h.get_by_role_and_label(Role::Button, "More"); h };
+    let mut h = late();
+    h.state_mut().known.settings = settings(was.clone());
+    h.run_steps(30);
+    assert_eq!(h.get_all_by_role_and_label(Role::Button, "Code").count(), 2, "both panes are back");
+    assert!(told(&h).iter().all(|c| !matches!(c, Command::KeepSetting { .. })), "and nothing is written over them");
+    // The user opened one meanwhile: that stays, and the list is as wide as it was.
+    let mut h = late();
+    press(&mut h, Modifiers::ALT, Key::ArrowDown);
+    h.state_mut().known.settings = settings(was.clone());
+    assert_eq!((open(&mut h), kept(&h)["list"].clone()), (vec![chat(1).0], 420.0.into()));
+    // Or only clicked in the one that came up.
+    let mut h = late();
+    h.drag_at(Pos2::new(700.0, 300.0)); h.run_steps(1); h.drop_at(Pos2::new(700.0, 300.0));
+    h.state_mut().known.settings = settings(was);
+    assert_eq!(open(&mut h), [chat(0).0]);
+}
+
+#[test]
+fn without_settings_and_chats_there_is_the_page_for_a_new_one() {
+    let mut known = scene::known(true);
+    known.settings = None;
+    let mut h = fresh(known);
+    assert!(h.query_by_label("Pick a folder to work in").is_none());
+    h.run_steps(30);
+    h.get_by_label("Pick a folder to work in");
+}
+
+/// What the user can't see isn't changed, and a pane isn't split when its halves would be too narrow.
+#[test]
+fn shortcuts_do_nothing_unseen_and_split_only_what_is_wide_enough() {
+    let mut h = scene("wants-to-run");
+    for _ in 0..3 { press(&mut h, Modifiers::COMMAND, Key::Backslash); }
+    assert_eq!((open(&mut h).len(), on(&mut h)), (2, 1));
+    press(&mut h, Modifiers::COMMAND, Key::Comma);
+    press(&mut h, Modifiers::COMMAND, Key::W);
+    press(&mut h, Modifiers::NONE, Key::F6);
+    press(&mut h, Modifiers::NONE, Key::Escape);
+    press(&mut h, Modifiers::COMMAND, Key::Num2);
+    assert_eq!((open(&mut h).len(), on(&mut h)), (2, 1));
+    // Held.
+    let key = |pressed| Event::Key { key: Key::F6, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+    for _ in 0..4 { h.event(key(true)); h.run_steps(1); }
+    h.event(key(false));
+    assert_eq!(on(&mut h), 0, "once");
+}
+
+#[test]
+fn a_click_and_the_keyboard_make_a_pane_the_one_in_use() {
+    let mut h = scene("split");
+    assert_eq!({ press(&mut h, Modifiers::COMMAND, Key::Num2); on(&mut h) }, 1);
+    for (at, n) in [(500.0, 0), (1100.0, 1)] {
+        h.drag_at(Pos2::new(at, 300.0)); h.run_steps(1); h.drop_at(Pos2::new(at, 300.0));
+        assert_eq!(on(&mut h), n);
+    }
+    let first = |h: &Harness| h.get_all_by_role_and_label(Role::Button, "Chat").min_by(|a, b| a.rect().left().total_cmp(&b.rect().left())).unwrap().focus();
+    first(&h);
+    h.run_steps(3);
+    assert_eq!(on(&mut h), 0, "the keyboard went there");
+    press(&mut h, Modifiers::NONE, Key::F6);
+    assert_eq!(on(&mut h), 1, "and doesn't hold on to it");
+}
+
+#[test]
+fn two_clicks_on_a_border_put_it_back() {
+    let mut h = scene("split");
+    let drag = |h: &mut Harness, from: f32, to: f32| { h.drag_at(Pos2::new(from, 400.0)); h.run_steps(2); h.hover_at(Pos2::new(to, 400.0)); h.run_steps(2); h.drop_at(Pos2::new(to, 400.0)); h.run_steps(20); };
+    // Quicker than the steps of a test, as two clicks are.
+    let twice = |h: &mut Harness, x: f32| { for pressed in [true, false, true, false] { h.event(Event::PointerButton { pos: Pos2::new(x, 400.0), button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE }); h.run_steps(1); } h.run_steps(20); };
+    drag(&mut h, 795.0, 735.0);
+    drag(&mut h, 310.0, 280.0);
+    let list = kept(&h)["list"].as_f64().unwrap();
+    assert!((list - 280.0).abs() < 1.0, "{list}");
+    twice(&mut h, 280.0);
+    assert_eq!(kept(&h)["list"], 310.0);
+    let share = |h: &Harness, n: usize| kept(h)["panes"]["all"][n]["share"].as_f64().unwrap();
+    let border = (310.0 + 970.0 * share(&h, 0) / (share(&h, 0) + share(&h, 1))) as f32;
+    twice(&mut h, border);
+    assert_eq!(share(&h, 0), share(&h, 1));
+}
+
+/// Put away from the list, or on the phone, while it stands beside another.
+#[test]
+fn a_chat_that_is_put_away_stays_open_beside_another() {
+    let mut h = scene("split");
+    let chats = Arc::make_mut(&mut h.state_mut().known.chats);
+    Arc::make_mut(chats.get_mut(&chat(1)).unwrap()).state = ChatState::Closed;
+    h.run_steps(3);
+    h.get_by_label("Closed");
+    press(&mut h, Modifiers::COMMAND, Key::W);
+    assert_eq!(open(&mut h), [chat(0).0]);
+    go(&mut h, Go::Chat(chat(1)));
+    menu(&mut h, "Reopen");
+    assert!(told(&h).contains(&Command::Resume { chat: chat(1) }));
+}
+
+#[test]
+fn a_name_that_is_left_half_typed_can_be_typed_again() {
+    let mut h = scene("wants-to-run");
+    menu(&mut h, "Rename");
+    press(&mut h, Modifiers::ALT, Key::ArrowDown);
+    press(&mut h, Modifiers::ALT, Key::ArrowUp);
+    menu(&mut h, "Rename");
+    h.event(Event::Text(" again".into())); h.run_steps(2);
+    press(&mut h, Modifiers::NONE, Key::Enter);
+    assert!(told(&h).iter().any(|c| matches!(c, Command::Rename { title, .. } if title.contains("again"))), "{:?}", told(&h));
+}
+
+#[test]
+fn what_the_engine_refuses_is_said() {
+    let mut h = scene("wants-to-run");
+    let refuse = |h: &mut Harness, n| { let known = h.state().known.clone(); h.state_mut().known = known.refused(CommandId::new(), Command::Close { chat: chat(n) }, Problem::Failed { text: "nobody reaches its agent".into() }); h.run_steps(3); };
+    refuse(&mut h, 3);
+    assert!(h.query_by_label_contains("nobody reaches its agent").is_none(), "told from the list, which says it itself");
+    menu(&mut h, "Close chat");
+    refuse(&mut h, 0);
+    h.get_by_label_contains("nobody reaches its agent");
+    h.get_by_role_and_label(Role::Button, "OK");
+}
+
+#[test]
+fn what_is_behind_another_tab_was_not_looked_at() {
+    let mut h = scene("finished");
+    go(&mut h, Go::Tab(chat(7), Tab::Code));
+    h.run_steps(60);
+    assert!(!told(&h).iter().any(|c| matches!(c, Command::Looked { .. })));
+}
+
+#[test]
+fn the_list_under_more_closes_after_a_key_too() {
+    let mut h = scene("wants-to-run");
+    click(&mut h, "More");
+    h.get_by_label("Close chat").focus(); h.run_steps(2);
+    press(&mut h, Modifiers::NONE, Key::Enter);
+    assert!(told(&h).contains(&Command::Close { chat: chat(0) }));
+    assert!(h.query_by_label("Close chat").is_none());
+}
+
+#[test]
+fn a_click_where_no_chat_is_yet_chooses_nothing() {
+    let mut known = scene::known(false);
+    known.settings = None;
+    let mut h = fresh(known);
+    h.drag_at(Pos2::new(700.0, 300.0)); h.run_steps(1); h.drop_at(Pos2::new(700.0, 300.0)); h.run_steps(1);
+    h.state_mut().known.settings = settings(serde_json::json!({ "panes": { "all": [{ "chat": chat(3) }, { "chat": chat(4) }], "on": 1 } }));
+    h.run_steps(3);
+    assert_eq!(h.get_all_by_role_and_label(Role::Button, "Code").count(), 2);
+}
+
+/// egui moves what the keyboard is at with an arrow key, also with Alt.
+#[test]
+fn next_chat_stays_in_the_pane_in_use() {
+    let mut h = scene("split");
+    h.get_all_by_role_and_label(Role::Button, "Code").min_by(|a, b| a.rect().left().total_cmp(&b.rect().left())).unwrap().focus();
+    h.run_steps(3);
+    press(&mut h, Modifiers::NONE, Key::F6);
+    for _ in 0..2 { press(&mut h, Modifiers::ALT, Key::ArrowDown); }
+    assert_eq!((on(&mut h), open(&mut h)[0]), (1, chat(0).0));
 }

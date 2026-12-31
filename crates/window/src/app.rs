@@ -2,7 +2,7 @@
 
 use crate::{chat, code, compose, here::*, keys::{self, Does}, new_chat, panes::{NARROW, Panes}, search, settings, side, system};
 use egui::{Align, Context, CursorIcon, Id, Layout, Rect, Sense, Ui, UiBuilder, pos2, vec2};
-use loaf_core::{Millis, command::{ChatLine, Command}, ids::ChatId, status::ChatState};
+use loaf_core::{Millis, command::{ChatLine, Command}, ids::{ChatId, CommandId}, status::ChatState};
 use loaf_look::*;
 use loaf_view::{Known, Link};
 use serde::{Deserialize, Serialize};
@@ -37,36 +37,54 @@ pub struct App {
     /// Since when there is no connection, or no settings.
     away: Option<f64>,
     unread: Option<f64>,
+    /// They may still come in a moment, so no other chat flashes up meanwhile.
+    waits: bool,
+    /// The panes as the window opened them by itself, and whether the user did something in them before the settings came.
+    alone: Panes,
+    chose: bool,
+    /// How wide the place of the panes is.
+    wide: f32,
+    /// What the keyboard is at.
+    focus: Option<Id>,
+    /// For so many frames it doesn't say which pane is in use: an arrow key of a shortcut moves it too.
+    quiet: u8,
+    /// What the bars told the engine, to say when it isn't done.
+    told: Vec<Command>,
     place: Option<(ChatId, u64)>,
     /// Unseen chats on the screen: up to which event, since when, and whether the engine was told.
     looking: BTreeMap<ChatId, (u64, f64, bool)>,
     shown: Vec<ChatId>,
-    rename: Option<(ChatId, String)>,
+    rename: Option<Rename>,
     delete: Option<ChatId>,
     screens: Screens,
 }
 
+/// `begun`: the box had the keyboard.
+struct Rename { chat: ChatId, typed: String, begun: bool }
+
 /// What was clicked in the bar above a chat.
-enum Bar { Tab(Tab), Split, Close, Rename, PutAway, Reopen, Delete }
+enum Bar { Tab(Tab), Split, Close, Rename, Named(String), PutAway, Reopen, Delete, DeleteNow }
 
 impl App {
     pub fn new(engine: Engine) -> Self {
-        Self { engine, open: Kept::default(), page: Page::Chats, was: None, kept: None, changed: None, away: None, unread: None, place: None, looking: BTreeMap::new(), shown: vec![], rename: None, delete: None, screens: Screens::default() }
+        Self { engine, open: Kept::default(), page: Page::Chats, was: None, kept: None, changed: None, away: None, unread: None, waits: false, alone: Panes::default(), chose: false, wide: f32::INFINITY, focus: None, quiet: 0, told: vec![], place: None, looking: BTreeMap::new(), shown: vec![], rename: None, delete: None, screens: Screens::default() }
     }
 
     pub fn go(&mut self, to: Go, known: &Known) {
         match to {
             Go::Chat(c) | Go::Place(c, _) => {
-                (self.page, self.place) = (Page::Chats, None);
+                (self.page, self.place, self.chose) = (Page::Chats, None, true);
                 self.open.panes.open(c);
                 if let Go::Place(_, seq) = to {
+                    // What was said is only there.
+                    self.open.panes.tab(c, Tab::Chat);
                     self.place = Some((c, seq));
                     // Asked for only once the view follows it.
                     self.show();
                     if let Engine::Real(v) = &self.engine { v.reach(c, seq); }
                 }
             }
-            Go::Tab(c, tab) => { self.page = Page::Chats; self.open.panes.tab(c, tab); }
+            Go::Tab(c, tab) => { (self.page, self.chose) = (Page::Chats, true); self.open.panes.tab(c, tab); }
             Go::Page(p) => self.page = p,
         }
         self.settle(known);
@@ -90,25 +108,28 @@ impl App {
                 (!all.is_empty()).then(|| Go::Chat(all[n % all.len()]))
             }
             Does::Split => { self.split(known); None }
-            Does::NextPane => { panes.next(); None }
-            Does::ClosePane => { if panes.all.len() > 1 { panes.close(panes.on); } None }
-            Does::InTheBox => None,
+            // Not behind another page, where nobody sees it.
+            Does::NextPane if self.page == Page::Chats => { panes.next(); self.chose = true; None }
+            Does::ClosePane if self.page == Page::Chats => { if panes.all.len() > 1 { panes.close(panes.on); self.chose = true; } None }
+            Does::NextPane | Does::ClosePane | Does::InTheBox => None,
         };
         if let Some(go) = go { self.go(go, known); }
     }
 
     pub(crate) fn split(&mut self, known: &Known) {
-        if let Some(c) = beside(&self.open.panes, known) { self.page = Page::Chats; self.open.panes.split(c); }
+        let panes = &mut self.open.panes;
+        if panes.widths(self.wide).get(panes.on).is_some_and(|w| *w < 2.0 * NARROW) { return; }
+        if let Some(c) = beside(panes, known) { panes.split(c); (self.page, self.chose) = (Page::Chats, true); }
     }
 
     /// Drops what is gone, and never leaves nothing open while there is a chat.
     fn settle(&mut self, known: &Known) {
         if !known.told { return; }
         self.open.panes.keep(|c| known.chats.contains_key(&c));
-        if self.open.panes.all.is_empty() && self.unread.is_none() && let Some(c) = listed(known).first() { self.open.panes.open(*c); }
+        if self.open.panes.all.is_empty() && !self.waits && let Some(c) = listed(known).first() { self.open.panes.open(*c); self.alone = self.open.panes.clone(); }
         self.place = self.place.filter(|(c, _)| self.open.panes.has(*c));
         if self.delete.is_some_and(|c| !self.open.panes.has(c)) { self.delete = None; }
-        if self.rename.as_ref().is_some_and(|r| !self.open.panes.has(r.0)) { self.rename = None; }
+        if self.rename.as_ref().is_some_and(|r| !self.open.panes.has(r.chat)) { self.rename = None; }
     }
 
     /// Tells the view which chats are on the screen.
@@ -118,20 +139,21 @@ impl App {
     }
 
     /// Brings back what was open, once the engine told it.
-    fn bring_back(&mut self, known: &Known, time: f64) {
+    fn bring_back(&mut self, ctx: &Context, known: &Known, time: f64) {
         if self.kept.is_some() { return; }
         match &known.settings {
             Some(s) => {
                 // Something that isn't understood is as good as nothing: it's only which chats were open.
                 let kept: Kept = s.get(OPEN_NOW).and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
-                // The user was faster: what is open now stays.
-                if self.open.panes.all.is_empty() { self.open = kept.clone(); }
-                (self.kept, self.unread) = (Some(kept), None);
+                // What the user did meanwhile stays; what the window did by itself doesn't.
+                if !self.chose && self.open.panes == self.alone && !kept.panes.all.is_empty() { self.open.panes = kept.panes.clone(); }
+                if self.open.list == LIST_WIDTH { self.open.list = kept.list; }
+                (self.kept, self.unread, self.waits) = (Some(kept), None, false);
             }
-            // The list is there and the settings aren't: wait a moment, so no other chat flashes up.
             None if known.told => {
-                let long = time - *self.unread.get_or_insert(time) > AWAY;
-                if long && self.open.panes.all.is_empty() && let Some(c) = listed(known).first() { self.open.panes.open(*c); }
+                let left = AWAY - (time - *self.unread.get_or_insert(time));
+                self.waits = left > 0.0;
+                if self.waits { ctx.request_repaint_after(Duration::from_secs_f64(left)); }
             }
             None => {}
         }
@@ -159,16 +181,16 @@ impl App {
 
     pub fn frame(&mut self, ctx: &Context, known: &Known, now: Millis) {
         let time = ctx.input(|i| i.time);
-        self.bring_back(known, time);
+        self.bring_back(ctx, known, time);
         self.settle(known);
         let first = known.told && known.chats.is_empty() && known.projects.is_empty();
-        for does in keys::pressed(ctx, self.page != Page::Chats && !egui::Popup::is_any_open(ctx)) { self.does(does, known); }
+        for does in keys::pressed(ctx, self.page != Page::Chats && !egui::Popup::is_any_open(ctx)) { self.quiet = 3; self.does(does, known); }
         // Without a chat there is only the page for a new one.
-        let page = if self.page == Page::Chats && self.open.panes.all.is_empty() && self.unread.is_none() { Page::NewChat } else { self.page };
+        let page = if self.page == Page::Chats && self.open.panes.all.is_empty() && !self.waits { Page::NewChat } else { self.page };
         let just_opened = self.was.replace(page) != Some(page);
 
         let mut here = Here { known, engine: &self.engine, now, first, page, just_opened, open: (page == Page::Chats).then(|| self.open.panes.chat()).flatten(), place: self.place, arrived: false, go: vec![] };
-        let mut bars = vec![];
+        let (mut bars, mut place) = (vec![], Rect::NOTHING);
         self.screens.system.frame(ctx, &mut here);
         egui::CentralPanel::default().frame(egui::Frame::new().fill(BACK)).show(ctx, |ui| {
             let all = ui.max_rect();
@@ -186,6 +208,14 @@ impl App {
                 });
                 right.min.y += used + 24.0;
             }
+            if let Some((id, words)) = refused(known, &self.told) {
+                let used = part(ui, "refused", right.shrink2(vec2(EDGES, 12.0)), |ui| {
+                    if notice(ui, &words, &[(Kind::Normal, "OK")]).is_some() { here.forget(id); self.told.retain(|c| known.asked.get(&id).is_none_or(|a| a.command != *c)); }
+                    ui.min_rect().height()
+                });
+                right.min.y += used + 24.0;
+            }
+            place = right;
             let s = &mut self.screens;
             match page {
                 Page::NewChat => part(ui, "new chat", right, |ui| s.new_chat.show(ui, &mut here)),
@@ -197,6 +227,8 @@ impl App {
             if let Some(x) = border(ui, "list border", left.right(), left.y_range(), || self.open.list = LIST_WIDTH) { self.open.list = (x - all.left()).clamp(LIST_LEAST, most); }
         });
         let (go, arrived) = (here.go, here.arrived);
+        self.wide = place.width();
+        if page == Page::Chats { self.at_a_pane(ctx, place); }
         if arrived { self.place = None; }
         for (chat, bar) in bars { self.bar(chat, bar, known); }
         for go in go { self.go(go, known); }
@@ -207,18 +239,39 @@ impl App {
         if ctx.input(|i| i.pointer.any_click() || i.events.iter().any(|e| matches!(e, egui::Event::Key { .. }))) { ctx.request_repaint(); }
     }
 
+    fn tell(&mut self, command: Command) { self.engine.tell(command.clone()); if !self.told.contains(&command) { self.told.push(command); } }
+
+    /// The pane where the keyboard went to is the one in use, and one that is clicked or typed in was chosen by the user.
+    fn at_a_pane(&mut self, ctx: &Context, place: Rect) {
+        if !self.open.panes.all.is_empty() && ctx.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| place.contains(p)) || i.events.iter().any(|e| matches!(e, egui::Event::Text(_)))) { self.chose = true; }
+        let focus = ctx.memory(|m| m.focused());
+        self.quiet = self.quiet.saturating_sub(1);
+        if std::mem::replace(&mut self.focus, focus) == focus || self.quiet > 0 { return; }
+        // An open list lies above another pane than its own.
+        let Some(r) = focus.and_then(|id| ctx.read_response(id)).filter(|r| r.layer_id.order == egui::Order::Background && place.contains(r.rect.center())) else { return };
+        let mut x = place.left();
+        for (n, width) in self.open.panes.widths(place.width()).into_iter().enumerate() {
+            x += width;
+            if r.rect.center().x < x { self.open.panes.on = n; return; }
+        }
+    }
+
     fn bar(&mut self, chat: ChatId, bar: Bar, known: &Known) {
         match bar {
             Bar::Tab(tab) => self.open.panes.tab(chat, tab),
-            Bar::Split => self.split(known),
+            Bar::Split => { self.open.panes.open(chat); self.split(known); }
             Bar::Close => if let Some(n) = self.open.panes.all.iter().position(|p| p.chat == chat) { self.open.panes.close(n); },
-            Bar::Rename => self.rename = known.chats.get(&chat).map(|c| (chat, c.title.clone())),
+            Bar::Rename => self.rename = known.chats.get(&chat).map(|c| Rename { chat, typed: c.title.clone(), begun: false }),
             Bar::PutAway => {
-                self.engine.tell(Command::Close { chat });
+                self.tell(Command::Close { chat });
                 // On to the next one, as nobody looks at a chat that was put away.
                 if let Some(c) = beside(&self.open.panes, known) { self.open.panes.open(c); }
             }
+            // This also starts the agent: the engine knows no other way than this or a message. It costs no tokens, an idle agent is ended again after a
+            // while, and who reopens a chat mostly wants to go on with it.
             Bar::Reopen => { self.engine.tell(Command::Resume { chat }); }
+            Bar::Named(title) => self.tell(Command::Rename { chat, title }),
+            Bar::DeleteNow => self.tell(Command::Delete { chat }),
             Bar::Delete => self.delete = Some(chat),
         }
     }
@@ -227,7 +280,7 @@ impl App {
     fn look(&mut self, ctx: &Context, known: &Known, page: Page, time: f64) {
         let there = page == Page::Chats && ctx.input(|i| i.focused);
         let mut now = BTreeMap::new();
-        for p in self.open.panes.all.iter().filter(|_| there) {
+        for p in self.open.panes.all.iter().filter(|p| there && p.tab == Tab::Chat) {
             let (Some(line), Some(open)) = (known.chats.get(&p.chat), known.open.get(&p.chat)) else { continue };
             if !line.unseen || !open.ready { continue; }
             let seq = open.last();
@@ -291,7 +344,7 @@ fn trouble(known: &Known, away: &mut Option<f64>, time: f64, ctx: &Context) -> O
     }
 }
 
-fn panes(ui: &mut Ui, all: Rect, open: &mut Panes, s: &mut Screens, here: &mut Here, rename: &mut Option<(ChatId, String)>, delete: &mut Option<ChatId>) -> Vec<(ChatId, Bar)> {
+fn panes(ui: &mut Ui, all: Rect, open: &mut Panes, s: &mut Screens, here: &mut Here, rename: &mut Option<Rename>, delete: &mut Option<ChatId>) -> Vec<(ChatId, Bar)> {
     let mut bars = vec![];
     let widths = open.widths(all.width());
     let split = beside(open, here.known).is_some();
@@ -309,7 +362,7 @@ fn panes(ui: &mut Ui, all: Rect, open: &mut Panes, s: &mut Screens, here: &mut H
             if let Some(b) = bar(ui, here, line, how, rename) { bars.push((p.chat, b)); }
             if *delete == Some(p.chat) { egui::Frame::new().inner_margin(egui::Margin::symmetric(EDGES as i8, 12)).show(ui, |ui| {
                 match notice(ui, "Delete this chat and all that was said in it? This can't be undone.", &[(Kind::Normal, "Delete"), (Kind::Main, "Keep")]) {
-                    Some(0) => { here.tell(Command::Delete { chat: p.chat }); *delete = None; }
+                    Some(0) => { bars.push((p.chat, Bar::DeleteNow)); *delete = None; }
                     Some(_) => *delete = None,
                     None => {}
                 }
@@ -338,28 +391,26 @@ fn panes(ui: &mut Ui, all: Rect, open: &mut Panes, s: &mut Screens, here: &mut H
 struct How { tab: Tab, on: bool, alone: bool, split: bool }
 
 /// The bar above a chat: its name, its state, the tabs, and what can be done with all of it.
-fn bar(ui: &mut Ui, here: &Here, line: &Arc<ChatLine>, how: How, rename: &mut Option<(ChatId, String)>) -> Option<Bar> {
+fn bar(ui: &mut Ui, here: &Here, line: &Arc<ChatLine>, how: How, rename: &mut Option<Rename>) -> Option<Bar> {
     let mut done = None;
     top(ui, mark(line), line.paused, |ui| ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
         ui.spacing_mut().item_spacing.x = 16.0;
         if how.alone {
-            let mut n = 0;
             let closed = line.state == ChatState::Closed;
-            choice(ui, "more", &["More", "Rename", if closed { "Reopen" } else { "Close chat" }, "Delete"], &mut n);
-            match n { 1 => done = Some(Bar::Rename), 2 => done = Some(if closed { Bar::Reopen } else { Bar::PutAway }), 3 => done = Some(Bar::Delete), _ => {} }
+            match more(ui, &["Rename", if closed { "Reopen" } else { "Close chat" }, "Delete"]) { Some(0) => done = Some(Bar::Rename), Some(1) => done = Some(if closed { Bar::Reopen } else { Bar::PutAway }), Some(_) => done = Some(Bar::Delete), None => {} }
         } else if link(ui, "Close", false).on_hover_text(text("Only this side: the chat goes on")).clicked() { done = Some(Bar::Close); }
         if how.split && link(ui, "Split", false).clicked() { done = Some(Bar::Split); }
         if how.alone && let Some(n) = line.tokens.context.or_else(|| line.tokens.input.map(|n| n + line.tokens.output.unwrap_or(0))) { ui.label(side(tokens(n))); }
         for tab in Tab::ALL.into_iter().rev() { if link(ui, tab.word(), how.tab == tab).clicked() { done = Some(Bar::Tab(tab)); } }
 
         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-            if let Some((_, typed)) = rename.as_mut().filter(|r| r.0 == line.id) {
-                let id = Id::new(("rename", line.id));
-                let r = Input { id, hint: "Name", lines: 0, enter_ends: true }.show(ui, typed);
-                let begun = ui.data_mut(|d| std::mem::replace(d.get_temp_mut_or_default::<bool>(id), true));
-                if !begun { r.text.request_focus(); }
-                if r.enter && !typed.trim().is_empty() && typed.trim() != line.title { here.tell(Command::Rename { chat: line.id, title: typed.trim().into() }); }
-                if r.enter || begun && r.text.lost_focus() { ui.data_mut(|d| d.remove::<bool>(id)); *rename = None; }
+            if let Some(n) = rename.as_mut().filter(|r| r.chat == line.id) {
+                let r = Input { id: Id::new(("rename", line.id)), hint: "Name", lines: 0, enter_ends: true }.show(ui, &mut n.typed);
+                let name = n.typed.trim();
+                if r.enter && !name.is_empty() && name != line.title { done = Some(Bar::Named(name.into())); }
+                let over = r.enter || n.begun && r.text.lost_focus();
+                if !std::mem::replace(&mut n.begun, true) { r.text.request_focus(); }
+                if over { *rename = None; }
                 return;
             }
             // The state is always whole, the name gives way last.
@@ -377,6 +428,35 @@ fn bar(ui: &mut Ui, here: &Here, line: &Arc<ChatLine>, how: How, rename: &mut Op
         });
     }));
     done
+}
+
+/// A word with an arrow that opens a list of things to do. (`choice` is as wide as its widest and marks one of them.)
+fn more(ui: &mut Ui, all: &[&str]) -> Option<usize> {
+    ui.spacing_mut().item_spacing.x = 6.0;
+    let (arrow, _) = ui.allocate_exact_size(vec2(8.0, 4.0), Sense::hover());
+    let r = link(ui, "More", egui::Popup::is_id_open(ui.ctx(), Id::new("more")));
+    let colour = if r.hovered() || egui::Popup::is_id_open(ui.ctx(), Id::new("more")) { TEXT } else { SIDE };
+    ui.painter().line(vec![arrow.left_top(), arrow.center_bottom(), arrow.right_top()], egui::Stroke::new(1.5_f32, colour));
+    ui.spacing_mut().item_spacing.x = 16.0;
+    ui.add_space(10.0);
+    let picked = egui::Popup::menu(&r).id(Id::new("more")).gap(4.0).frame(egui::Frame::NONE).show(|ui| choice_list(ui, all, usize::MAX)).and_then(|l| l.inner);
+    // A click closes it by itself, a key doesn't.
+    if picked.is_some() { egui::Popup::close_id(ui.ctx(), Id::new("more")); }
+    picked
+}
+
+/// What the bars told and the engine didn't do, the oldest first. It stands above the page, because that chat may not be open any more. The screens say
+/// it of what they told themselves, and the chat of `Resume`.
+fn refused(known: &Known, told: &[Command]) -> Option<(CommandId, String)> {
+    known.asked.iter().filter(|(_, a)| told.contains(&a.command)).find_map(|(id, a)| {
+        let (chat, what) = match &a.command { Command::Close { chat } => (chat, "closed"), Command::Delete { chat } => (chat, "deleted"), Command::Rename { chat, .. } => (chat, "renamed"), _ => return None };
+        let name = known.chats.get(chat).map_or("A chat", |c| &c.title);
+        match &a.how {
+            loaf_view::How::Refused(why) => Some((*id, format!("{name}: it isn't {what}. Why: {why}"))),
+            loaf_view::How::NoAnswer => Some((*id, format!("{name}: the engine didn't say whether it is {what}."))),
+            _ => None,
+        }
+    })
 }
 
 fn tokens(n: u64) -> String { if n < 1000 { format!("{n} tokens") } else if n < 1_000_000 { format!("{}k tokens", n / 1000) } else { format!("{:.1}M tokens", n as f64 / 1e6) } }

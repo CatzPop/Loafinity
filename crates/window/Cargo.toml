@@ -10,6 +10,19 @@ publish.workspace = true
 name = "loaf-window"
 path = "src/main.rs"
 
+# For the tests: the other programs of the app. Built by `cargo test`.
+[[example]]
+name = "window-engine"
+path = "../engine/src/main.rs"
+
+[[example]]
+name = "window-keeper"
+path = "../keeper/src/main.rs"
+
+[[example]]
+name = "window-agent"
+path = "../fake-agent/src/main.rs"
+
 [lints]
 workspace = true
 
@@ -52,4 +65,11 @@ windows-sys = { workspace = true, features = ["Win32_UI_Accessibility", "Win32_U
 
 [dev-dependencies]
 egui_kittest.workspace = true
+loaf-engine.workspace = true
+loaf-fake-agent = { path = "../fake-agent" }
+loaf-keeper.workspace = true
+loaf-store.workspace = true
 tempfile.workspace = true
+
+[target.'cfg(unix)'.dev-dependencies]
+libc.workspace = true

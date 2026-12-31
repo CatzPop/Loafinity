@@ -47,7 +47,7 @@ pub fn known(first: bool) -> Known {
         .map(|(n, name)| Project { id: ProjectId(id(2, n)), name: name.into(), folder: format!("projects/{}", name.to_lowercase().replace(' ', "-")).into(), trusted: true, place: n as u32, removed: false }).collect();
     let all = chats();
     let lines = all.iter().enumerate().map(|(n, c)| line(n, c)).collect();
-    let mut known = Known::made_up(Picture { pos: 0, projects, areas: vec![], chats: lines, agents }, all.into_iter().enumerate().map(|(n, c)| (chat(n), events(n, c), vec![])));
+    let mut known = Known::made_up(Picture { pos: 0, projects, areas: vec![], chats: lines, agents }, all.into_iter().enumerate().map(|(n, c)| { let writing = if n == 2 { vec![Live::Text { block: "writing".into(), piece: WRITING.into() }] } else { vec![] }; (chat(n), events(n, c), writing) }));
     known.git = std::sync::Arc::new([(ProjectId(id(2, 0)), loaf_view::GitLine { changed: 3, ..Default::default() }), (ProjectId(id(2, 2)), loaf_view::GitLine { to_push: 2, ..Default::default() })].into());
     known
 }
@@ -64,6 +64,9 @@ fn agents(first: bool) -> Vec<AgentLine> {
         limits: if first { vec![] } else { limits },
     }).collect()
 }
+
+/// What the chat that works is just writing.
+const WRITING: &str = "While the tests run, I look at photos without any date. So far there are";
 
 struct Chat { title: &'static str, project: usize, agent: &'static str, state: ChatState, unseen: bool, minutes: u64, tokens: u64, need: Option<Need>, asks: Vec<Ask>, said: Vec<Part> }
 enum Part { You(&'static str), Later(&'static str), Said(&'static str), /** Kind, title, input, what came out, and the files it changed. Without the last: it still runs. */ Did(ToolKind, &'static str, Value, Option<(&'static str, Vec<FileChange>)>), Asks(Ask), Stopped }
@@ -149,6 +152,12 @@ fn events(n: usize, c: Chat) -> Vec<Event> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_chat_that_works_is_writing() {
+        let known = known(false);
+        assert!(known.open[&chat(2)].writing.iter().any(|w| matches!(&w.live, Live::Text { piece, .. } if piece == WRITING)));
+    }
 
     /// Else a picture would show something that can't be.
     #[test]
