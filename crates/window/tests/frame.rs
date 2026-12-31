@@ -108,7 +108,7 @@ fn settings_that_are_not_known_are_not_written_over() {
 #[test]
 fn the_bar_renames_puts_away_and_deletes() {
     let mut h = scene("wants-to-run");
-    let more = |h: &mut Harness, words: &str| { h.get_by_role(Role::ComboBox).click(); h.run_steps(3); h.get_by_label(words).click(); h.run_steps(3); };
+    let more = |h: &mut Harness, words: &str| { h.get_by_role_and_label(Role::ComboBox, "More").click(); h.run_steps(3); h.get_by_label(words).click(); h.run_steps(3); };
     more(&mut h, "Rename");
     h.event(Event::Text(" 2".into())); h.run_steps(2);
     press(&mut h, Modifiers::NONE, Key::Enter);
