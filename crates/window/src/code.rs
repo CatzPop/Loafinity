@@ -597,6 +597,13 @@ mod tests {
     }
 
     #[test]
+    fn any_size_draws() {
+        let mut all: Vec<_> = ran("c", "said\nmore").into();
+        all.push(ended("a", true, "", &[("p/a.rs", Some("@@ -1 +9 @@\n-a\n+b\n"))]));
+        for tab in [Tab::Code, Tab::Console] { for size in [vec2(1.0, 1.0), vec2(200.0, 90.0), vec2(640.0, 400.0), vec2(5000.0, 300.0)] { sized(known(all.clone(), vec![]), tab, size, 1.0); } }
+    }
+
+    #[test]
     fn a_command_is_told_whole() {
         assert_eq!(command(&json!({ "command": "git", "args": ["push", "--force"], "cwd": "other", "is_background": false, "timeout": 5, "description": "d" }), "t"), "git push --force\ncwd: other");
         assert_eq!((command(&json!({ "command": ["a", "b"] }), "t"), command(&json!({ "command": " " }), "t"), command(&json!(null), "t")), ("a b".into(), "t".into(), "t".into()));
