@@ -165,6 +165,62 @@ async fn a_stop_that_stopped_nothing_does_not_hold_for_the_turn() {
     }
 }
 
+/// The same while no engine ran, and the screen asks its stop again before the next one has read the log.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_that_met_the_next_turn_without_an_engine_is_the_users_when_it_is_asked_again() {
+    let mut w = World::asleep(Talk::Claude, json!({}));
+    let (chat, run, message) = w.half_started(&w.setup(), "hello", true);
+    let mut l = loaf_pipe::Listener::bind(&format!("loaf-keeper-{run}")).unwrap();
+    let moved = |m: MessageId, state: &str| json!({ "type": "command_lifecycle", "command_uuid": m, "state": state });
+    let (stop, second) = (CommandId::new(), MessageId::new());
+    let user = |m: MessageId| Said::Out { id: format!("message:{m}").as_str().into(), line: json!({ "type": "user", "uuid": m }).to_string() };
+    // What the last engine saved: the first turn runs, and the user stops it.
+    w.store().write(|w| { w.add_events(chat, 1, vec![EventBody::MessageMoved { message, state: MessageState::TakenUp }, EventBody::TurnStarted])?; w.stop(chat, stop) }).unwrap();
+    w.start_engine();
+    let (_r, mut to, _) = engine(&mut l).await;
+    let (mut screen, mut say) = connect(&w, vec![]).await;
+    say.send(&ToEngine::Do { id: stop, command: Command::Stop { chat } }).await.unwrap();
+    let list = tell(&mut say, Command::List).await;
+    assert_eq!(answered(&mut screen).await.0, list);
+    begins_with(&mut to, run, chat, 10).await;
+    let line = json!({ "type": "control_request", "request_id": format!("stop:{stop}"), "request": { "subtype": "interrupt" } }).to_string();
+    play(&mut to, [record(4, user(message)), says(5, moved(message, "started")), record(6, user(second)), says(7, json!({ "type": "result", "subtype": "success" })), says(8, moved(message, "completed")), says(9, moved(second, "started")), record(10, Said::Out { id: format!("stop:{stop}").as_str().into(), line })]).await;
+    assert_eq!(answered(&mut screen).await, (stop, Ok(Reply::Ok)));
+    let pause = tell(&mut say, Command::PauseAll).await;
+    assert_eq!(answered(&mut screen).await, (pause, Ok(Reply::Did { chats: vec![], left: vec![chat] })));
+}
+
+/// All is paused while the user's stop is on its way to a message whose turn hasn't begun. Claude has nothing to stop yet: then the pause still stops the turn.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_stop_that_stops_nothing_does_not_take_the_place_of_the_pauses() {
+    let mut w = World::asleep(Talk::Claude, json!({}));
+    let (chat, run, message) = w.half_started(&w.setup(), "hello", true);
+    let mut l = loaf_pipe::Listener::bind(&format!("loaf-keeper-{run}")).unwrap();
+    w.start_engine();
+    let (mut r, mut to, _) = engine(&mut l).await;
+    let (mut screen, mut say) = connect(&w, vec![]).await;
+    begins(&mut to, run, chat).await;
+    let moved = |m: MessageId, state: &str| json!({ "type": "command_lifecycle", "command_uuid": m, "state": state });
+    let (id, line) = deliver(&mut r).await;
+    play(&mut to, [record(4, Said::Out { id, line }), says(5, moved(message, "started"))]).await;
+    tell(&mut say, Command::Send { chat, text: "two".into(), attachments: vec![], when: When::Soon }).await;
+    assert!(matches!(answered(&mut screen).await.1, Ok(Reply::Accepted { .. })));
+    let (id, line) = deliver(&mut r).await;
+    to.send(&record(6, Said::Out { id, line })).await.unwrap();
+    let stop = tell(&mut say, Command::Stop { chat }).await;
+    let (id, line) = deliver(&mut r).await;
+    play(&mut to, [says(7, json!({ "type": "result", "subtype": "success" })), says(8, moved(message, "completed"))]).await;
+    wait_for("the first turn ends", || is_answered(&w, &chat.to_string()));
+    let pause = tell(&mut say, Command::PauseAll).await;
+    assert_eq!(answered(&mut screen).await, (pause, Ok(Reply::Did { chats: vec![chat], left: vec![] })));
+    let yes = json!({ "type": "control_response", "response": { "subtype": "success", "request_id": format!("stop:{stop}") } });
+    to.send(&record(9, Said::Out { id, line })).await.unwrap();
+    assert_eq!(answered(&mut screen).await, (stop, Ok(Reply::Ok)));
+    to.send(&says(10, yes)).await.unwrap();
+    let next = deliver(&mut r).await.0.0;
+    assert!(next.starts_with("stop:") && next != format!("stop:{stop}"), "{next}");
+}
+
 /// The first turn ends just as the user stops it, and the stop meets the next one. That is the user's too, also when all is paused before it is there.
 /// But a turn that begins behind the stop isn't stopped by it.
 #[tokio::test(flavor = "multi_thread")]

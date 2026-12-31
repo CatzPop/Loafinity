@@ -5,7 +5,7 @@
 //! - What came from a record is saved by position. `saved`: everything up to there is in the history. `shown`: whoever watches was told
 //!   everything up to there. Records without an event are not worth a write to the disk, so `shown` can be ahead.
 
-use crate::{heart::{Heart, Msg, now}, link::{self, Says, Start}, pause::GO_ON};
+use crate::{heart::{Heart, Msg, keep_stop, now}, link::{self, Says, Start}, pause::GO_ON};
 use loaf_agent_acp::Acp;
 use loaf_agent_claude::Claude;
 use loaf_core::{Millis, command::*, event::*, ids::*, keeper::*, plugin::*, status::Status};
@@ -799,8 +799,8 @@ impl Heart {
                     Ok(lines) => for l in lines {
                         // It was on its way before a restart.
                         if run.passed_on.contains(&l.id) {
-                            // A stop for a turn that is over isn't one of the turn that goes on now.
-                            if matches!(what, ToAgent::Stop { .. }) && !run.given.contains(&command) && let Err(e) = self.store.write(|w| w.stopped_nothing(chat, command)) { failed = Some(e); break 'orders; }
+                            // A stop for a turn that is over isn't one of the turn that goes on now, unless it met that.
+                            if matches!(what, ToAgent::Stop { .. }) && let Err(e) = if run.given.contains(&command) { keep_stop(&mut self.store, chat, command) } else { self.store.write(|w| w.stopped_nothing(chat, command)) } { failed = Some(e); break 'orders; }
                             run.had.push((command, Ok(Reply::Ok)));
                             continue;
                         }

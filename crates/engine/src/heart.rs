@@ -183,11 +183,10 @@ impl Heart {
 
     /// The turn that the user stopped with this command may have ended by itself just before the stop got there. Then it meets the next one, if that has begun.
     fn still_stops(&mut self, id: RunId, command: CommandId) {
-        // Somebody waits for it, so it is none of a pause. One that a pause gave meanwhile doesn't count: the user's is the last word.
+        // Somebody waits for it, so it is none of a pause.
         let Some(run) = self.runs.get(&id).filter(|r| r.given.contains(&command) && self.asking.contains_key(&command)) else { return };
         let chat = run.chat;
-        let saved = self.store.chat(chat).and_then(|c| match c { Some(c) if (c.stop.is_none() || c.to_stop) && c.status.works() => self.store.write(|w| w.stop(chat, command)), _ => Ok(()) });
-        if let Err(e) = saved { tracing::warn!(%chat, "whose stop it is isn't kept: {e}"); }
+        if let Err(e) = keep_stop(&mut self.store, chat, command) { tracing::warn!(%chat, "whose stop it is isn't kept: {e}"); }
     }
 
     fn save(&mut self, id: RunId) {
@@ -418,6 +417,12 @@ impl Heart {
     }
     /// It has just run.
     pub(crate) fn is_found(&mut self, agent: &AgentId) { self.found.insert(agent.clone(), true); self.news.insert(agent.clone()); }
+}
+
+/// Saves this stop of the user's for the turn that goes on now. One that a pause gave meanwhile doesn't count: the user's is the last word. But that one stays
+/// as long as only a message is on its way, because the user's may find nothing to stop.
+pub(crate) fn keep_stop(store: &mut Store, chat: ChatId, stop: CommandId) -> loaf_store::Result<()> {
+    match store.chat(chat)? { Some(c) if c.stop.is_none() && c.status.works() || c.to_stop && c.status.in_turn() => store.write(|w| w.stop(chat, stop)), _ => Ok(()) }
 }
 
 /// Marks a chat that costs extra money. `key`: whether its own agent told just now that it is paid with an API key. `true`: the mark is another one now.
