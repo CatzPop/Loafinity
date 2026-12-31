@@ -96,8 +96,10 @@ impl App {
             Go::Quit { stop_chats } => {
                 self.keep(None);
                 self.screens.compose.keep(known, &self.engine, None);
-                // How the last one went is of no use any more, and would come up again after this one.
-                if let Engine::Real(v) = &self.engine { for (id, _) in known.asked.iter().filter(|(_, a)| matches!(a.command, Command::Quit { .. }) && a.how != loaf_view::How::OnItsWay) { v.forget(*id); } }
+                // How the last one went is of no use any more, and would come up again after this one. Nor is one that never went out: it would still be done when an
+                // engine comes, after the user said to stay.
+                let on = matches!(known.link, Link::On { .. });
+                if let Engine::Real(v) = &self.engine { for (id, _) in known.asked.iter().filter(|(_, a)| matches!(a.command, Command::Quit { .. }) && !(on && a.how == loaf_view::How::OnItsWay)) { v.forget(*id); } }
                 self.engine.tell(Command::Quit { stop_chats });
             }
         }
@@ -123,7 +125,7 @@ impl App {
             }
             Does::Split => { self.split(known); None }
             // Not behind another page, where nobody sees it.
-            Does::NextPane if self.page == Page::Chats => { panes.next(); self.chose = true; None }
+            Does::NextPane if self.page == Page::Chats => { if panes.all.len() > 1 { panes.next(); self.chose = true; } None }
             Does::ClosePane if self.page == Page::Chats => { if panes.all.len() > 1 { panes.close(panes.on); self.chose = true; } None }
             Does::NextPane | Does::ClosePane | Does::InTheBox => None,
         };

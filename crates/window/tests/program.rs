@@ -12,7 +12,7 @@ use loaf_view::{Known, Options, View};
 use loaf_window::SCREEN;
 use serde_json::{Value, json};
 use std::{cell::RefCell, ffi::{OsStr, OsString}, os::windows::ffi::OsStrExt, path::PathBuf, ptr::{null, null_mut}, sync::{Arc, Mutex, mpsc}, time::{Duration, Instant}};
-use windows_sys::{Win32::{Foundation::*, Graphics::{Dwm::*, Gdi::*}, System::{DataExchange::COPYDATASTRUCT, StationsAndDesktops::*, Threading::*}, UI::{Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*}}, core::BOOL};
+use windows_sys::{Win32::{Foundation::*, Graphics::{Dwm::*, Gdi::*}, System::{DataExchange::COPYDATASTRUCT, StationsAndDesktops::*, Threading::*}, UI::{Accessibility::*, HiDpi::GetDpiForWindow, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*}}, core::BOOL};
 use world::World;
 
 /// On a PC at 100% one start of a program can take half a minute.
@@ -474,8 +474,22 @@ impl Program<'_> {
     fn part(&self, class: &'static str) -> Option<HWND> { let mut l = Part { pid: self.pid, class, found: null_mut() }; unsafe { EnumDesktopWindows(self.desk.desk, Some(part), &raw mut l as LPARAM); } (!l.found.is_null()).then_some(l.found) }
     fn ends(&self) { until("it ends", || (!self.runs()).then_some(())); }
     fn said(&self) -> String { std::fs::read_to_string(&self.log).unwrap_or_default() }
-
 }
+
+/// In points from the left top of what is in the window, without the user's mouse. All of it at once: as that is elsewhere, Windows tells the window right after the
+/// move that the mouse left it, and a click after that counts nowhere. A box that is clicked so takes only what is typed at once: `egui` takes the keyboard out of it
+/// when the mouse leaves in the same frame.
+fn click(window: HWND, x: i32, y: i32) {
+    let at = |n: i32| n * unsafe { GetDpiForWindow(window) } as i32 / 96;
+    // A move to where it was already isn't told on.
+    for (m, w, x) in [(WM_MOUSEMOVE, 0, x + 1), (WM_MOUSEMOVE, 0, x), (WM_LBUTTONDOWN, 1, x), (WM_LBUTTONUP, 0, x)] { unsafe { PostMessageW(window, m, w, (at(y) << 16 | at(x)) as LPARAM); } }
+}
+fn middle(window: HWND) -> (i32, i32) { let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 }; let of = unsafe { GetClientRect(window, &mut r); GetDpiForWindow(window) } as i32; (r.right * 48 / of, r.bottom * 48 / of) }
+/// As a screen keyboard types: the key says nothing, and the letter comes with it. Of a real key Windows puts the letter behind all that is posted, also behind the end of
+/// that key, and then `winit` drops it.
+fn write(window: HWND, words: &str) { for c in words.encode_utf16() { for (m, w, l) in [(WM_KEYDOWN, VK_PACKET.into(), 1), (WM_CHAR, c.into(), 1), (WM_KEYUP, VK_PACKET.into(), 0xC000_0001_u32 as LPARAM)] { unsafe { PostMessageW(window, m, w, l); } } } }
+/// What stands in the box of one of the chats, as the engine has it.
+fn draft(k: &Known) -> Option<String> { Some(k.settings.as_ref()?.iter().find(|(n, _)| n.starts_with("draft "))?.1["text"].as_str()?.to_owned()) }
 
 /// On the screen, if the desktop was one that is seen: shown, and not cloaked by itself.
 fn seen(window: HWND) -> bool { let mut cloaked = 0_u32; unsafe { DwmGetWindowAttribute(window, DWMWA_CLOAKED as u32, (&raw mut cloaked).cast(), 4); IsWindowVisible(window) != 0 && cloaked & DWM_CLOAKED_APP == 0 } }
@@ -499,27 +513,37 @@ fn at_login_nothing_is_seen_until_the_user_wants_it() {
     let w = World::new(Talk::Claude, &json!({}));
     let desk = Desktop::new();
     let env = [("LOAF_TRAY", "unseen"), ("LOAF_LOG", "warn,loaf_window=debug")];
+    let watch = Watch::new(&desk);
     let p = desk.start_with(&w, &env, "--at-login");
     // As fast as it can: a flash is a few milliseconds.
-    let (mut since, mut shown) = (None::<Instant>, false);
+    let mut since = None::<Instant>;
     let window = until("it is in the tray", || {
         let began = Instant::now();
         while began.elapsed() < Duration::from_millis(100) {
             let Some(w) = p.part("Window Class").filter(|w| unsafe { IsWindowVisible(*w) } != 0) else { continue };
-            shown = true;
             assert!(!seen(w), "it flashed up");
         }
         if p.said().contains("to the tray") { since.get_or_insert_with(Instant::now); }
         p.find_one(None, false).filter(|_| since.is_some_and(|s| s.elapsed() > Duration::from_secs(2)))
     });
-    println!("shown but cloaked was seen: {shown}, the keyboard is at it: {}", has_keyboard(window));
+    println!("the keyboard is at it: {}", has_keyboard(window));
+    let all = watch.of(window);
+    println!("{all:?}");
+    // It has to be shown, else this proves nothing, and only while it is cloaked.
+    let shown = all.iter().position(|e| *e == EVENT_OBJECT_SHOW).expect("it was never shown");
+    let last = |e| all[..shown].iter().rposition(|x| *x == e);
+    assert!(last(EVENT_OBJECT_CLOAKED).is_some() && last(EVENT_OBJECT_CLOAKED) > last(EVENT_OBJECT_UNCLOAKED), "it flashed up: {all:?}");
     let second = desk.start(&w, &env);
     until("it is open", || seen(window).then_some(()));
     second.ends();
     drop(p);
+    // Of a program that was ended by force Windows frees the lock only a moment later, and one at login ends at once when there is another.
+    let lock = std::fs::File::options().write(true).open(log(&w).with_file_name("window.lock")).unwrap();
+    until("the first one is gone", || lock.try_lock().ok());
+    drop(lock);
     // Without a tray it has to be seen.
     let p = desk.start_with(&w, &[], "--at-login");
-    until("it is there without a tray", || p.find(None).filter(|w| seen(*w)));
+    until("it is there without a tray", || { assert!(p.runs(), "it ended"); p.find(None).filter(|w| seen(*w)) });
 }
 
 #[test]
@@ -597,6 +621,74 @@ fn without_an_engine_a_quit_that_can_not_be_is_said_each_time() {
         assert!(p.runs() && seen(window));
         unsafe { PostMessageW(window, WM_CLOSE, 0, 0); }
     }
+    // One "Stay" is enough for both: else the engine that comes now is told to quit.
+    until("it is hidden", || p.find(None).is_none().then_some(()));
+    bar.pick(OPEN);
+    let window = p.window();
+    std::thread::sleep(Duration::from_secs(1));
+    let (x, y) = middle(window);
+    click(window, x + 244, y - 30);
+    std::thread::sleep(Duration::from_secs(1));
+    w.engine_alone();
+    assert!(!asks(&w, "the chats", vec![], |k| Some(working(k))));
+    std::thread::sleep(Duration::from_secs(8));
+    assert!(p.runs(), "it quit after all");
     bar.pick(QUIT);
     p.ends();
 }
+
+#[test]
+fn what_is_split_and_typed_just_before_a_quit_is_there_again() {
+    let w = World::new(Talk::Claude, &json!({}));
+    for _ in 0..2 { w.old_chat(message()); }
+    let desk = Desktop::new();
+    let bar = Taskbar::new(&desk);
+    bar.takes();
+    let p = desk.start(&w, &[("LOAF_TRAY", "on")]);
+    let window = p.window();
+    one_opened(&w);
+    // "Split", and the box on the right, as fast as a user could.
+    click(window, 1180, 25);
+    std::thread::sleep(Duration::from_millis(300));
+    click(window, 1040, 725);
+    let began = Instant::now();
+    write(window, "abc");
+    bar.pick(QUIT);
+    println!("asked to quit after {:?}", began.elapsed());
+    p.ends();
+    w.engine_ends();
+
+    let p = desk.start(&w, &[]);
+    p.window();
+    let there = asks(&w, "the settings", vec![], |k| Some((draft(k), k.settings.as_ref()?.get("open")?["panes"]["all"].as_array()?.len())));
+    assert_eq!(there, (Some("abc".into()), 2));
+}
+
+/// Which window, and what.
+type Happened = Vec<(usize, u32)>;
+/// What happens to the windows of a desktop, in its order: a flash can be too short to be met by looking.
+struct Watch { all: Arc<Mutex<Happened>>, thread: u32, over: Option<std::thread::JoinHandle<()>> }
+thread_local! { static HAPPENS: RefCell<Arc<Mutex<Happened>>> = RefCell::default(); }
+unsafe extern "system" fn happens(_: HWINEVENTHOOK, event: u32, window: HWND, object: i32, child: i32, _: u32, _: u32) { if (object, child) == (OBJID_WINDOW, 0) { HAPPENS.with_borrow(|h| h.lock().unwrap().push((window as usize, event))); } }
+impl Watch {
+    fn new(desk: &Desktop) -> Self {
+        let (tell, told) = mpsc::channel();
+        let (all, name) = (Arc::<Mutex<Vec<_>>>::default(), desk.name.clone());
+        let own = all.clone();
+        let over = std::thread::spawn(move || unsafe {
+            assert!(SetThreadDesktop(OpenDesktopW(wide(&name).as_ptr(), 0, 0, GENERIC_ALL)) != 0);
+            HAPPENS.set(own);
+            let hook = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED, null_mut(), Some(happens), 0, 0, WINEVENT_OUTOFCONTEXT);
+            assert!(!hook.is_null());
+            let mut m: MSG = std::mem::zeroed();
+            // Makes the queue that `drop` writes to.
+            PeekMessageW(&mut m, null_mut(), 0, 0, PM_NOREMOVE);
+            tell.send(GetCurrentThreadId()).unwrap();
+            while GetMessageW(&mut m, null_mut(), 0, 0) > 0 { DispatchMessageW(&m); }
+            UnhookWinEvent(hook);
+        });
+        Self { all, thread: told.recv().unwrap(), over: Some(over) }
+    }
+    fn of(&self, window: HWND) -> Vec<u32> { self.all.lock().unwrap().iter().filter(|(w, e)| *w == window as usize && [EVENT_OBJECT_SHOW, EVENT_OBJECT_HIDE, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED].contains(e)).map(|e| e.1).collect() }
+}
+impl Drop for Watch { fn drop(&mut self) { unsafe { PostThreadMessageW(self.thread, WM_QUIT, 0, 0); } if let Some(t) = self.over.take() { t.join().ok(); } } }

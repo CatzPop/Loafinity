@@ -198,6 +198,12 @@ fn settings_that_come_late_bring_back_what_was_open() {
     press(&mut h, Modifiers::ALT, Key::ArrowDown);
     h.state_mut().known.settings = settings(was.clone());
     assert_eq!((open(&mut h), kept(&h)["list"].clone()), (vec![chat(1).0], 420.0.into()));
+    // F6 with only one pane does nothing, so that chooses nothing either.
+    let mut h = late();
+    press(&mut h, Modifiers::NONE, Key::F6);
+    h.state_mut().known.settings = settings(was.clone());
+    h.run_steps(30);
+    assert_eq!(h.get_all_by_role_and_label(Role::Button, "Code").count(), 2, "both panes are back");
     // Or only clicked in the one that came up.
     let mut h = late();
     h.drag_at(Pos2::new(700.0, 300.0)); h.run_steps(1); h.drop_at(Pos2::new(700.0, 300.0));
