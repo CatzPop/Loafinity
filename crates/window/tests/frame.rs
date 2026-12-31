@@ -157,6 +157,10 @@ fn without_an_engine_it_says_so() {
     assert!(h.query_by_label_contains("Looking for the engine").is_none());
     h.run_steps(30);
     h.get_by_label_contains("Looking for the engine");
+    // It has quit: the same word as on the page without chats.
+    h.state_mut().known.link = Link::Ended;
+    h.run_steps(2);
+    h.get_by_role_and_label(Role::Button, "Start again");
 }
 
 /// A small window, big text: nothing may panic, and each part stays in its place.
@@ -301,6 +305,29 @@ fn what_the_engine_refuses_is_said() {
     refuse(&mut h, 0);
     h.get_by_label_contains("nobody reaches its agent");
     h.get_by_role_and_label(Role::Button, "OK");
+    // Tried again: the old answer is over, the next one counts.
+    go(&mut h, Go::Chat(chat(0)));
+    menu(&mut h, "Close chat");
+    assert!(h.query_by_label_contains("nobody reaches its agent").is_none());
+    refuse(&mut h, 0);
+    h.get_by_label_contains("nobody reaches its agent");
+}
+
+/// The settings may still come, and with them the panes of the last time.
+#[test]
+fn typing_in_the_list_chooses_no_pane() {
+    let pane = |n| serde_json::json!({ "chat": chat(n), "tab": "code", "share": 1.0 });
+    let mut known = scene::known(false);
+    known.settings = None;
+    let mut h = fresh(known);
+    h.run_steps(40);
+    // As a box in the list has it: the keyboard is at something left of the panes.
+    let left = h.get_all_by_role(Role::Button).find(|n| n.rect().right() < 300.0).expect("nothing in the list");
+    left.focus(); h.run_steps(2);
+    h.event(Event::Text("x".into())); h.run_steps(2);
+    h.state_mut().known.settings = settings(serde_json::json!({ "panes": { "all": [pane(3), pane(4)], "on": 1 }, "list": 420.0 }));
+    h.run_steps(3);
+    assert_eq!(h.get_all_by_role_and_label(Role::Button, "Code").count(), 2, "both panes are back");
 }
 
 #[test]

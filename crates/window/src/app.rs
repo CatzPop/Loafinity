@@ -6,7 +6,7 @@ use loaf_core::{Millis, command::{ChatLine, Command}, ids::{ChatId, CommandId}, 
 use loaf_look::*;
 use loaf_view::{Known, Link};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, sync::Arc, time::{Duration, Instant}};
 
 /// The setting that holds [`Kept`], and the kind of screen it is kept for.
 const OPEN_NOW: &str = "open";
@@ -48,8 +48,8 @@ pub struct App {
     focus: Option<Id>,
     /// For so many frames it doesn't say which pane is in use: an arrow key of a shortcut moves it too.
     quiet: u8,
-    /// What the bars told the engine, to say when it isn't done.
-    told: Vec<Command>,
+    /// What the bars told the engine and when, to say when it isn't done.
+    told: Vec<(Command, Instant)>,
     place: Option<(ChatId, u64)>,
     /// Unseen chats on the screen: up to which event, since when, and whether the engine was told.
     looking: BTreeMap<ChatId, (u64, f64, bool)>,
@@ -204,16 +204,16 @@ impl App {
             ui.painter().vline(left.right() - 0.5, left.y_range(), egui::Stroke::new(1.0_f32, LINE));
             part(ui, "list", left.with_max_x(left.right() - 1.0), |ui| self.screens.side.show(ui, &mut here));
 
-            if let Some((words, again)) = trouble(known, &mut self.away, time, ctx) {
+            if let Some((words, button)) = trouble(known, &mut self.away, time, ctx) {
                 let used = part(ui, "trouble", right.shrink2(vec2(EDGES, 12.0)), |ui| {
-                    if notice(ui, &words, if again { &[(Kind::Normal, "Try again")] } else { &[] }).is_some() { here.again(); }
+                    if notice(ui, &words, button.map(|b| (Kind::Normal, b)).as_slice()).is_some() { here.again(); }
                     ui.min_rect().height()
                 });
                 right.min.y += used + 24.0;
             }
             if let Some((id, words)) = refused(known, &self.told) {
                 let used = part(ui, "refused", right.shrink2(vec2(EDGES, 12.0)), |ui| {
-                    if notice(ui, &words, &[(Kind::Normal, "OK")]).is_some() { here.forget(id); self.told.retain(|c| known.asked.get(&id).is_none_or(|a| a.command != *c)); }
+                    if notice(ui, &words, &[(Kind::Normal, "OK")]).is_some() { here.forget(id); self.told.retain(|t| known.asked.get(&id).is_none_or(|a| a.command != t.0)); }
                     ui.min_rect().height()
                 });
                 right.min.y += used + 24.0;
@@ -242,12 +242,21 @@ impl App {
         if ctx.input(|i| i.pointer.any_click() || i.events.iter().any(|e| matches!(e, egui::Event::Key { .. }))) { ctx.request_repaint(); }
     }
 
-    fn tell(&mut self, command: Command) { self.engine.tell(command.clone()); if !self.told.contains(&command) { self.told.push(command); } }
+    fn tell(&mut self, command: Command, known: &Known) {
+        // Tried again: how it went the last time is of no use any more.
+        if let Engine::Real(v) = &self.engine { for (id, _) in known.asked.iter().filter(|(_, a)| again(&a.command, &command) && a.how != loaf_view::How::OnItsWay) { v.forget(*id); } }
+        self.told.retain(|t| !again(&t.0, &command));
+        self.told.push((command.clone(), Instant::now()));
+        self.engine.tell(command);
+    }
 
     /// The pane where the keyboard went to is the one in use, and one that is clicked or typed in was chosen by the user.
     fn at_a_pane(&mut self, ctx: &Context, place: Rect) {
-        if !self.open.panes.all.is_empty() && ctx.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| place.contains(p)) || i.events.iter().any(|e| matches!(e, egui::Event::Text(_)))) { self.chose = true; }
         let focus = ctx.memory(|m| m.focused());
+        let (pressed, typed) = ctx.input(|i| (i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| place.contains(p)), i.events.iter().any(|e| matches!(e, egui::Event::Text(_)))));
+        // What is typed in the list changes no pane.
+        let typed = typed && focus.and_then(|id| ctx.read_response(id)).is_some_and(|r| place.contains(r.rect.center()));
+        if !self.open.panes.all.is_empty() && (pressed || typed) { self.chose = true; }
         self.quiet = self.quiet.saturating_sub(1);
         if std::mem::replace(&mut self.focus, focus) == focus || self.quiet > 0 { return; }
         // An open list lies above another pane than its own.
@@ -266,15 +275,15 @@ impl App {
             Bar::Close => if let Some(n) = self.open.panes.all.iter().position(|p| p.chat == chat) { self.open.panes.close(n); },
             Bar::Rename => self.rename = known.chats.get(&chat).map(|c| Rename { chat, typed: c.title.clone(), begun: false }),
             Bar::PutAway => {
-                self.tell(Command::Close { chat });
+                self.tell(Command::Close { chat }, known);
                 // On to the next one, as nobody looks at a chat that was put away.
                 if let Some(c) = beside(&self.open.panes, known) { self.open.panes.open(c); }
             }
             // This also starts the agent: the engine knows no other way than this or a message. It costs no tokens, an idle agent is ended again after a
             // while, and who reopens a chat mostly wants to go on with it.
             Bar::Reopen => { self.engine.tell(Command::Resume { chat }); }
-            Bar::Named(title) => self.tell(Command::Rename { chat, title }),
-            Bar::DeleteNow => self.tell(Command::Delete { chat }),
+            Bar::Named(title) => self.tell(Command::Rename { chat, title }, known),
+            Bar::DeleteNow => self.tell(Command::Delete { chat }, known),
             Bar::Delete => self.delete = Some(chat),
         }
     }
@@ -333,16 +342,16 @@ fn waiting(ui: &mut Ui, here: &Here, all: Rect) {
     });
 }
 
-/// What to say above the chats while there is no engine, and whether the user can do something.
-fn trouble(known: &Known, away: &mut Option<f64>, time: f64, ctx: &Context) -> Option<(String, bool)> {
+/// What to say above the chats while there is no engine, and the button when the user can do something.
+fn trouble(known: &Known, away: &mut Option<f64>, time: f64, ctx: &Context) -> Option<(String, Option<&'static str>)> {
     match &known.link {
         Link::On { .. } => { *away = None; None }
-        Link::Trouble { why } => Some((format!("The engine isn't there, so nothing here is new and nothing goes out. Why: {why}"), true)),
-        Link::Ended => Some(("The engine has quit. What is shown here is from before that.".into(), true)),
+        Link::Trouble { why } => Some((format!("The engine isn't there, so nothing here is new and nothing goes out. Why: {why}"), Some("Try again"))),
+        Link::Ended => Some(("The engine has quit. What is shown here is from before that.".into(), Some("Start again"))),
         Link::Coming => {
             let left = AWAY - (time - *away.get_or_insert(time));
             if left > 0.0 { ctx.request_repaint_after(Duration::from_secs_f64(left)); return None; }
-            Some(("Looking for the engine. What you write goes out when it is there.".into(), false))
+            Some(("Looking for the engine. What you write goes out when it is there.".into(), None))
         }
     }
 }
@@ -448,10 +457,16 @@ fn more(ui: &mut Ui, all: &[&str]) -> Option<usize> {
     picked
 }
 
+/// Whether the second one is the user trying the first again.
+fn again(a: &Command, b: &Command) -> bool {
+    use Command as C;
+    matches!((a, b), (C::Close { chat: a }, C::Close { chat: b }) | (C::Delete { chat: a }, C::Delete { chat: b }) | (C::Rename { chat: a, .. }, C::Rename { chat: b, .. }) if a == b)
+}
+
 /// What the bars told and the engine didn't do, the oldest first. It stands above the page, because that chat may not be open any more. The screens say
 /// it of what they told themselves, and the chat of `Resume`.
-fn refused(known: &Known, told: &[Command]) -> Option<(CommandId, String)> {
-    known.asked.iter().filter(|(_, a)| told.contains(&a.command)).find_map(|(id, a)| {
+fn refused(known: &Known, told: &[(Command, Instant)]) -> Option<(CommandId, String)> {
+    known.asked.iter().filter(|(_, a)| told.iter().any(|t| t.0 == a.command && t.1 <= a.since)).find_map(|(id, a)| {
         let (chat, what) = match &a.command { Command::Close { chat } => (chat, "closed"), Command::Delete { chat } => (chat, "deleted"), Command::Rename { chat, .. } => (chat, "renamed"), _ => return None };
         let name = known.chats.get(chat).map_or("A chat", |c| &c.title);
         match &a.how {

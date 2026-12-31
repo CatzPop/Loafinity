@@ -11,7 +11,7 @@ use anyhow::{Context as _, Result, bail};
 use egui::{Context, ViewportCommand};
 use loaf_core::{command::{ChatLine, Command}, ids::{AskId, ChatId}, status::ChatState};
 use loaf_view::{How, Known, Link};
-use std::{collections::BTreeMap, fs::{File, OpenOptions, TryLockError}, path::PathBuf, sync::{Mutex, MutexGuard, OnceLock, PoisonError, atomic::{AtomicBool, Ordering}}, time::{Duration, Instant}};
+use std::{collections::BTreeMap, fs::{File, OpenOptions, TryLockError}, sync::{Mutex, MutexGuard, OnceLock, PoisonError, atomic::{AtomicBool, Ordering}}, time::{Duration, Instant}};
 
 /// The name of the window, of the tray icon and of what starts at login.
 const NAME: &str = "Loafinity";
@@ -28,7 +28,7 @@ enum Want { Open, Quit { stop_chats: bool } }
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Login { #[default] NotKnown, Is(bool), Trouble(String) }
 
-struct Outside { /** Held as long as the program runs. */ _lock: Option<File>, at_login: bool, ctx: OnceLock<Context>, wants: Mutex<Vec<Want>>, login: Mutex<Login>, /** From here on another copy may start. */ leaving: AtomicBool }
+struct Outside { /** Held as long as there is a window, or one may come. */ lock: Option<File>, at_login: bool, ctx: OnceLock<Context>, wants: Mutex<Vec<Want>>, login: Mutex<Login>, /** From here on another copy may start. */ leaving: AtomicBool }
 static OUTSIDE: OnceLock<Outside> = OnceLock::new();
 
 fn held<T>(m: &Mutex<T>) -> MutexGuard<'_, T> { m.lock().unwrap_or_else(PoisonError::into_inner) }
@@ -39,18 +39,18 @@ impl Outside {
 }
 
 /// Before there is a window. `false`: another copy runs and was called forward, so this one has to end.
-pub fn begin(at_login: bool) -> Result<bool> {
-    let pipe = loaf_view::default_pipe().replace("engine", "window");
+/// `folder`: of the app's data, `pipe`: the engine's. One copy runs for each of them.
+pub fn begin(at_login: bool, folder: &std::path::Path, pipe: &str) -> Result<bool> {
+    let pipe = format!("{pipe}-window");
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-    let folder = match std::env::var_os("LOAF_DATA").filter(|d| !d.is_empty()) { Some(d) => PathBuf::from(d), None => dirs::data_local_dir().context("the system names no folder for the data of apps")?.join(NAME) };
-    let lock = match only_one(&folder, || at_login || runtime.block_on(call(&pipe))) {
+    let lock = match only_one(folder, || at_login || runtime.block_on(call(&pipe))) {
         Ok(Some(lock)) => Some(lock),
         Ok(None) => return Ok(false),
         // Better two windows than none.
         Err(NoLock::Cannot(e)) => { tracing::warn!("can't see whether another copy runs: {e}"); None }
         Err(NoLock::Silent) => bail!("Loafinity runs already, and doesn't answer"),
     };
-    OUTSIDE.set(Outside { _lock: lock, at_login, ctx: OnceLock::new(), wants: Mutex::default(), login: Mutex::default(), leaving: AtomicBool::new(false) }).ok().context("begun twice")?;
+    OUTSIDE.set(Outside { lock, at_login, ctx: OnceLock::new(), wants: Mutex::default(), login: Mutex::default(), leaving: AtomicBool::new(false) }).ok().context("begun twice")?;
     let outside = OUTSIDE.get().context("not begun")?;
     std::thread::Builder::new().name("one copy".into()).spawn(move || if let Err(e) = runtime.block_on(listen(&pipe, || !outside.leaving.load(Ordering::Relaxed), || outside.want(Want::Open))) { tracing::warn!("another copy can't call this one: {e}"); })?;
     login(None);
@@ -121,6 +121,13 @@ pub(crate) fn login(on: Option<bool>) {
     });
 }
 
+/// There will be no window: from here on another copy may try it.
+pub fn give_up() {
+    let Some(o) = OUTSIDE.get() else { return };
+    o.leaving.store(true, Ordering::Relaxed);
+    if let Some(Err(e)) = o.lock.as_ref().map(File::unlock) { tracing::warn!("another copy can't start yet: {e}"); }
+}
+
 /// Ends the program, whatever the engine says.
 pub(crate) fn leave(ctx: &Context) {
     if let Some(o) = OUTSIDE.get() { o.leaving.store(true, Ordering::Relaxed); }
@@ -151,7 +158,8 @@ impl State {
         let Some(o) = OUTSIDE.get() else { return };
         if !std::mem::replace(&mut self.begun, true) {
             o.ctx.set(ctx.clone()).ok();
-            self.tray.begin(o);
+            // For tests: also from a desktop nobody sees it would be in the tray of the user.
+            if std::env::var_os("LOAF_TRAY").is_none_or(|t| t != "off") { self.tray.begin(o); }
             self.to_hide = o.at_login;
         }
         self.tray.show(here.known.list.your_turn.len());

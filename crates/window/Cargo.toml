@@ -32,7 +32,8 @@ arboard.workspace = true
 auto-launch.workspace = true
 clap.workspace = true
 dirs.workspace = true
-eframe.workspace = true
+# `persistence`: where the window stood comes back.
+eframe = { workspace = true, features = ["persistence"] }
 egui.workspace = true
 egui-wgpu.workspace = true
 image.workspace = true
@@ -70,6 +71,10 @@ loaf-fake-agent = { path = "../fake-agent" }
 loaf-keeper.workspace = true
 loaf-store.workspace = true
 tempfile.workspace = true
+
+# A desktop of its own for the program, so its window is never in front of the user.
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { workspace = true, features = ["Win32_Graphics_Gdi", "Win32_System_StationsAndDesktops"] }
 
 [target.'cfg(unix)'.dev-dependencies]
 libc.workspace = true
