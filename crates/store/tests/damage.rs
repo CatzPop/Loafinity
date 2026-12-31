@@ -93,6 +93,12 @@ fn a_second_engine_is_kept_out() {
     Store::open(dir.path().join(FILE)).unwrap();
     assert!(from.elapsed() > Duration::from_millis(100));
     ending.join().unwrap();
+    // A whole history that is just closing: an engine asks again for as long as that takes, and then all is well.
+    let s = Store::open(dir.path().join(FILE)).unwrap();
+    let ending = std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(200)); drop(s); });
+    let by = Instant::now() + Duration::from_secs(60);
+    while let Err(e) = Store::open(dir.path().join(FILE)) { assert!(matches!(e, Error::InUse) && Instant::now() < by, "{e:?}"); }
+    ending.join().unwrap();
 }
 
 #[test]
