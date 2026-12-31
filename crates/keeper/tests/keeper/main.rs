@@ -71,8 +71,7 @@ async fn engine() {
     f.set_len(whole as u64).unwrap();
     std::io::Seek::seek(&mut f, std::io::SeekFrom::End(0)).unwrap();
     let have = old[..whole].lines().last().map_or(0, |l| l.split(' ').next().unwrap().parse::<u64>().unwrap());
-    let (mut r, mut w) = loaf_pipe::connect(&var("PIPE"), SOON).await.unwrap();
-    w.send(&ToKeeper::Hello { protocol: PROTOCOL }).await.unwrap();
+    let (mut r, mut w) = greet(&var("PIPE"), &ToKeeper::Hello { protocol: PROTOCOL }).await;
     w.send(&ToKeeper::ReadFrom { pos: have + 1 }).await.unwrap();
     // Sent by every engine; only the first may arrive.
     w.send(&ToKeeper::Deliver { id: "early".into(), line: "early".into() }).await.unwrap();
@@ -90,6 +89,16 @@ async fn engine() {
 }
 
 // ---- help ----
+
+/// Connects and says this first. The keeper hangs up on whoever says nothing for five seconds, and on a busy PC a test can stand still that long
+/// between the two. Then it tries again, as the engine does.
+async fn greet(pipe: &str, first: &impl serde::Serialize) -> (loaf_pipe::Reader, loaf_pipe::Writer) {
+    let by = Instant::now() + SOON;
+    loop {
+        let (r, mut w) = loaf_pipe::connect(pipe, SOON).await.unwrap();
+        match w.send(first).await { Ok(()) => return (r, w), Err(e) => assert!(Instant::now() < by, "the keeper always hangs up: {e}") }
+    }
+}
 
 struct Run { dir: tempfile::TempDir, spec: KeeperSpec, /** `None`: not started, or gone already. */ keeper: Option<Proc> }
 
@@ -132,8 +141,7 @@ impl Run {
     fn keeper(&self) -> &Proc { self.keeper.as_ref().expect("the keeper is gone") }
     fn is_gone(&self) -> bool { self.keeper.as_ref().is_none_or(Proc::is_gone) }
     async fn connect(&self) -> Line {
-        let (r, mut w) = loaf_pipe::connect(&self.spec.pipe, SOON).await.unwrap();
-        w.send(&ToKeeper::Hello { protocol: PROTOCOL }).await.unwrap();
+        let (r, w) = greet(&self.spec.pipe, &ToKeeper::Hello { protocol: PROTOCOL }).await;
         let mut l = Line { r, w };
         match l.next().await { Some(FromKeeper::Hello { protocol: PROTOCOL, run, .. }) if run == self.spec.run => l, other => panic!("{other:?}") }
     }
@@ -243,8 +251,7 @@ async fn serves_one_engine_at_a_time() {
     let run = prepare("echo").start();
     let mut old = run.connect().await;
     // Someone who says nothing sensible doesn't push it out.
-    let (_r, mut stranger) = loaf_pipe::connect(&run.spec.pipe, SOON).await.unwrap();
-    stranger.send(&serde_json::json!({ "kind": "something new" })).await.unwrap();
+    let _stranger = greet(&run.spec.pipe, &serde_json::json!({ "kind": "something new" })).await;
     old.send(serde_json::from_str(r#"{"kind":"something new"}"#).unwrap()).await;
     old.deliver("a", "one").await;
     assert_eq!(old.next().await, Some(FromKeeper::Delivered { id: "a".into(), again: false }));

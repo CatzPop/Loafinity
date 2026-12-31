@@ -171,8 +171,7 @@ async fn one_that_is_being_asked_when_the_engine_ends_is_ended_too() {
     for quits in [true, false] {
         let mut w = World::new(Talk::Acp, json!({}));
         let program = system::deaf();
-        let (_r, mut to) = loaf_pipe::connect(w.pipe(), SOON).await.unwrap();
-        to.send(&ToEngine::Hello { protocol: PROTOCOL, screen: "test".into(), have_pos: None, watch: vec![] }).await.unwrap();
+        let (_r, mut to) = hello(w.pipe(), vec![]).await;
         let agent = AgentSetup { id: "deaf".into(), name: "Deaf".into(), talk: Talk::Acp, program, args: vec![], env: Env::default() };
         to.send(&ToEngine::Do { id: CommandId::new(), command: Command::AddAgent { agent, change: false } }).await.unwrap();
         let folder = w.dir.path().join("data/ask");

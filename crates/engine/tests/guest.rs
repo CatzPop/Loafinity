@@ -407,8 +407,7 @@ async fn an_engine_that_cannot_run_says_why_until_one_can() {
     w.start_engine();
     // Everybody is told, not only the first.
     for _ in 0..2 {
-        let (mut r, mut say) = loaf_pipe::connect(w.pipe(), SOON).await.unwrap();
-        say.send(&ToEngine::Hello { protocol: PROTOCOL, screen: "test".into(), have_pos: None, watch: vec![] }).await.unwrap();
+        let (mut r, _say) = hello(w.pipe(), vec![]).await;
         let said = tokio::time::timeout(SOON, r.next::<FromEngine>()).await.unwrap().unwrap();
         assert!(matches!(&said, Some(FromEngine::Bye { reason }) if reason.starts_with("the engine can't run: ") && reason.contains("history file")), "{said:?}");
     }

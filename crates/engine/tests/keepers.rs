@@ -2,7 +2,7 @@
 
 mod world;
 
-use loaf_core::{command::{self, *}, event::*, ids::*, keeper::{self, *}, plugin::Env};
+use loaf_core::{command::*, event::*, ids::*, keeper::{self, *}, plugin::Env};
 use serde_json::json;
 use std::{time::Duration};
 use world::*;
@@ -21,11 +21,7 @@ async fn engine(l: &mut loaf_pipe::Listener) -> (loaf_pipe::Reader, loaf_pipe::W
 }
 async fn deliver(r: &mut loaf_pipe::Reader) -> (LineId, String) { match next(r).await { ToKeeper::Deliver { id, line } => (id, line), m => panic!("{m:?}") } }
 
-async fn connect(w: &World, watch: Vec<ChatId>) -> (loaf_pipe::Reader, loaf_pipe::Writer) {
-    let (r, mut say) = loaf_pipe::connect(w.pipe(), SOON).await.unwrap();
-    say.send(&ToEngine::Hello { protocol: command::PROTOCOL, screen: "test".into(), have_pos: None, watch }).await.unwrap();
-    (r, say)
-}
+async fn connect(w: &World, watch: Vec<ChatId>) -> (loaf_pipe::Reader, loaf_pipe::Writer) { hello(w.pipe(), watch).await }
 fn record(pos: u64, what: Said) -> FromKeeper { FromKeeper::Record { record: Record { pos, at: 1, what } } }
 fn says(pos: u64, line: serde_json::Value) -> FromKeeper { record(pos, Said::In { line: line.to_string(), cut: false }) }
 /// Claude is ready after three records.

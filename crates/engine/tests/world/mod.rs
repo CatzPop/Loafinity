@@ -228,12 +228,21 @@ fn all_of(mut child: Child, mut from: impl Read + Send + 'static, within: Durati
 /// By force, and its agent with it.
 pub fn kill_keeper(run: &str) { assert!(system::end_keeper(run), "there is no keeper"); }
 
+/// Connects and says hello. The engine hangs up on whoever says nothing for ten seconds, and on a busy PC a test can stand still that long
+/// between the two. Then it tries again, as every real screen does.
+pub async fn hello(pipe: &str, watch: Vec<ChatId>) -> (loaf_pipe::Reader, loaf_pipe::Writer) {
+    let (hello, by) = (ToEngine::Hello { protocol: PROTOCOL, screen: "test".into(), have_pos: None, watch }, Instant::now() + SOON);
+    loop {
+        let (r, mut w) = loaf_pipe::connect(pipe, SOON).await.unwrap();
+        match w.send(&hello).await { Ok(()) => return (r, w), Err(e) => assert!(Instant::now() < by, "the engine always hangs up: {e}") }
+    }
+}
+
 /// A screen that stays connected, and keeps what it was told.
 pub struct Screen { pub r: loaf_pipe::Reader, w: loaf_pipe::Writer, pub told: Vec<FromEngine> }
 impl Screen {
     pub async fn new(w: &World, watch: Vec<ChatId>) -> Self {
-        let (r, mut to) = loaf_pipe::connect(w.pipe(), SOON).await.unwrap();
-        to.send(&ToEngine::Hello { protocol: PROTOCOL, screen: "test".into(), have_pos: None, watch }).await.unwrap();
+        let (r, to) = hello(w.pipe(), watch).await;
         Self { r, w: to, told: vec![] }
     }
     pub async fn ask(&mut self, command: Command) -> Result<Reply, Problem> { self.ask_as(CommandId::new(), command).await }
