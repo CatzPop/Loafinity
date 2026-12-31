@@ -2,7 +2,7 @@
 //! bury the finds. (The titles of the chats are in the list already.)
 
 use crate::{Result, Store, events};
-use loaf_core::{command::Hit, event::*, ids::*};
+use loaf_core::{command::Hit, event::*, ids::*, letters::{accent, small}};
 
 /// How much text around a find is shown, in letters.
 const BEFORE: usize = 60;
@@ -46,13 +46,14 @@ fn may_go_on(word: &str) -> bool {
     last.len() > 1
 }
 
-/// The text around the first find, on one line. The beginning when it isn't found here, which happens with accents.
+/// The text around the first find, on one line. The beginning when it isn't found here: the index knows more letters than [`small`].
 fn around(text: &str, words: &[String]) -> String {
     let chars: Vec<char> = text.chars().map(|c| if c.is_whitespace() || c.is_control() { ' ' } else { c }).collect();
-    let small = |c: char| c.to_lowercase().next().unwrap_or(c);
-    let words: Vec<Vec<char>> = words.iter().map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()).chars().map(small).collect()).collect();
-    let starts = |i: usize| i == 0 || !chars[i - 1].is_alphanumeric();
-    let found = (0..chars.len()).find(|&i| starts(i) && words.iter().any(|w| chars.len() - i >= w.len() && w.iter().zip(&chars[i..]).all(|(a, b)| *a == small(*b)))).unwrap_or(0);
+    let words: Vec<Vec<char>> = words.iter().map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()).chars().filter(|c| !accent(*c)).map(small).collect()).collect();
+    // Where each letter is, without the accents that are a sign of their own.
+    let letters: Vec<(usize, char)> = chars.iter().enumerate().filter(|(_, c)| !accent(**c)).map(|(n, c)| (n, small(*c))).collect();
+    let starts = |i: usize| i == 0 || !letters[i - 1].1.is_alphanumeric();
+    let found = (0..letters.len()).find(|&i| starts(i) && words.iter().any(|w| letters.len() - i >= w.len() && w.iter().zip(&letters[i..]).all(|(a, b)| *a == b.1))).map_or(0, |i| letters[i].0);
     let from = found.saturating_sub(BEFORE);
     let to = (from + SHOWN).min(chars.len());
     let middle: String = chars[from..to].iter().collect();
@@ -71,6 +72,11 @@ mod tests {
         let shown = around(&long, &words("\"needle\""));
         assert!(shown.starts_with('…') && shown.ends_with('…') && shown.contains("The Needle is here"), "{shown}");
         assert!(around(&long, &words("nothere")).starts_with("hay"));
+        // Only an accent differs, on either side.
+        for (said, typed) in [("Café", "cafe"), ("cafe\u{301}", "CAFÉ"), ("cafe", "cafe\u{301}")] {
+            let shown = around(&long.replace("Needle", said), &words(typed));
+            assert!(shown.contains(&format!("The {said} is here")), "{typed}: {shown}");
+        }
         // The part "eed" is in it, but no word begins with it.
         assert!(around(&long, &words("eed")).starts_with("hay"));
     }

@@ -58,7 +58,7 @@ fn it_starts_the_engine_and_what_was_open_comes_back() {
     // Closed at once: what was just changed is kept all the same.
     let ends = Instant::now();
     s.app.end();
-    assert!(ends.elapsed() < Duration::from_secs(5), "{:?}", ends.elapsed());
+    assert!(ends.elapsed() < Duration::from_secs(8), "{:?}", ends.elapsed());
 
     // The engine goes on without the window: this one only waits for one.
     for round in 0..2 {

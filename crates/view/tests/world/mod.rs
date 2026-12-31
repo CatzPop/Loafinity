@@ -48,10 +48,11 @@ impl World {
         id
     }
 
-    /// How a view starts it.
+    /// How a view starts it. It always knows Claude and Grok, and a page may start or ask any agent that is there. So its PATH leads nowhere: the real
+    /// ones would use the plan of whoever runs the tests.
     pub fn engine(&self) -> Engine {
         // Without a shell it doesn't ask that of whoever runs the tests for its PATH.
-        let env = [("LOAF_DATA", self.dir.path().join("data")), ("LOAF_KEEPER", program("keeper")), ("SHELL", "/usr/bin/false".into())];
+        let env = [("LOAF_DATA", self.dir.path().join("data")), ("LOAF_KEEPER", program("keeper")), ("SHELL", "/usr/bin/false".into()), ("PATH", self.shop())];
         Engine { program: self.engine.clone(), env: env.map(|(k, v)| (k.into(), v.into())).into() }
     }
     /// Started by the test, for a view that only waits for one.

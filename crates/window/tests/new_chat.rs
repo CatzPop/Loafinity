@@ -1,7 +1,7 @@
 //! The pages for a new chat and for searching over a real engine and the fake agent: what is clicked and typed starts a chat, and finds it again.
 //! No window comes up: the frames are drawn into nothing.
 //!
-//! An engine always knows Claude and Grok, and this page takes the first agent that is there. So here the engine's PATH leads nowhere, and nothing is
+//! An engine always knows Claude and Grok, and this page takes the first agent that is there. The engine's PATH leads nowhere (`World::engine`), and nothing is
 //! typed or opened before it is certain that only the fake agent was found: the real ones would use the plan of whoever runs the tests.
 
 #[allow(dead_code, reason = "the tests of the view use the rest")]
@@ -19,9 +19,7 @@ struct Window { app: App, known: Arc<Known>, set_up: bool }
 type H = Harness<'static, Window>;
 
 fn window(w: &world::World) -> H {
-    let mut engine = w.engine();
-    engine.env.push(("PATH".into(), w.shop().into()));
-    let view = View::start(Options { pipe: w.pipe.clone(), screen: SCREEN.into(), engine: Some(engine) }, || {}).unwrap();
+    let view = View::start(Options { pipe: w.pipe.clone(), screen: SCREEN.into(), engine: Some(w.engine()) }, || {}).unwrap();
     Harness::builder().with_size(vec2(1280.0, 800.0)).with_step_dt(0.05).build_state(|ctx, w: &mut Window| {
         if !std::mem::replace(&mut w.set_up, true) { loaf_look::apply(ctx); return loaf_look::set_less_movement(ctx, true); }
         let Engine::Real(v) = &w.app.engine else { unreachable!() };

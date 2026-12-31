@@ -3,7 +3,7 @@
 use crate::{here::*, new_chat::how, side::when};
 use egui::{Align, FontSelection, Id, Key, Modifiers, RichText, ScrollArea, Sense, Ui, WidgetInfo, WidgetType, pos2, text::{LayoutJob, TextWrapping}, vec2};
 use jiff::tz::TimeZone;
-use loaf_core::{command::{ChatLine, Command, Hit, Reply}, ids::*};
+use loaf_core::{command::{ChatLine, Command, Hit, Reply}, ids::*, letters::{accent, small}};
 use loaf_look::*;
 use loaf_view::How;
 use std::{cmp::Reverse, collections::{BTreeMap, HashSet}, ops::Range, sync::Arc, time::Duration};
@@ -125,23 +125,6 @@ impl State {
 
 /// The words as they are looked for: small letters without accents, and without the signs around them.
 fn words(typed: &str) -> Vec<Vec<char>> { typed.split_whitespace().map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()).chars().filter(|c| !accent(*c)).map(small).collect()).filter(|w: &Vec<char>| !w.is_empty()).collect() }
-/// A sign of its own that belongs to the letter before it.
-fn accent(c: char) -> bool { ('\u{300}'..='\u{36f}').contains(&c) }
-/// A small letter, without its accent: the engine's index doesn't count them either. Only the usual ones; any other letter is found as it is written.
-fn small(c: char) -> char {
-    const ALL: [&str; 26] = [
-        "aàáâãäåāăąǎ", "cçćĉċč", "dď", "eèéêëēĕėęě", "gĝğġģ", "hĥ", "iìíîïĩīĭįǐ", "jĵ", "kķ", "lĺļľ", "nñńņň", "oòóôõöōŏőơǒ", "rŕŗř", "sśŝşšș", "tţťț", "uùúûüũūŭůűųưǔ", "wŵ", "yýÿŷ", "zźżž",
-        "αά", "εέ", "ηή", "ιίϊΐ", "οό", "υύϋΰ", "ωώ",
-    ];
-    let c = c.to_lowercase().next().unwrap_or(c);
-    match c {
-        _ if c.is_ascii() => c,
-        'ё' => 'е', 'й' => 'и', 'ї' => 'і',
-        'ạ'..='ặ' => 'a', 'ẹ'..='ệ' => 'e', 'ỉ'..='ị' => 'i', 'ọ'..='ợ' => 'o', 'ụ'..='ự' => 'u', 'ỳ'..='ỹ' => 'y',
-        _ => ALL.iter().find(|a| a.contains(c)).and_then(|a| a.chars().next()).unwrap_or(c),
-    }
-}
-
 /// Where in `text` one of the words stands. `inside`: also in the middle of another word; the engine finds only how one begins.
 fn places(text: &str, words: &[Vec<char>], inside: bool) -> Vec<Range<usize>> {
     let chars: Vec<_> = text.char_indices().filter(|(_, c)| !accent(*c)).map(|(n, c)| (n, small(c))).collect();
