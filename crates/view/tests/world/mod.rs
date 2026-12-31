@@ -24,8 +24,11 @@ impl World {
     pub fn new(talk: Talk, script: &Value) -> Self {
         loaf_keeper::hold_all_for_a_test();
         let dir = tempfile::tempdir().unwrap();
-        for d in ["data", "agent", "shop"] { std::fs::create_dir(dir.path().join(d)).unwrap(); }
+        for d in ["data", "agent", "shop", "bin"] { std::fs::create_dir(dir.path().join(d)).unwrap(); }
         std::fs::write(dir.path().join("script.json"), script.to_string()).unwrap();
+        // An engine takes itself and its keepers out of a service with it.
+        #[cfg(target_os = "linux")]
+        if let Some(b) = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()).map(|d| d.join("busctl")).find(|b| b.is_file()) { std::os::unix::fs::symlink(b, dir.path().join("bin/busctl")).unwrap(); }
         let args = ["--dialect", match talk { Talk::Claude => "claude", Talk::Acp => "acp" }, "--dir", dir.path().join("agent").to_str().unwrap(), "--script", dir.path().join("script.json").to_str().unwrap()].map(String::from).to_vec();
         let setup = AgentSetup { id: "fake".into(), name: "Fake".into(), talk, program: program("agent"), args, env: Env::default() };
         let engine = system::own_name(&program("engine"), dir.path());
@@ -48,11 +51,11 @@ impl World {
         id
     }
 
-    /// How a view starts it. It always knows Claude and Grok, and a page may start or ask any agent that is there. So its PATH leads nowhere: the real
+    /// How a view starts it. It always knows Claude and Grok, and a page may start or ask any agent that is there. So its PATH leads to nothing of the user's: the real
     /// ones would use the plan of whoever runs the tests.
     pub fn engine(&self) -> Engine {
         // Without a shell it doesn't ask that of whoever runs the tests for its PATH.
-        let env = [("LOAF_DATA", self.dir.path().join("data")), ("LOAF_KEEPER", program("keeper")), ("SHELL", "/usr/bin/false".into()), ("PATH", self.shop())];
+        let env = [("LOAF_DATA", self.dir.path().join("data")), ("LOAF_KEEPER", program("keeper")), ("SHELL", "/usr/bin/false".into()), ("PATH", self.dir.path().join("bin"))];
         Engine { program: self.engine.clone(), env: env.map(|(k, v)| (k.into(), v.into())).into() }
     }
     /// Started by the test, for a view that only waits for one.

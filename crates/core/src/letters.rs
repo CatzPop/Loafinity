@@ -2,7 +2,8 @@
 
 /// A sign of its own that belongs to the letter before it.
 pub fn accent(c: char) -> bool { ('\u{300}'..='\u{36f}').contains(&c) }
-/// A small letter, without its accent: the index of what was said (`store/src/search.rs`) doesn't count them either. Only the usual ones; any other letter is found as it is written.
+/// A small letter, without its accent. The index of what was said (`store/src/search.rs`) does the same with Latin letters only. Just the usual ones; any
+/// other letter stays as it is.
 pub fn small(c: char) -> char {
     const ALL: [&str; 26] = [
         "aàáâãäåāăąǎ", "cçćĉċč", "dď", "eèéêëēĕėęě", "gĝğġģ", "hĥ", "iìíîïĩīĭįǐ", "jĵ", "kķ", "lĺļľ", "nñńņň", "oòóôõöōŏőơǒ", "rŕŗř", "sśŝşšș", "tţťț", "uùúûüũūŭůűųưǔ", "wŵ", "yýÿŷ", "zźżž",

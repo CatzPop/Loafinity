@@ -45,7 +45,7 @@ enum Step {
 
 /// What starts, as the page showed it when the user said so: what is chosen or comes in later is for the next chat. `trust`: a yes to this folder, just now.
 #[derive(Clone)]
-struct Plan { agent: AgentId, project: ProjectId, folder: PathBuf, model: Option<String>, effort: Option<String>, permissions: Permissions, trust: bool }
+struct Plan { agent: AgentId, project: ProjectId, folder: PathBuf, model: Option<String>, effort: Option<String>, permissions: Permissions, trust: bool, files: Vec<PathBuf> }
 
 /// `picture`: the engine has it, for an agent that takes pictures. Until then, and for any other agent, only where it is counts.
 struct File { path: PathBuf, picture: Option<Picture> }
@@ -80,7 +80,7 @@ pub struct State {
 /// Where the page stands: in the middle when it comes up. After that "Start" stays where it is, whatever comes or goes above it: an agent's answer would
 /// take it away from under a click.
 #[derive(Default)]
-struct Place { /** Above the page. */ space: f32, /** From the top of the page to what stays. */ down: f32, /** Where that is; `None`: the page just came up. */ at: Option<f32>, /** How high the place for the page was. */ room: f32 }
+struct Place { /** Above the page. */ space: f32, /** From the top of the page to what stays. */ down: f32, /** Where that is; `None`: the page just came up. */ at: Option<f32>, /** How high the place for the page was, and which of the two pages it is. */ room: f32, first: bool }
 
 /// What became of something this screen asked.
 pub(crate) fn how(here: &Here, id: CommandId) -> Option<How> {
@@ -104,7 +104,7 @@ impl State {
     pub fn show(&mut self, ui: &mut Ui, here: &mut Here) {
         self.hear(ui.ctx(), here);
         let room = ui.available_height();
-        if here.just_opened || (room - self.place.room).abs() > 0.5 { (self.place.at, self.place.room) = (None, room); }
+        if here.just_opened || here.first != self.place.first || (room - self.place.room).abs() > 0.5 { (self.place.at, self.place.room, self.place.first) = (None, room, here.first); }
         let space = self.place.space.max(EDGES);
         ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             ui.add_space(space);
@@ -378,7 +378,7 @@ impl State {
         // Only what is offered now: a model may be gone since the last time.
         let model = model(can, &with).map(|m| m.id.clone());
         let effort = with.effort.clone().filter(|e| efforts(can, &with).contains(e));
-        let plan = Plan { agent: a.id.clone(), project: p.id, folder: p.folder.clone(), model, effort, permissions: permissions(can, self.wants.permissions), trust };
+        let plan = Plan { agent: a.id.clone(), project: p.id, folder: p.folder.clone(), model, effort, permissions: permissions(can, self.wants.permissions), trust, files: self.files.iter().map(|f| f.path.clone()).collect() };
         self.go_on(here, plan);
     }
     /// Starts it, or waits for its pictures: as under a chat they go along as pictures.
@@ -386,17 +386,22 @@ impl State {
         let known = here.known;
         self.step = Step::Writing;
         let there = known.agents.iter().find(|a| a.id == plan.agent && a.found != Some(false));
-        let Some(a) = there.filter(|_| known.projects.contains_key(&plan.project)) else {
+        let Some(a) = there.filter(|_| known.projects.get(&plan.project).is_some_and(|p| !p.removed)) else {
             self.problem = Some(format!("The chat didn't start: the {} isn't there any more.", if there.is_some() { "folder" } else { "agent" }));
             return;
         };
-        let can = &a.abilities;
-        if can.images && self.files.iter().any(|f| matches!(f.picture, Some(Picture::Reading | Picture::Adding(..)))) { self.step = Step::Reading(plan); return; }
-        let attachments = self.files.iter().map(|f| match &f.picture { Some(Picture::There(p)) if can.images => p.clone(), _ => Attachment::Path { path: f.path.to_string_lossy().into_owned() } }).collect();
-        let Plan { agent, folder, model, effort, permissions, trust, .. } = plan;
+        let (can, with) = (&a.abilities, With { model: plan.model.clone(), effort: None });
+        let offered = plan.model.as_ref().is_none_or(|m| can.models.iter().any(|x| x.id == *m)) && plan.effort.as_ref().is_none_or(|e| efforts(can, &with).contains(e));
+        if no_plan(can, plan.permissions) || !offered { self.problem = Some(format!("The chat didn't start: {} doesn't offer what was chosen any more.", a.name)); return; }
+        let files: Vec<_> = self.files.iter().filter(|f| plan.files.contains(&f.path)).collect();
+        // The only one was taken out while it was waited for.
+        if files.is_empty() && self.text.trim().is_empty() { return; }
+        if can.images && files.iter().any(|f| matches!(f.picture, Some(Picture::Reading | Picture::Adding(..)))) { self.step = Step::Reading(plan); return; }
+        let attachments = files.iter().map(|f| match &f.picture { Some(Picture::There(p)) if can.images => p.clone(), _ => Attachment::Path { path: f.path.to_string_lossy().into_owned() } }).collect();
+        let Plan { agent, folder, model, effort, permissions, trust, files, .. } = plan;
         let trust = trust.then(|| here.ask(Command::TrustFolder { folder: folder.clone() }));
         let start = here.ask(Command::Start { agent: agent.clone(), folder, text: Some(self.text.trim().into()), attachments, model, effort, permissions, folders: vec![] });
-        self.step = Step::Starting { start, trust, sent: self.files.iter().map(|f| f.path.clone()).collect() };
+        self.step = Step::Starting { start, trust, sent: files };
         self.wants.agent = Some(agent);
         // Settings that aren't known aren't written over.
         if let (Some(s), Ok(value)) = (&known.settings, serde_json::to_value(&self.wants)) && s.get(LAST) != Some(&value) { here.tell(Command::KeepSetting { screen: SCREEN.into(), name: LAST.into(), value: Some(value) }); }
@@ -665,6 +670,18 @@ pub(crate) mod tests {
         let folder = h.state().known.projects[&was].folder.clone();
         assert!(matches!(&told(&h)[..], [Command::TrustFolder { folder: a }, Command::Start { folder: b, permissions: Permissions::AskFirst, .. }, Command::KeepSetting { .. }] if *a == folder && *b == folder), "{:?}", told(&h));
 
+        // Neither in a folder that is gone from the list, nor as another kind of chat than was chosen.
+        let mut h = reads(|_| ());
+        let was = h.state().state.project.unwrap();
+        Arc::make_mut(Arc::make_mut(&mut h.state_mut().known.projects).get_mut(&was).unwrap()).removed = true;
+        is_read(&mut h);
+        h.get_by_label_contains("the folder isn't there any more");
+        let mut h = reads(|h| h.state_mut().state.wants.permissions = Permissions::PlanOnly);
+        for a in Arc::make_mut(&mut h.state_mut().known.agents) { a.abilities.permissions = vec![Permissions::AskFirst]; }
+        is_read(&mut h);
+        h.get_by_label_contains("doesn't offer what was chosen");
+        assert!(starts(&h).is_empty());
+
         // An agent that is gone gives its message to no other.
         let mut h = reads(|_| ());
         Arc::make_mut(&mut h.state_mut().known.agents)[0].found = Some(false);
@@ -678,8 +695,19 @@ pub(crate) mod tests {
         let mut h = reads(|_| ());
         click(&mut h, "Not yet");
         assert_eq!(h.state().state.text, "Hi");
-        click(&mut h, "Start"); click(&mut h, "Remove");
-        assert_eq!(starts(&h).len(), 1);
+        click(&mut h, "Start");
+        // For the next chat.
+        h.state_mut().state.files.push(File { path: "late.png".into(), picture: Some(Picture::Reading) });
+        h.run_steps(2);
+        h.get_all_by_label("Remove").next().unwrap().click(); h.run_steps(3);
+        assert!(matches!(&starts(&h)[..], [Command::Start { attachments, .. }] if attachments.is_empty()), "{:?}", starts(&h));
+        answer(asked(&h), How::Done(Reply::Started { chat: chat(3), message: None })); h.run_steps(3);
+        h.get_by_label("late.png");
+        // Nothing is left to start with.
+        let mut h = reads(|h| h.state_mut().state.text.clear());
+        click(&mut h, "Remove");
+        assert!(starts(&h).is_empty());
+        h.get_by_label("Start");
     }
 
     #[test]
@@ -719,6 +747,10 @@ pub(crate) mod tests {
         assert_eq!(at(&h), was);
         h.state_mut().known.agents = all; h.run_steps(3);
         assert_eq!(at(&h), was);
+        // From the first start to this page: it stands in the middle again.
+        let mut first = world(State::default(), true, State::show);
+        first.state_mut().first = false; first.state_mut().known = scene::known(false); first.run_steps(4);
+        assert_eq!(first.get_by_label("Start").rect().min.y, { let mut h = world(State::default(), false, State::show); h.run_steps(2); h.get_by_label("Start").rect().min.y });
         // What the user did puts it above "Start", which stays too.
         h.state_mut().state.problem = Some("No.".into()); h.run_steps(3);
         assert_eq!(at(&h)[0], was[0]);

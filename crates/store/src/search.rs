@@ -49,11 +49,15 @@ fn may_go_on(word: &str) -> bool {
 /// The text around the first find, on one line. The beginning when it isn't found here: the index knows more letters than [`small`].
 fn around(text: &str, words: &[String]) -> String {
     let chars: Vec<char> = text.chars().map(|c| if c.is_whitespace() || c.is_control() { ' ' } else { c }).collect();
-    let words: Vec<Vec<char>> = words.iter().map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()).chars().filter(|c| !accent(*c)).map(small).collect()).collect();
-    // Where each letter is, without the accents that are a sign of their own.
-    let letters: Vec<(usize, char)> = chars.iter().enumerate().filter(|(_, c)| !accent(**c)).map(|(n, c)| (n, small(*c))).collect();
-    let starts = |i: usize| i == 0 || !letters[i - 1].1.is_alphanumeric();
-    let found = (0..letters.len()).find(|&i| starts(i) && words.iter().any(|w| letters.len() - i >= w.len() && w.iter().zip(&letters[i..]).all(|(a, b)| *a == b.1))).map_or(0, |i| letters[i].0);
+    let place = |same: fn(char) -> char| {
+        let words: Vec<Vec<char>> = words.iter().map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()).chars().filter(|c| !accent(*c)).map(same).collect()).collect();
+        // Where each letter is, without the accents that are a sign of their own.
+        let letters: Vec<(usize, char)> = chars.iter().enumerate().filter(|(_, c)| !accent(**c)).map(|(n, c)| (n, same(*c))).collect();
+        let starts = |i: usize| i == 0 || !letters[i - 1].1.is_alphanumeric();
+        (0..letters.len()).find(|&i| starts(i) && words.iter().any(|w| letters.len() - i >= w.len() && w.iter().zip(&letters[i..]).all(|(a, b)| *a == b.1))).map(|i| letters[i].0)
+    };
+    // As it is typed first: outside of Latin letters the index keeps apart what [`small`] doesn't.
+    let found = place(|c| c.to_lowercase().next().unwrap_or(c)).or_else(|| place(small)).unwrap_or(0);
     let from = found.saturating_sub(BEFORE);
     let to = (from + SHOWN).min(chars.len());
     let middle: String = chars[from..to].iter().collect();
@@ -77,6 +81,8 @@ mod tests {
             let shown = around(&long.replace("Needle", said), &words(typed));
             assert!(shown.contains(&format!("The {said} is here")), "{typed}: {shown}");
         }
+        // Two words for the index.
+        assert!(around(&format!("\u{432}\u{441}\u{451} {long}").replace("Needle", "\u{432}\u{441}\u{435}"), &words("\u{432}\u{441}\u{435}")).contains("The \u{432}\u{441}\u{435} is here"));
         // The part "eed" is in it, but no word begins with it.
         assert!(around(&long, &words("eed")).starts_with("hay"));
     }

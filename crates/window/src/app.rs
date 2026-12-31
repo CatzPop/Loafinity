@@ -11,9 +11,9 @@ use std::{collections::BTreeMap, sync::Arc, time::{Duration, Instant}};
 /// The setting that holds [`Kept`], and the kind of screen it is kept for.
 const OPEN_NOW: &str = "open";
 pub const SCREEN: &str = "window";
-/// What was just changed gets so long to reach the engine when the window closes. Nobody sees it wait, and on a busy PC one second was too short. Less
-/// than the 10 seconds a next start waits for this one (`only_one` in `system.rs`).
-const LAST_WORDS: Duration = Duration::from_secs(5);
+/// What was just changed gets so long to reach the engine when the window closes: on a busy PC one second was too short. Less than the 10 seconds a next
+/// start waits for this one (`only_one` in `system.rs`). On Linux the window is still seen meanwhile (`vanish`).
+const LAST_WORDS: Duration = Duration::from_secs(if cfg!(target_os = "linux") { 1 } else { 5 });
 /// Seconds: a change is kept when it stays so long, a chat counts as looked at after so long, and an engine that is away may be so for so long unsaid.
 const STAYS: f64 = 1.0;
 const LOOKED: f64 = 2.0;
@@ -193,7 +193,11 @@ impl App {
     pub fn end(mut self) {
         self.keep(None);
         if let Engine::Real(v) = &self.engine { self.screens.compose.keep(&v.known(), &self.engine, None); }
-        if let Engine::Real(v) = self.engine { let gone = matches!(v.known().link, Link::Trouble { .. } | Link::Ended); v.finish(if gone { Duration::from_secs(1) } else { LAST_WORDS }); }
+        if let Engine::Real(v) = self.engine {
+            // Nobody is left to read these answers, and an agent can take long.
+            for (id, _) in v.known().asked.iter().filter(|(_, a)| matches!(a.command, Command::AskAgent { .. } | Command::Search { .. })) { v.forget(*id); }
+            let gone = matches!(v.known().link, Link::Trouble { .. } | Link::Ended); v.finish(if gone { Duration::from_secs(1) } else { LAST_WORDS });
+        }
     }
 
     pub fn frame(&mut self, ctx: &Context, known: &Known, now: Millis) {
