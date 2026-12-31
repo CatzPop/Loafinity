@@ -265,7 +265,8 @@ impl State {
         let on = on?;
         let sound = now.since(old, looks_at);
         self.heard = Some(now);
-        sound.filter(|_| on)
+        // The user may have put them off: without the settings only a question is worth it.
+        sound.filter(|s| on && (*s == Sound::YourTurn || settings::sound(known).is_some()))
     }
 
     fn quit(&mut self, ctx: &Context, here: &mut Here) {
@@ -447,9 +448,9 @@ mod tray {
             let data = icon(self.your_turn > 0).as_chunks::<4>().0.iter().flat_map(|p| [p[3], p[0], p[1], p[2]]).collect();
             vec![ksni::Icon { width: ICON as i32, height: ICON as i32, data }]
         }
-        fn activate(&mut self, _: i32, _: i32) { self.o.want(Want::Open); }
+        fn activate(&mut self, _: i32, _: i32, _: Option<String>) { self.o.want(Want::Open); }
         fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
-            let item = |words: &str, w| ksni::menu::StandardItem { label: words.into(), activate: Box::new(move |t: &mut Self| t.o.want(w)), ..Default::default() }.into();
+            let item = |words: &str, w| ksni::menu::StandardItem { label: words.into(), activate: Box::new(move |t: &mut Self, _| t.o.want(w)), ..Default::default() }.into();
             vec![item(OPEN, Want::Open), ksni::MenuItem::Separator, item(QUIT, Want::Quit { stop_chats: false }), item(QUIT_ALL, Want::Quit { stop_chats: true })]
         }
     }
@@ -467,7 +468,7 @@ mod tray {
                 o.wake();
             });
         }
-        fn handle(&self) -> Option<&Handle<Item>> { self.icon.get()?.as_ref().filter(|h| !h.is_closed()) }
+        fn handle(&self) -> Option<&Handle<Item>> { self.icon.get()?.as_ref().filter(|h| !h.is_stopped()) }
         pub fn there(&self) -> bool { self.handle().is_some() }
         /// There is none, and none will come.
         pub fn none(&self) -> bool { self.icon.get().is_some() && !self.there() }
@@ -654,6 +655,8 @@ mod tests {
         assert_eq!(at(&known, 2.0), None, "they may still come");
         assert_eq!(at(&known, 3.1), Some(Sound::YourTurn));
         assert_eq!(at(&known, 3.2), None, "once");
+        change(&mut known, 2, |c| { c.state = ChatState::Done; c.unseen = true; });
+        assert_eq!(at(&known, 3.3), None, "the user may have put sounds off");
     }
 
     #[test]

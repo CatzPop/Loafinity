@@ -1,17 +1,18 @@
 //! The program itself, with a real engine: it starts, closes and comes back. On a desktop of its own, that nobody sees, so nothing is in front of the user.
-//! Without an icon in the tray, as that would be in the user's own; so closing the window ends the program. Only Windows has such desktops.
+//! Mostly without an icon in the tray, so closing the window ends the program; [`Taskbar`] stands for the user's own where there is one. Nobody hears
+//! a sound: each chat that works is with `LOAF_SOUND=unheard`. Only Windows has such desktops.
 #![cfg(windows)]
 
 #[allow(dead_code, reason = "the tests of the view use the rest")]
 #[path = "../../view/tests/world/mod.rs"]
 mod world;
 
-use loaf_core::{command::{Command, Talk}, event::EventBody, ids::{ChatId, MessageId}};
+use loaf_core::{command::{Command, Talk}, event::{EventBody, Permissions}, ids::{ChatId, MessageId}, status::ChatState};
 use loaf_view::{Known, Options, View};
 use loaf_window::SCREEN;
 use serde_json::{Value, json};
-use std::{ffi::{OsStr, OsString}, os::windows::ffi::OsStrExt, path::PathBuf, ptr::{null, null_mut}, sync::Arc, time::{Duration, Instant}};
-use windows_sys::{Win32::{Foundation::*, System::{StationsAndDesktops::*, Threading::*}, UI::WindowsAndMessaging::*}, core::BOOL};
+use std::{cell::RefCell, ffi::{OsStr, OsString}, os::windows::ffi::OsStrExt, path::PathBuf, ptr::{null, null_mut}, sync::{Arc, Mutex, mpsc}, time::{Duration, Instant}};
+use windows_sys::{Win32::{Foundation::*, Graphics::{Dwm::*, Gdi::*}, System::{DataExchange::COPYDATASTRUCT, StationsAndDesktops::*, Threading::*}, UI::{Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*}}, core::BOOL};
 use world::World;
 
 /// On a PC at 100% one start of a program can take half a minute.
@@ -45,7 +46,7 @@ impl Desktop {
     fn start_with(&self, w: &World, more: &[(&str, &str)], args: &str) -> Program<'_> {
         let engine = w.engine();
         let mut env: Vec<(OsString, OsString)> = engine.env;
-        env.extend([("LOAF_PIPE".into(), (&w.pipe).into()), ("LOAF_ENGINE".into(), engine.program.into()), ("LOAF_TRAY".into(), "off".into())]);
+        env.extend([("LOAF_PIPE".into(), (&w.pipe).into()), ("LOAF_ENGINE".into(), engine.program.into()), ("LOAF_TRAY".into(), "off".into()), ("LOAF_SOUND".into(), "unheard".into())]);
         // The first of two would count.
         env.retain(|(k, _)| !more.iter().any(|(n, _)| k == *n));
         env.extend(more.iter().map(|(k, v)| (k.into(), v.into())));
@@ -127,7 +128,8 @@ impl Drop for Program<'_> {
 
 fn place(window: HWND) -> [i32; 4] { let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 }; unsafe { GetWindowRect(window, &mut r); } [r.left, r.top, r.right, r.bottom] }
 
-fn press(window: HWND, key: usize) { unsafe { PostMessageW(window, WM_KEYDOWN, key, 0x0040_0001); PostMessageW(window, WM_KEYUP, key, 0xC040_0001_u32 as LPARAM); } }
+/// `winit` goes by the place of the key on the keyboard.
+fn press(window: HWND, key: usize) { unsafe { let at = MapVirtualKeyW(key as u32, MAPVK_VK_TO_VSC) << 16; PostMessageW(window, WM_KEYDOWN, key, (at | 1) as LPARAM); PostMessageW(window, WM_KEYUP, key, (at | 0xC000_0001) as LPARAM); } }
 /// As when the user clicks on it. This desktop never gets the keyboard, so it is only told so.
 fn come_to(window: HWND) { unsafe { PostMessageW(window, WM_NCACTIVATE, 1, 0); PostMessageW(window, WM_SETFOCUS, 0, 0); } }
 fn fills(window: HWND) -> bool { unsafe { IsZoomed(window) != 0 } }
@@ -363,4 +365,236 @@ fn a_card_lost_in_the_tray_leaves_the_window_there() {
     let second = desk.start(&w, &env);
     until("it is open", || p.find(None));
     until("the second one ends", || (!second.runs()).then_some(()));
+}
+
+// The tray
+
+/// What an icon is in it: how it was told, whose it is, its words and its colour.
+#[derive(Clone, Debug)]
+struct Icon { window: usize, id: u32, words: String, colour: Option<[u8; 3]> }
+#[derive(Default)]
+struct Shown { /** Else it answers as while it only starts. */ takes: bool, icon: Option<Icon>, asked: usize }
+
+/// Stands for the taskbar: Windows sends all icons to the window of this class on the desktop of the program, so none comes in the user's own.
+struct Taskbar { shown: Arc<Mutex<Shown>>, window: usize, thread: Option<std::thread::JoinHandle<()>> }
+thread_local! { static SHOWN: RefCell<Option<Arc<Mutex<Shown>>>> = const { RefCell::new(None) }; }
+
+unsafe extern "system" fn taskbar(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if message != WM_COPYDATA { return unsafe { if message == WM_DESTROY { PostQuitMessage(0); } DefWindowProcW(window, message, w, l) }; }
+    // SAFETY: Windows gives a copy that lives as long as this call.
+    let (what, data) = unsafe { let c = &*(l as *const COPYDATASTRUCT); (c.dwData, std::slice::from_raw_parts(c.lpData.cast::<u8>(), c.cbData as usize)) };
+    let at = |n: usize| data.get(n..n + 4).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()));
+    SHOWN.with_borrow(|s| {
+        let mut s = s.as_ref().unwrap().lock().unwrap();
+        match what {
+            // An icon: a mark, what to do with it, and `NOTIFYICONDATAW` as a program of 32 bits has it.
+            1 => {
+                s.asked += 1;
+                let (does, window, id, flags) = (at(4), at(12) as usize, at(16), at(20));
+                if !s.takes { return 0; }
+                if does == NIM_DELETE { return LRESULT::from(s.icon.take_if(|i| (i.window, i.id) == (window, id)).is_some()); }
+                if does == NIM_ADD { s.icon = Some(Icon { window, id, words: String::new(), colour: None }); }
+                let Some(i) = s.icon.as_mut().filter(|i| (i.window, i.id) == (window, id)) else { return 0 };
+                if flags & NIF_TIP != 0 { let t: Vec<u16> = data[32..].as_chunks::<2>().0.iter().take(128).map(|b| u16::from_le_bytes(*b)).take_while(|c| *c != 0).collect(); i.words = String::from_utf16_lossy(&t); }
+                if flags & NIF_ICON != 0 { i.colour = colour(at(28) as usize as HICON); }
+                1
+            }
+            // Where it stands: first its left top, then its right bottom.
+            3 => if at(4) == 1 { 0x0010_0010 } else { 0x0020_0020 },
+            _ => 0,
+        }
+    })
+}
+/// Of what is most to be seen in it.
+fn colour(icon: HICON) -> Option<[u8; 3]> {
+    unsafe {
+        let mut i: ICONINFO = std::mem::zeroed();
+        if GetIconInfo(icon, &mut i) == 0 { return None; }
+        let mut b = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: 32, biHeight: -32, biPlanes: 1, biBitCount: 32, ..std::mem::zeroed() }, ..std::mem::zeroed() };
+        let (screen, mut all) = (GetDC(null_mut()), vec![[0_u8; 4]; 32 * 32]);
+        let lines = GetDIBits(screen, i.hbmColor, 0, 32, all.as_mut_ptr().cast(), &mut b, DIB_RGB_COLORS);
+        ReleaseDC(null_mut(), screen); DeleteObject(i.hbmColor); DeleteObject(i.hbmMask);
+        all.iter().max_by_key(|p| p[3]).filter(|_| lines == 32).map(|p| [p[2], p[1], p[0]])
+    }
+}
+
+impl Taskbar {
+    /// Before any program starts there.
+    fn new(desk: &Desktop) -> Self {
+        let shown = Arc::<Mutex<Shown>>::default();
+        let (tell, told) = mpsc::channel();
+        let (own, name) = (shown.clone(), desk.name.clone());
+        let thread = std::thread::spawn(move || unsafe {
+            let desk = OpenDesktopW(wide(&name).as_ptr(), 0, 0, GENERIC_ALL);
+            assert!(SetThreadDesktop(desk) != 0);
+            SHOWN.set(Some(own));
+            let class = wide("Shell_TrayWnd");
+            RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(taskbar), lpszClassName: class.as_ptr(), ..std::mem::zeroed() });
+            tell.send(CreateWindowExW(0, class.as_ptr(), null(), WS_POPUP, 0, 0, 0, 0, null_mut(), null_mut(), null_mut(), null()) as usize).unwrap();
+            let mut m: MSG = std::mem::zeroed();
+            while GetMessageW(&mut m, null_mut(), 0, 0) > 0 { DispatchMessageW(&m); }
+        });
+        let window = told.recv().unwrap();
+        let bar = Self { shown, window, thread: Some(thread) };
+        // Taking away an icon that isn't there does nothing anywhere. It comes here, so what the program tells does too.
+        unsafe { Shell_NotifyIconW(NIM_DELETE, &NOTIFYICONDATAW { cbSize: size_of::<NOTIFYICONDATAW>() as u32, hWnd: window as HWND, uID: 77, ..std::mem::zeroed() }); }
+        assert_eq!(bar.shown.lock().unwrap().asked, 1, "Windows tells it another taskbar: don't start a program with an icon");
+        bar
+    }
+    fn takes(&self) { self.shown.lock().unwrap().takes = true; }
+    /// As the taskbar tells all windows when it comes.
+    fn comes(&self, p: &Program) {
+        self.takes();
+        let w = until("the window of the icon", || p.part("tray_icon_app"));
+        unsafe { PostMessageW(w, RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()), 0, 0); }
+    }
+    fn icon(&self) -> Option<Icon> { self.shown.lock().unwrap().icon.clone() }
+    /// As the menu tells it. Windows opens none on a desktop that nobody sees, and tells no place of the mouse, so a click can't be tried.
+    fn pick(&self, what: usize) { let i = until("the icon", || self.icon()); unsafe { PostMessageW(i.window as HWND, WM_COMMAND, what, 0); } }
+}
+/// The menu in `system.rs`, as `muda` numbers what stands in it, the line between too.
+const OPEN: usize = 1000;
+const QUIT: usize = 1002;
+const QUIT_ALL: usize = 1003;
+impl Drop for Taskbar { fn drop(&mut self) { unsafe { PostMessageW(self.window as HWND, WM_CLOSE, 0, 0); } if let Some(t) = self.thread.take() { t.join().ok(); } } }
+
+struct Part { pid: u32, class: &'static str, found: HWND }
+unsafe extern "system" fn part(window: HWND, to: LPARAM) -> BOOL {
+    // SAFETY: as in `look`.
+    let to = unsafe { &mut *(to as *mut Part) };
+    let (mut pid, mut class) = (0, [0_u16; 64]);
+    let n = unsafe { GetWindowThreadProcessId(window, &mut pid); GetClassNameW(window, class.as_mut_ptr(), 64) };
+    if pid == to.pid && String::from_utf16_lossy(&class[..n as usize]) == to.class { to.found = window; }
+    i32::from(to.found.is_null())
+}
+impl Program<'_> {
+    /// Any window of it, whatever stands in it.
+    fn part(&self, class: &'static str) -> Option<HWND> { let mut l = Part { pid: self.pid, class, found: null_mut() }; unsafe { EnumDesktopWindows(self.desk.desk, Some(part), &raw mut l as LPARAM); } (!l.found.is_null()).then_some(l.found) }
+    fn ends(&self) { until("it ends", || (!self.runs()).then_some(())); }
+    fn said(&self) -> String { std::fs::read_to_string(&self.log).unwrap_or_default() }
+
+}
+
+/// On the screen, if the desktop was one that is seen: shown, and not cloaked by itself.
+fn seen(window: HWND) -> bool { let mut cloaked = 0_u32; unsafe { DwmGetWindowAttribute(window, DWMWA_CLOAKED as u32, (&raw mut cloaked).cast(), 4); IsWindowVisible(window) != 0 && cloaked & DWM_CLOAKED_APP == 0 } }
+/// Of all windows on this desktop.
+fn has_keyboard(window: HWND) -> bool { unsafe { let mut g = GUITHREADINFO { cbSize: size_of::<GUITHREADINFO>() as u32, ..std::mem::zeroed() }; GetGUIThreadInfo(GetWindowThreadProcessId(window, null_mut()), &mut g) != 0 && g.hwndActive == window } }
+fn message() -> Vec<EventBody> { vec![EventBody::MessageAdded { message: MessageId::new(), text: "one".into(), attachments: vec![] }] }
+fn start(w: &World, text: &str) -> Command { Command::Start { agent: "fake".into(), folder: w.shop(), text: Some(text.into()), attachments: vec![], model: None, effort: None, permissions: Permissions::AskFirst, folders: vec![] } }
+fn one_opened(w: &World) { asks(w, "the first chat comes up", vec![], |k| k.settings.as_ref()?.get("open").map(|_| ())); }
+/// Tells the engine, and waits until it is so.
+fn tells(w: &World, what: &str, tell: Command, f: impl Fn(&Known) -> bool) {
+    let v = View::start(Options { pipe: w.pipe.clone(), screen: SCREEN.into(), engine: None }, || {}).unwrap();
+    until("the engine", || v.known().told.then_some(()));
+    v.tell(tell);
+    until(what, || f(&v.known()).then_some(()));
+    v.finish(Duration::from_secs(10));
+}
+fn working(k: &Known) -> bool { k.chats.values().any(|c| c.state == ChatState::Working) }
+
+#[test]
+fn at_login_nothing_is_seen_until_the_user_wants_it() {
+    let w = World::new(Talk::Claude, &json!({}));
+    let desk = Desktop::new();
+    let env = [("LOAF_TRAY", "unseen"), ("LOAF_LOG", "warn,loaf_window=debug")];
+    let p = desk.start_with(&w, &env, "--at-login");
+    // As fast as it can: a flash is a few milliseconds.
+    let (mut since, mut shown) = (None::<Instant>, false);
+    let window = until("it is in the tray", || {
+        let began = Instant::now();
+        while began.elapsed() < Duration::from_millis(100) {
+            let Some(w) = p.part("Window Class").filter(|w| unsafe { IsWindowVisible(*w) } != 0) else { continue };
+            shown = true;
+            assert!(!seen(w), "it flashed up");
+        }
+        if p.said().contains("to the tray") { since.get_or_insert_with(Instant::now); }
+        p.find_one(None, false).filter(|_| since.is_some_and(|s| s.elapsed() > Duration::from_secs(2)))
+    });
+    println!("shown but cloaked was seen: {shown}, the keyboard is at it: {}", has_keyboard(window));
+    let second = desk.start(&w, &env);
+    until("it is open", || seen(window).then_some(()));
+    second.ends();
+    drop(p);
+    // Without a tray it has to be seen.
+    let p = desk.start_with(&w, &[], "--at-login");
+    until("it is there without a tray", || p.find(None).filter(|w| seen(*w)));
+}
+
+#[test]
+fn the_icon_opens_the_window_counts_the_questions_and_quits() {
+    let w = World::new(Talk::Claude, &json!({ "turns": [{ "when": "ask", "do": [{ "question": { "text": "Which colour?", "options": ["Red", "Blue"] } }, { "text": "thanks" }] }] }));
+    w.old_chat(message());
+    let desk = Desktop::new();
+    let bar = Taskbar::new(&desk);
+    let env = [("LOAF_TRAY", "on"), ("LOAF_LOG", "warn,loaf_window=debug")];
+    let p = desk.start_with(&w, &env, "--at-login");
+    until("it is in the tray", || p.said().contains("to the tray").then_some(()));
+    // What is so at its start makes no sound.
+    one_opened(&w);
+    // The taskbar comes only now, as after a login. Then all is there that changed before.
+    tells(&w, "it asks", start(&w, "ask me"), |k| k.list.your_turn.len() == 1);
+    until("it is heard", || p.said().contains("it sounded: YourTurn").then_some(()));
+    assert!(bar.icon().is_none());
+    bar.comes(&p);
+    let amber = loaf_look::AMBER.to_array();
+    until("the icon is amber and counts", || bar.icon().filter(|i| i.words == "Loafinity: 1 chat waits for you" && i.colour == Some([amber[0], amber[1], amber[2]])));
+
+    bar.pick(OPEN);
+    let window = p.window();
+    until("it is open", || seen(window).then_some(()));
+    unsafe { PostMessageW(window, WM_CLOSE, 0, 0); }
+    until("it is hidden", || p.find(None).is_none().then_some(()));
+    bar.pick(OPEN);
+    until("it is open again", || p.find(None));
+
+    bar.pick(QUIT);
+    p.ends();
+    assert!(bar.icon().is_none(), "it takes its icon with it");
+    w.engine_ends();
+}
+
+#[test]
+fn quitting_stops_the_chats_only_when_the_user_says_so() {
+    let w = World::new(Talk::Claude, &json!({ "turns": [{ "when": "stay", "do": [{ "text": "here I stay" }, { "hang": "quiet" }] }] }));
+    let desk = Desktop::new();
+    let bar = Taskbar::new(&desk);
+    bar.takes();
+    let env = [("LOAF_TRAY", "on")];
+    let p = desk.start(&w, &env);
+    p.window();
+    tells(&w, "it works", start(&w, "stay"), working);
+    bar.pick(QUIT);
+    p.ends();
+    w.engine_ends();
+    let p = desk.start(&w, &env);
+    p.window();
+    assert!(asks(&w, "the chat", vec![], |k| Some(working(k))), "it goes on");
+    bar.pick(QUIT_ALL);
+    p.ends();
+    w.engine_ends();
+    let p = desk.start(&w, &env);
+    p.window();
+    assert!(!asks(&w, "the chat", vec![], |k| Some(working(k))), "it is stopped");
+}
+
+#[test]
+fn without_an_engine_a_quit_that_can_not_be_is_said_each_time() {
+    let w = World::new(Talk::Claude, &json!({}));
+    let desk = Desktop::new();
+    let bar = Taskbar::new(&desk);
+    bar.takes();
+    let p = desk.start_with(&w, &[("LOAF_TRAY", "on"), ("LOAF_LOG", "warn,loaf_window=debug"), ("LOAF_ENGINE", "no-such-engine.exe")], "--at-login");
+    until("it is in the tray", || p.said().contains("to the tray").then_some(()));
+    for _ in 0..2 {
+        until("it is hidden", || p.find(None).is_none().then_some(()));
+        let began = Instant::now();
+        bar.pick(QUIT_ALL);
+        let window = p.window();
+        println!("it came up after {:?}", began.elapsed());
+        std::thread::sleep(Duration::from_secs(1));
+        assert!(p.runs() && seen(window));
+        unsafe { PostMessageW(window, WM_CLOSE, 0, 0); }
+    }
+    bar.pick(QUIT);
+    p.ends();
 }
