@@ -3,17 +3,22 @@
 //! [`build`] makes rows of the events, only when there are other events. A row is laid out only while it is on screen; how high it was then is kept, and
 //! until then guessed. What the user reads is held by the row it is in ([`At`]), so nothing that comes above or below moves it. What isn't history yet
 //! (questions, messages that wait, what is being written) stands under the rows.
+//!
+//! Not shown: a changed setting (it stands under the box to type in, and an agent tells its own names for them at each start), and lines the plug-in doesn't
+//! know (they are raw, and kept in the history).
 
 use crate::here::*;
-use egui::{Align, Label, Layout, Rect, RichText, ScrollArea, Ui, UiBuilder, text::LayoutJob, pos2, vec2};
+use egui::{Align, Label, Layout, Popup, Rect, RichText, ScrollArea, SetOpenCommand, Ui, UiBuilder, text::LayoutJob, pos2, vec2};
 use loaf_core::{Millis, command::*, event::*, ids::*, status::ChatState};
 use loaf_look::*;
 use loaf_view::{How, Link, OpenChat};
 use pulldown_cmark as md;
-use std::{collections::{BTreeMap, BTreeSet, HashMap, HashSet}, rc::Rc, sync::Arc};
+use std::{collections::{BTreeMap, BTreeSet, HashMap, HashSet}, ops::Range, rc::Rc, sync::Arc};
 
 /// How high a row is taken for until it was on screen.
 const GUESS: f32 = 60.0;
+/// Between a message and what is said about it.
+const CLOSE: f32 = 4.0;
 /// So many lines of what a command said; all of it is in the Console tab.
 const LINES_SHOWN: usize = 12;
 /// To an agent whose turn ended early. What it was doing it knows itself.
@@ -54,10 +59,18 @@ struct Built {
     rows: Vec<Row>,
     /// Messages that wait, and those of which nobody knows whether they arrived.
     open: Vec<usize>,
-    /// Why the last turn ended early. The bool: in the middle of something.
-    stop: Option<(u64, String, bool)>,
+    stop: Option<Stop>,
     turn: Option<Millis>,
+    /// Messages and questions stand where they were sent or answered: by the number of their event, the key of that row. [`UNDER`]: they still stand
+    /// under the rows.
+    placed: HashMap<u64, u64>,
+    /// Tools that run.
+    runs: HashSet<ToolId>,
 }
+const UNDER: u64 = u64::MAX;
+
+/// Why the last turn ended early.
+struct Stop { key: u64, why: String, /** In the middle of something. */ middle: bool, /** The agent said why, and hasn't been started again since. */ told: bool }
 
 struct Row { /** Counts up, and stays when older rows come. */ key: u64, what: What, high: Option<f32>, since: f64, text: Option<Rc<Vec<Block>>> }
 
@@ -71,9 +84,9 @@ struct Step { at: usize, seq: u64, end: Option<usize>, /** Its agent ended first
 fn build(open: &OpenChat) -> Built {
     use EventBody as E;
     let mut b = Built::default();
-    let (mut added, mut tools, mut asks, mut files) = (BTreeMap::new(), HashMap::new(), HashMap::new(), vec![]);
+    let (mut added, mut tools, mut asks, mut files, mut unclear) = (BTreeMap::new(), HashMap::new(), HashMap::new(), vec![], HashSet::new());
     fn push(b: &mut Built, key: u64, what: What) {
-        if let Some((key, why, true)) = b.stop.take() { b.rows.push(Row { key, what: What::Note(why), high: None, since: f64::NEG_INFINITY, text: None }); }
+        if let Some(Stop { key, why, middle: true, .. }) = b.stop.take() { b.rows.push(Row { key, what: What::Note(why), high: None, since: f64::NEG_INFINITY, text: None }); }
         b.rows.push(Row { key, what, high: None, since: f64::NEG_INFINITY, text: None });
     }
     for (n, e) in open.events.iter().enumerate() {
@@ -82,14 +95,18 @@ fn build(open: &OpenChat) -> Built {
             E::MessageAdded { message, .. } => { added.insert(*message, n); }
             E::MessageMoved { message, state } => match state {
                 // It stands where the agent got it, not where it was written.
-                MessageState::Sent | MessageState::TakenUp | MessageState::Answered => if !matches!(open.messages.get(message), Some(MessageState::Waiting | MessageState::Unclear | MessageState::TakenBack)) && let Some(at) = added.remove(message) { push(&mut b, key, What::You(at)); },
+                MessageState::Sent | MessageState::TakenUp | MessageState::Answered => if !matches!(open.messages.get(message), Some(MessageState::Waiting | MessageState::Unclear | MessageState::TakenBack)) && let Some(at) = added.remove(message) { b.placed.insert(open.events[at].seq, key); push(&mut b, key, What::You(at)); },
                 // The user may still want its words.
-                MessageState::TakenBack => if let Some(at) = added.remove(message) && let E::MessageAdded { text, .. } = &open.events[at].body { push(&mut b, key, What::Note(format!("Not sent: {text}"))); },
-                MessageState::Waiting | MessageState::Unclear => {}
+                MessageState::TakenBack => if let Some(at) = added.remove(message) && let E::MessageAdded { text, attachments, .. } = &open.events[at].body {
+                    b.placed.insert(open.events[at].seq, key);
+                    push(&mut b, key, What::Note(format!("{}: {}", if unclear.contains(message) { "Nobody can tell whether the agent got this" } else { "Not sent" }, whole(text, attachments))));
+                },
+                MessageState::Unclear => { unclear.insert(*message); }
+                MessageState::Waiting => {}
             },
             E::Text { text, .. } => if !text.trim().is_empty() { push(&mut b, key, What::Said(n)); },
             E::Thinking { .. } | E::ToolStarted { .. } => {
-                if !matches!(b.rows.last(), Some(Row { what: What::Did(_), .. })) || b.stop.as_ref().is_some_and(|s| s.2) { push(&mut b, key, What::Did(vec![])); }
+                if !matches!(b.rows.last(), Some(Row { what: What::Did(_), .. })) || b.stop.as_ref().is_some_and(|s| s.middle) { push(&mut b, key, What::Did(vec![])); }
                 let row = b.rows.len() - 1;
                 if let Some(Row { what: What::Did(steps), .. }) = b.rows.last_mut() {
                     if let E::ToolStarted { tool, .. } = &e.body { tools.insert(tool.clone(), (row, steps.len())); }
@@ -100,9 +117,9 @@ fn build(open: &OpenChat) -> Built {
                 if let Some((row, step)) = tools.remove(tool) && let What::Did(steps) = &mut b.rows[row].what { steps[step].end = Some(n); }
                 if !changed.is_empty() { files.push(n); }
             }
-            E::Asked { ask } => { asks.insert(ask.id.clone(), ask); }
-            E::AskAnswered { ask, answer } => if let Some(ask) = asks.remove(ask) { push(&mut b, key, What::Note(answered(ask, answer))); },
-            E::AskGone { ask } => if let Some(ask) = asks.remove(ask) { push(&mut b, key, What::Note(format!("No longer asked: {}", about(ask)))); },
+            E::Asked { ask } => { asks.insert(ask.id.clone(), (ask, e.seq)); }
+            E::AskAnswered { ask, answer } => if let Some((ask, seq)) = asks.remove(ask) { b.placed.insert(seq, key); push(&mut b, key, What::Note(answered(ask, answer))); },
+            E::AskGone { ask } => if let Some((ask, seq)) = asks.remove(ask) { b.placed.insert(seq, key); push(&mut b, key, What::Note(format!("No longer asked: {}", about(ask)))); },
             E::TurnStarted => b.turn = Some(e.at),
             E::TurnEnded { end, .. } => {
                 b.turn = None;
@@ -110,37 +127,49 @@ fn build(open: &OpenChat) -> Built {
                 let why = match end {
                     TurnEnd::Finished => { b.stop = None; continue }
                     TurnEnd::Stopped => "This turn was stopped.".into(),
-                    TurnEnd::CutOff => match b.stop.take() { Some((_, why, _)) => why, None => "The agent ended in the middle of this.".into() },
+                    TurnEnd::CutOff => match b.stop.take() { Some(s) => s.why, None => "The agent ended in the middle of this.".into() },
                     TurnEnd::Failed { reason, why: FailWhy::Limit } => format!("The limit of the plan is reached. {reason}"),
                     TurnEnd::Failed { reason, why: FailWhy::SignIn } => format!("Sign in with the agent's own program first. {reason}"),
                     TurnEnd::Failed { reason, .. } => format!("It went wrong: {reason}"),
                 };
-                b.stop = Some((key + 1, why, true));
+                b.stop = Some(Stop { key: key + 1, why, middle: true, told: *end != TurnEnd::CutOff });
             }
             E::RunEnded { end, .. } => {
                 for (_, (row, step)) in tools.drain() { if let What::Did(steps) = &mut b.rows[row].what { steps[step].cut = true; } }
                 asks.clear();
-                let middle = b.turn.take().is_some() || b.stop.as_ref().is_some_and(|s| s.2);
+                let in_turn = b.turn.take().is_some();
+                // That it then ended too says less than why.
+                if !in_turn && b.stop.as_ref().is_some_and(|s| s.told) { continue; }
+                let middle = in_turn || b.stop.as_ref().is_some_and(|s| s.middle);
                 let why = match end {
                     RunEnd::Asked => continue,
                     RunEnd::Died { code } => format!("The agent ended by itself{}. Nothing that was said is lost.", code.map_or(String::new(), |c| format!(" (code {c})"))),
                     RunEnd::Lost => "Stopped, for example because the PC restarted. Nothing that was said is lost.".into(),
                     RunEnd::CouldNotStart { reason } => format!("The agent couldn't start: {reason}"),
                 };
-                b.stop = Some((key + 1, why, middle));
+                b.stop = Some(Stop { key: key + 1, why, middle, told: false });
             }
             E::Notice { level, text } => push(&mut b, key, if *level == NoticeLevel::Info { What::Note(text.clone()) } else { What::Notice(text.clone()) }),
             E::Closed => push(&mut b, key, What::Note("Closed".into())),
-            E::RunStarted { .. } | E::SessionKnown { .. } | E::TokensUsed { .. } | E::LimitsSeen { .. } | E::SettingChanged { .. } | E::TitleChanged { .. } | E::Reopened | E::Unknown { .. } => {}
+            E::RunStarted { .. } => if let Some(s) = &mut b.stop { s.told = false; },
+            E::SessionKnown { .. } | E::TokensUsed { .. } | E::LimitsSeen { .. } | E::SettingChanged { .. } | E::TitleChanged { .. } | E::Reopened | E::Unknown { .. } => {}
         }
     }
     b.open = added.into_iter().filter(|(m, _)| matches!(open.messages.get(m), Some(MessageState::Waiting | MessageState::Unclear))).map(|(_, n)| n).collect();
     b.open.sort_unstable();
+    b.placed.extend(b.open.iter().map(|n| open.events[*n].seq).chain(asks.into_values().map(|a| a.1)).map(|seq| (seq, UNDER)));
+    b.runs = tools.into_keys().collect();
     b
 }
 
 /// What was asked, in one line.
-fn about(ask: &Ask) -> String { clean(ask.details.lines().next().filter(|_| matches!(ask.what, AskWhat::Approval { .. })).unwrap_or(&ask.title)) }
+fn about(ask: &Ask) -> String {
+    if !matches!(ask.what, AskWhat::Approval { .. }) { return clean(&ask.title); }
+    // What isn't simple comes as JSON, and that begins with a bracket.
+    let json = serde_json::from_str::<serde_json::Value>(&ask.details).unwrap_or_default();
+    let first = json["command"].as_str().unwrap_or(&ask.details).lines().next().unwrap_or_default();
+    clean(if first.chars().any(char::is_alphanumeric) { first } else { &ask.title })
+}
 
 fn answered(ask: &Ask, answer: &Answer) -> String {
     match (answer, &ask.what) {
@@ -175,7 +204,7 @@ fn sum(steps: &[Step], events: &[Arc<Event>], live: bool) -> String {
         // The same file twice is one file.
         let mut each = if matches!(what, ToolKind::Read | ToolKind::Edit) { vec![title.clone()] } else { vec![tool.0.clone()] };
         if let Some(EventBody::ToolEnded { ok, files, .. }) = s.end.map(|n| &events[n].body) {
-            if !ok { failed += 1; }
+            if !ok { failed += 1; if *what == ToolKind::Edit { continue; } }
             if *what == ToolKind::Edit && !files.is_empty() { each = files.iter().map(|f| f.path.clone()).collect(); }
         }
         match done.iter_mut().find(|d| d.0 == *what) { Some(d) => d.1.extend(each), None => done.push((*what, each.into_iter().collect())) }
@@ -230,7 +259,8 @@ impl One {
         if sending > self.sending { self.at = At::End; }
         self.sending = sending;
         if let Some((_, seq)) = here.place.filter(|p| p.0 == line.id) && (open.first() <= seq || !open.more) {
-            self.at = self.built.rows.get(self.row(seq * 2 + 1)).map_or(At::End, |r| At::Row(r.key, -EDGES));
+            let key = self.built.placed.get(&seq).copied().unwrap_or(seq * 2 + 1);
+            self.at = self.built.rows.get(self.row(key)).filter(|_| key != UNDER).map_or(At::End, |r| At::Row(r.key, -EDGES));
             here.arrived();
         }
 
@@ -327,6 +357,8 @@ impl One {
                 if steps.iter().any(|s| self.unfolded.contains(&s.seq)) { ui.indent("steps", |ui| for s in steps { step(ui, here, line, open, s); }); }
             }
         }
+        let words = match &r.what { What::You(at) | What::Said(at) => match &open.events[*at].body { EventBody::MessageAdded { text, .. } | EventBody::Text { text, .. } => text, _ => "" }, _ => "" };
+        if !words.is_empty() { menu(ui, egui::Id::new(("menu", line.id, r.key)), words); }
         clicked
     }
 
@@ -338,8 +370,8 @@ impl One {
         for w in &open.writing { match &w.live {
             Live::Text { piece, .. } => blocks(ui, &parse(piece), true),
             Live::Thinking { .. } => { ui.label(side("Thinking")); }
-            // One that runs stands among the steps.
-            Live::Tool { .. } => {}
+            // One that runs stands among the steps; the others are only being given what to do.
+            Live::Tool { tool, .. } => if !self.built.runs.contains(tool) { ui.label(side("Preparing the next step")); },
         } }
         if let Some(why) = &open.trouble { notice(ui, &format!("Not all of this chat can be shown: {why}"), &[]); }
 
@@ -348,10 +380,10 @@ impl One {
         }
         self.drafts.retain(|id, _| line.asks.iter().any(|a| a.id == *id));
         for n in &self.built.open {
-            let EventBody::MessageAdded { message, text, .. } = &open.events[*n].body else { continue };
+            let EventBody::MessageAdded { message, text, attachments } = &open.events[*n].body else { continue };
             if open.messages.get(message) != Some(&MessageState::Unclear) { continue; }
             question(ui, "Nobody can tell whether the agent got this message. Send it again?", None, |ui| {
-                ui.add(Label::new(side(text)).wrap());
+                ui.add(Label::new(side(whole(text, attachments))).wrap());
                 across(ui, |ui| for (kind, words, send_again) in [(Kind::Main, "Send again", true), (Kind::Normal, "Leave it", false)] {
                     if button(ui, kind, words).clicked() { here.tell(Command::Settle { chat: line.id, message: *message, send_again }); }
                 });
@@ -361,24 +393,24 @@ impl One {
 
         let waits = self.built.open.iter().any(|n| matches!(&open.events[*n].body, EventBody::MessageAdded { message, .. } if open.messages.get(message) == Some(&MessageState::Waiting)));
         if line.state == ChatState::Stopped {
-            let why = self.built.stop.as_ref().map_or("Stopped.", |s| &s.1);
+            let why = self.built.stop.as_ref().map_or("Stopped.", |s| &s.why);
             let why = if waits { format!("{why} A message still waits: it goes out when you continue.") } else { why.into() };
-            let coming = here.known.asked.values().any(|a| a.how == How::OnItsWay && matches!(a.command, Command::Resume { chat } if chat == line.id)) || self.sending > 0;
+            let coming = here.known.asked.values().any(|a| a.how == How::OnItsWay && matches!(a.command, Command::Resume { chat } if chat == line.id)) || here.known.sending(line.id).any(|(_, a)| matches!(a.how, How::OnItsWay | How::Saved(_)));
             if notice(ui, &why, if coming { &[] } else { &[(Kind::Main, "Continue")] }).is_some() {
                 // An agent that is only started again does nothing by itself.
                 let held = waits || open.messages.values().any(|s| *s == MessageState::Sent);
                 here.tell(if held { Command::Resume { chat: line.id } } else { Command::Send { chat: line.id, text: GO_ON.into(), attachments: vec![], when: When::Soon } });
             }
-        } else if let Some((_, why, true)) = &self.built.stop { ui.add(Label::new(side(why)).wrap()); }
+        } else if let Some(Stop { why, middle: true, .. }) = &self.built.stop { ui.add(Label::new(side(why)).wrap()); }
 
         let works = line.state == ChatState::Working;
         for n in &self.built.open {
-            let EventBody::MessageAdded { message, text, .. } = &open.events[*n].body else { continue };
+            let EventBody::MessageAdded { message, text, attachments } = &open.events[*n].body else { continue };
             if open.messages.get(message) != Some(&MessageState::Waiting) { continue; }
-            let back = ui.push_id(message.0, |ui| if works && !line.paused { later(ui, text).clicked() } else {
+            let back = ui.push_id(message.0, |ui| { ui.spacing_mut().item_spacing.y = CLOSE; if works && !line.paused { later(ui, &whole(text, attachments)).clicked() } else {
                 your(ui, &open.events[*n].body);
                 below(ui, if line.paused { "Goes out when the chats go on" } else { "Not sent yet" }, &["Take back"]).is_some()
-            }).inner;
+            } }).inner;
             if back { here.tell(Command::TakeBack { chat: line.id, message: *message }); }
         }
         on_its_way(ui, here, line, &mut since);
@@ -398,6 +430,7 @@ fn on_its_way(ui: &mut Ui, here: &Here, line: &ChatLine, since: &mut impl FnMut(
     for (id, a) in here.known.sending(line.id) {
         let Command::Send { text, attachments, .. } = &a.command else { continue };
         slide_in(ui, since(egui::Id::new(("sending", id.0))), |ui| ui.push_id(id.0, |ui| {
+            ui.spacing_mut().item_spacing.y = CLOSE;
             bubble(ui, text, attachments);
             let (words, links): (_, &[&str]) = match &a.how {
                 How::Refused(p) => (format!("Not sent: {p}"), &["Send again", "Drop"]),
@@ -425,10 +458,19 @@ fn failed(how: &How) -> Option<String> { match how { How::Refused(p) => Some(p.t
 fn of_chat(c: &Command, of: ChatId) -> bool { matches!(c, Command::Resume { chat } | Command::Settle { chat, .. } | Command::TakeBack { chat, .. } | Command::Answer { chat, .. } if *chat == of) }
 
 fn your(ui: &mut Ui, e: &EventBody) { if let EventBody::MessageAdded { text, attachments, .. } = e { bubble(ui, text, attachments); } }
-fn bubble(ui: &mut Ui, text: &str, with: &[Attachment]) {
-    let with: Vec<_> = with.iter().map(|a| match a { Attachment::Image { .. } => "a picture", Attachment::Path { path } => path }).collect();
-    if !text.is_empty() || with.is_empty() { you(ui, text); }
-    if !with.is_empty() { below(ui, &format!("With {}", with.join(", ")), &[]); }
+fn bubble(ui: &mut Ui, text: &str, files: &[Attachment]) {
+    if !text.is_empty() || files.is_empty() { you(ui, text); }
+    if !files.is_empty() { below(ui, &with(files), &[]); }
+}
+fn with(files: &[Attachment]) -> String { format!("With {}", files.iter().map(|a| match a { Attachment::Image { .. } => "a picture", Attachment::Path { path } => path }).collect::<Vec<_>>().join(", ")) }
+/// A message in one piece of text, so one that is only a picture isn't empty.
+fn whole(text: &str, files: &[Attachment]) -> String { if files.is_empty() { text.into() } else { format!("{text}\n{}", with(files)).trim_start().into() } }
+
+/// A right click on a message copies all of it, as it was written: a selection is lost when one of its ends goes out of sight.
+fn menu(ui: &Ui, id: egui::Id, words: &str) {
+    let r = ui.interact(ui.min_rect(), id, egui::Sense::hover());
+    let asked = ui.rect_contains_pointer(r.rect) && ui.input(|i| i.pointer.secondary_clicked());
+    Popup::menu(&r).open_memory(asked.then_some(SetOpenCommand::Bool(true))).at_pointer_fixed().show(|ui| if link(ui, "Copy message", false).clicked() { ui.ctx().copy_text(words.into()); });
 }
 /// Words under a bubble, on the right, and links behind them.
 fn below(ui: &mut Ui, words: &str, links: &[&str]) -> Option<usize> {
@@ -446,8 +488,8 @@ fn step(ui: &mut Ui, here: &mut Here, line: &ChatLine, open: &OpenChat, s: &Step
             let end = s.end.map(|n| &open.events[n].body);
             let how = match end { Some(EventBody::ToolEnded { ok: false, .. }) => " (failed)", None if s.cut => " (cut off)", _ => "" };
             ui.add(Label::new(text(format!("{title}{how}"))).wrap());
-            if *what != ToolKind::Command { return; }
-            if let Some(c) = input["command"].as_str().filter(|c| c != title) { ui.add(Label::new(mono_small(c)).wrap()); }
+            if *what != ToolKind::Command && !matches!(end, Some(EventBody::ToolEnded { ok: false, .. })) { return; }
+            if let Some(c) = input["command"].as_str().filter(|c| c != title && *what == ToolKind::Command) { ui.add(Label::new(mono_small(c)).wrap()); }
             let said = match end {
                 Some(EventBody::ToolEnded { output, .. }) => output.as_str(),
                 _ => open.writing.iter().find_map(|w| match &w.live { Live::Tool { tool: t, piece } if t == tool => Some(piece.as_str()), _ => None }).unwrap_or(""),
@@ -456,7 +498,7 @@ fn step(ui: &mut Ui, here: &mut Here, line: &ChatLine, open: &OpenChat, s: &Step
             let more = last.len() > LINES_SHOWN;
             last.truncate(LINES_SHOWN);
             last.reverse();
-            if more && ui.push_id(s.seq, |ui| link(ui, "All of it is in Console", false)).inner.clicked() { here.go(Go::Tab(line.id, Tab::Console)); }
+            if more && *what == ToolKind::Command && ui.push_id(s.seq, |ui| link(ui, "All of it is in Console", false)).inner.clicked() { here.go(Go::Tab(line.id, Tab::Console)); }
             if !last.is_empty() { ui.add(Label::new(mono_small(last.join("\n")).color(SIDE)).wrap()); }
         }
         _ => {}
@@ -471,7 +513,7 @@ fn answer(ui: &mut Ui, here: &Here, line: &ChatLine, ask: &Ask, d: &mut Draft) {
     question(ui, &asks, Some(details.as_str()).filter(|d| !d.trim().is_empty() && *d != asks), |ui| {
         let again = match given.map(|(id, a)| (id, &a.how)) {
             Some((_, How::OnItsWay | How::Saved(_) | How::Done(_))) => { ui.label(side("Your answer is on its way")); return; }
-            Some((id, How::Refused(p))) => { ui.add(Label::new(text(format!("The answer didn't arrive: {p}"))).wrap()); Some(id) }
+            Some((id, How::Refused(p))) => { ui.add(Label::new(text(format!("The answer wasn't taken: {p}"))).wrap()); Some(id) }
             Some((id, How::NoAnswer)) => { ui.add(Label::new(text("The engine gave no answer. You can answer again.")).wrap()); Some(id) }
             None => None,
         };
@@ -494,15 +536,24 @@ fn approve(ui: &mut Ui, ask: &Ask, options: &[Choice], with_reason: bool, d: &mu
     }
     // Without any choice it could never be ended.
     if options.is_empty() { return button(ui, Kind::Normal, "Skip").clicked().then_some(Answer::Skipped); }
-    // What "always" allows may be long, and must be read whole.
-    let long = |c: &Choice| c.label.chars().count() > 40;
-    for c in options.iter().filter(|c| long(c)) { ui.add(Label::new(side(format!("{}: {}", short(c.what), clean(&c.label)))).wrap()); }
+    let names = names(ui, options.iter().map(|c| clean(&c.label)));
+    for (_, whole) in &names { if let Some(w) = whole { ui.add(Label::new(text(w)).wrap()); } }
     let main = options.iter().position(|c| c.what == ChoiceKind::AllowOnce);
-    let clicked = across(ui, |ui| options.iter().enumerate().filter(|(n, c)| button(ui, if main == Some(*n) { Kind::Main } else { Kind::Normal }, &if long(c) { short(c.what).into() } else { clean(&c.label) }).clicked()).last().map(|(_, c)| c))?;
+    let clicked = across(ui, |ui| options.iter().enumerate().filter(|(n, _)| button(ui, if main == Some(*n) { Kind::Main } else { Kind::Normal }, &names[*n].0).clicked()).last().map(|(_, c)| c))?;
     if with_reason && matches!(clicked.what, ChoiceKind::DenyOnce | ChoiceKind::DenyAlways) { (d.no, d.begun) = (Some((clicked.id.clone(), String::new())), false); return None; }
     Some(Answer::Choice { id: clicked.id.clone(), reason: None })
 }
-fn short(what: ChoiceKind) -> &'static str { match what { ChoiceKind::AllowOnce => "Allow", ChoiceKind::AllowAlways => "Always allow", ChoiceKind::DenyOnce => "No", ChoiceKind::DenyAlways => "Never" } }
+/// What stands on the button for each of these. One that is too long is cut off and gets a number, and comes back whole: what "always" allows must be read.
+fn names(ui: &Ui, all: impl Iterator<Item = String>) -> Vec<(String, Option<String>)> {
+    let most = ui.available_width().min(320.0) - 32.0;
+    let fits = |s: &str| egui::WidgetText::from(text(s)).into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Body).size().x <= most;
+    all.enumerate().map(|(n, label)| {
+        if !label.contains('\n') && fits(&label) { return (label, None); }
+        let mut cut: String = label.lines().next().unwrap_or_default().chars().take(60).collect();
+        while !fits(&format!("{}. {cut}…", n + 1)) && cut.pop().is_some() {}
+        (format!("{}. {}…", n + 1, cut.trim_end()), Some(format!("{}. {label}", n + 1)))
+    }).collect()
+}
 
 fn fill_in(ui: &mut Ui, ask: &Ask, questions: &[Question], d: &mut Draft) -> Option<Answer> {
     d.own.resize(questions.len(), String::new());
@@ -511,26 +562,33 @@ fn fill_in(ui: &mut Ui, ask: &Ask, questions: &[Question], d: &mut Draft) -> Opt
     let mut send = false;
     for (n, q) in questions.iter().enumerate() {
         if q.text != ask.title { ui.add(Label::new(text(clean(&q.text))).wrap()); }
-        for o in q.options.iter().filter(|o| !o.about.is_empty()) { ui.add(Label::new(side(format!("{}: {}", clean(&o.label), clean(&o.about)))).wrap()); }
-        across(ui, |ui| for (m, o) in q.options.iter().enumerate() {
+        let names = names(ui, q.options.iter().map(|o| clean(&o.label)));
+        for (o, (name, whole)) in q.options.iter().zip(&names).filter(|(o, n)| !o.about.is_empty() || n.1.is_some()) {
+            let label = whole.as_ref().unwrap_or(name);
+            ui.add(Label::new(side(if o.about.is_empty() { label.clone() } else { format!("{label}: {}", clean(&o.about)) })).wrap());
+        }
+        if !names.is_empty() { across(ui, |ui| for (m, (name, _)) in names.iter().enumerate() {
             let on = d.picked.contains(&(n, m));
             // Also without its colour it is seen which are chosen.
-            if button(ui, if on { Kind::Main } else { Kind::Normal }, &if on { format!("✔ {}", clean(&o.label)) } else { clean(&o.label) }).clicked() {
+            if button(ui, if on { Kind::Main } else { Kind::Normal }, &if on { format!("✔ {name}") } else { name.clone() }).clicked() {
                 if !q.several { d.picked.retain(|p| p.0 != n); }
-                if on { d.picked.remove(&(n, m)); } else { d.picked.insert((n, m)); }
+                // Where a click is the answer, it is also after one that didn't arrive.
+                if on && !at_once { d.picked.remove(&(n, m)); } else { d.picked.insert((n, m)); }
                 send |= at_once;
             }
-        });
+        }); }
         if q.own_text { send |= Input { id: egui::Id::new(("own", &ask.id.0, n)), hint: if q.options.is_empty() { "Your answer" } else { "Or something else" }, lines: 0, enter_ends: true }.show(ui, &mut d.own[n]).enter && questions.len() == 1; }
     }
     let given = |n: usize| d.picked.iter().any(|p| p.0 == n) || questions[n].own_text && !d.own[n].trim().is_empty();
-    let all = (0..questions.len()).all(given);
+    let left = (0..questions.len()).filter(|n| !given(*n)).count();
     let skip = across(ui, |ui| {
-        if !at_once || questions[0].own_text { ui.add_enabled_ui(all, |ui| send |= button(ui, Kind::Main, "Send").clicked()); }
+        if !at_once || questions[0].own_text { ui.add_enabled_ui(left < questions.len(), |ui| send |= button(ui, Kind::Main, "Send").clicked()); }
+        // A form can have parts that may stay empty; which ones isn't told.
+        if (1..questions.len()).contains(&left) { ui.label(side(format!("{left} of {} without an answer", questions.len()))); }
         link(ui, "Skip", false).clicked()
     });
     if skip { return Some(Answer::Skipped); }
-    (send && all).then(|| Answer::Questions { answers: questions.iter().enumerate().map(|(n, q)| QuestionAnswer {
+    (send && left < questions.len()).then(|| Answer::Questions { answers: questions.iter().enumerate().filter(|(n, _)| given(*n)).map(|(n, q)| QuestionAnswer {
         question: q.id.clone(),
         options: d.picked.iter().filter(|p| p.0 == n).map(|p| q.options[p.1].id.clone()).collect(),
         text: Some(d.own[n].trim().to_owned()).filter(|t| q.own_text && !t.is_empty()),
@@ -539,26 +597,28 @@ fn fill_in(ui: &mut Ui, ask: &Ask, questions: &[Question], d: &mut Draft) -> Opt
 
 // Markdown
 
+type Words = Vec<(String, Look)>;
+type Links = Vec<(Range<usize>, String)>;
 #[derive(Debug, PartialEq)]
-struct Block { /** How deep in lists and quotes. */ deep: usize, /** Before its first line. */ sign: String, what: Shown }
+struct Block { /** How deep in lists and quotes. */ deep: usize, /** Before its first line. */ sign: String, what: Shown, /** Which of its letters go where. */ links: Links }
 #[derive(Debug, PartialEq)]
-enum Shown { Words(Vec<(String, Look)>), Code(String) }
+enum Shown { Words(Words), Code(String) }
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct Look { strong: bool, slanted: bool, code: bool, heading: bool }
+struct Look { strong: bool, slanted: bool, code: bool, heading: bool, link: bool }
 
 /// Simple Markdown. What isn't known stays as it was written.
 fn parse(source: &str) -> Vec<Block> {
     use md::{Event as E, Tag, TagEnd};
     let (mut out, mut words, mut look, mut lists, mut quotes, mut sign) = (Vec::<Block>::new(), vec![], Look::default(), Vec::<Option<u64>>::new(), 0, String::new());
-    let (mut code, mut to, mut table) = (None::<String>, vec![], 0);
-    macro_rules! flush { () => { if !words.is_empty() { out.push(Block { deep: lists.len() + quotes, sign: std::mem::take(&mut sign), what: Shown::Words(std::mem::take(&mut words)) }); } } }
+    let (mut code, mut to, mut table, mut links) = (None::<String>, vec![], 0, vec![]);
+    macro_rules! flush { () => { if !words.is_empty() { let (words, links) = linked(std::mem::take(&mut words), std::mem::take(&mut links)); out.push(Block { deep: lists.len() + quotes, sign: std::mem::take(&mut sign), what: Shown::Words(words), links }); } } }
     for (e, range) in md::Parser::new_ext(source, md::Options::ENABLE_TABLES).into_offset_iter() {
         if table > 0 { if matches!(e, E::End(TagEnd::Table)) { table = 0; } continue; }
         match e {
             // In letters of one width its columns stand below each other.
-            E::Start(Tag::Table(_)) => { flush!(); table = 1; out.push(Block { deep: lists.len() + quotes, sign: String::new(), what: Shown::Code(source[range].trim_end().into()) }); }
+            E::Start(Tag::Table(_)) => { flush!(); table = 1; out.push(Block { deep: lists.len() + quotes, sign: String::new(), what: Shown::Code(source[range].trim_end().into()), links: vec![] }); }
             E::Start(Tag::CodeBlock(_)) => { flush!(); code = Some(String::new()); }
-            E::End(TagEnd::CodeBlock) => if let Some(c) = code.take() { out.push(Block { deep: lists.len() + quotes, sign: std::mem::take(&mut sign), what: Shown::Code(c.trim_end_matches('\n').into()) }); },
+            E::End(TagEnd::CodeBlock) => if let Some(c) = code.take() { out.push(Block { deep: lists.len() + quotes, sign: std::mem::take(&mut sign), what: Shown::Code(c.trim_end_matches('\n').into()), links: vec![] }); },
             E::Start(Tag::Heading { .. }) => { flush!(); look.heading = true; }
             E::End(TagEnd::Heading(_)) => { flush!(); look.heading = false; }
             E::Start(Tag::List(first)) => { flush!(); lists.push(first); }
@@ -573,12 +633,17 @@ fn parse(source: &str) -> Vec<Block> {
             E::End(TagEnd::Emphasis) => look.slanted = false,
             E::Start(Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. }) => to.push((dest_url, words.len())),
             // Where it goes is always said.
-            E::End(TagEnd::Link | TagEnd::Image) => if let Some((url, from)) = to.pop() { let said: String = words[from.min(words.len())..].iter().map(|w: &(String, Look)| w.0.as_str()).collect(); if said != *url { words.push((format!(" ({url})"), look)); } },
+            E::End(TagEnd::Link | TagEnd::Image) => if let Some((url, from)) = to.pop() {
+                let letters = |w: &[(String, Look)]| w.iter().map(|w| w.0.chars().count()).sum::<usize>();
+                let said: String = words[from.min(words.len())..].iter().map(|w: &(String, Look)| w.0.as_str()).collect();
+                if said != *url { words.push((format!(" ({})", clean(&url)), look)); }
+                if url.starts_with("http://") || url.starts_with("https://") { links.push((letters(&words[..from.min(words.len())])..letters(&words), url.into_string())); }
+            },
             E::Text(t) => match &mut code { Some(c) => c.push_str(&t), None => words.push((t.into_string(), look)) },
             E::Code(t) => words.push((t.into_string(), Look { code: true, ..look })),
             E::Html(t) | E::InlineHtml(t) => words.push((t.into_string(), look)),
             E::SoftBreak | E::HardBreak => words.push(("\n".into(), look)),
-            E::Rule => { flush!(); out.push(Block { deep: 0, sign: String::new(), what: Shown::Words(vec![("—".into(), Look::default())]) }); }
+            E::Rule => { flush!(); out.push(Block { deep: 0, sign: String::new(), what: Shown::Words(vec![("—".into(), Look::default())]), links: vec![] }); }
             _ => {}
         }
     }
@@ -586,25 +651,57 @@ fn parse(source: &str) -> Vec<Block> {
     out
 }
 
+/// Finds the addresses that stand between the words, and marks everything that can be clicked.
+fn linked(words: Words, mut links: Links) -> (Words, Links) {
+    let all: String = words.iter().map(|w| w.0.as_str()).collect();
+    let mut from = 0;
+    while let Some(at) = all[from..].find("http").map(|n| n + from) {
+        let rest = &all[at..];
+        let end = rest.find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '`')).unwrap_or(rest.len());
+        let url = rest[..end].trim_end_matches(['.', ',', ';', ':', '!', '?', '\'', '*', ')', ']']);
+        from = at + url.len().max(4);
+        let n = all[..at].chars().count();
+        if url.split_once("://").is_some_and(|(kind, to)| matches!(kind, "http" | "https") && !to.is_empty()) && !links.iter().any(|l| l.0.contains(&n)) { links.push((n..n + url.chars().count(), url.into())); }
+    }
+    if links.is_empty() { return (words, links); }
+    let (mut out, mut n) = (Words::new(), 0);
+    for (w, l) in words { for c in w.chars() {
+        let l = Look { link: links.iter().any(|x| x.0.contains(&n)), ..l };
+        n += 1;
+        match out.last_mut() { Some((s, last)) if *last == l => s.push(c), _ => out.push((c.into(), l)) }
+    } }
+    (out, links)
+}
+
 /// `writing`: a caret stands behind it, as more is coming.
 fn blocks(ui: &mut Ui, all: &[Block], writing: bool) {
     const DEEP: f32 = 20.0;
+    // By itself: what stands below keeps its distance.
+    ui.scope(|ui| {
     ui.spacing_mut().item_spacing.y = 0.0;
     for (n, b) in all.iter().enumerate() {
         if n > 0 { ui.add_space(if b.sign.is_empty() || all[n - 1].deep < b.deep { 10.0 } else { 4.0 }); }
         let left = b.deep as f32 * DEEP;
         let (at, wide) = (ui.cursor().min, (ui.available_width() - left).max(20.0));
-        let mut inner = ui.new_child(UiBuilder::new().max_rect(Rect::from_min_size(at + vec2(left, 0.0), vec2(wide, 10_000.0))));
+        let mut inner = ui.new_child(UiBuilder::new().id_salt(n).max_rect(Rect::from_min_size(at + vec2(left, 0.0), vec2(wide, 10_000.0))));
         match &b.what {
             Shown::Words(words) => {
                 let mut job = LayoutJob::default();
                 job.wrap.max_width = wide;
                 for (w, l) in words {
                     let t: RichText = if l.code { mono(w) } else if l.strong || l.heading { strong(w) } else { text(w) };
+                    let t = if l.link { t.underline() } else { t };
                     if l.slanted { t.italics() } else { t }.append_to(&mut job, inner.style(), egui::FontSelection::Default, Align::Min);
                 }
                 let galley = inner.fonts_mut(|f| f.layout_job(job));
                 let r = inner.add(Label::new(galley.clone()));
+                if let Some(at) = r.hover_pos().filter(|_| !b.links.is_empty()) {
+                    let letter = galley.cursor_from_pos(at - r.rect.min).index;
+                    if let Some((_, url)) = b.links.iter().find(|l| l.0.contains(&letter)) {
+                        inner.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        if r.clicked() { inner.ctx().open_url(egui::OpenUrl::new_tab(url)); }
+                    }
+                }
                 if writing && n + 1 == all.len() && let Some(last) = galley.rows.last() { caret(&inner, r.rect.min + vec2(last.rect().right() + 4.0, last.rect().top() + 3.0)); }
             }
             Shown::Code(code) => {
@@ -618,6 +715,7 @@ fn blocks(ui: &mut Ui, all: &[Block], writing: bool) {
         if !b.sign.is_empty() { inner.painter().text(at + vec2(left - 6.0, 0.0), egui::Align2::RIGHT_TOP, &b.sign, egui::FontId::proportional(NORMAL), TEXT); }
         ui.advance_cursor_after_rect(Rect::from_min_max(at, inner.min_rect().max));
     }
+    });
 }
 
 /// As in `loaf_look::said`.
@@ -637,7 +735,7 @@ mod tests {
     use loaf_view::Known;
     use std::cell::RefCell;
 
-    struct World { state: State, known: Known, line: ChatLine, engine: Engine, set_up: bool, go: Vec<Go>, place: Option<(ChatId, u64)> }
+    struct World { state: State, known: Known, line: ChatLine, engine: Engine, set_up: bool, go: Vec<Go>, place: Option<(ChatId, u64)>, moves: bool }
     type H = Harness<'static, World>;
 
     fn id() -> ChatId { crate::scene::chat(0) }
@@ -653,9 +751,9 @@ mod tests {
         (known, line)
     }
     fn shown((known, line): (Known, ChatLine)) -> H {
-        let world = World { state: State::default(), known, line, engine: Engine::Played(RefCell::default()), set_up: false, go: vec![], place: None };
+        let world = World { state: State::default(), known, line, engine: Engine::Played(RefCell::default()), set_up: false, go: vec![], place: None, moves: false };
         let mut h = Harness::builder().with_size(vec2(900.0, 600.0)).with_step_dt(0.1).build_state(|ctx, w: &mut World| {
-            if !std::mem::replace(&mut w.set_up, true) { loaf_look::apply(ctx); return loaf_look::set_less_movement(ctx, true); }
+            if !std::mem::replace(&mut w.set_up, true) { loaf_look::apply(ctx); return loaf_look::set_less_movement(ctx, !w.moves); }
             let mut here = Here { known: &w.known, engine: &w.engine, now: 100_000, first: false, page: Page::Chats, just_opened: false, open: Some(id()), place: w.place, arrived: false, go: vec![] };
             egui::CentralPanel::default().frame(egui::Frame::new()).show(ctx, |ui| w.state.show(ui, &mut here, &w.line));
             if here.arrived { w.place = None; }
@@ -680,6 +778,11 @@ mod tests {
         Ask { id: "a".into(), tool: None, title: "Run a command".into(), details: "echo \u{202e}hello".into(), what: AskWhat::Approval { options: options.iter().map(|(what, label)| Choice { id: format!("id {label}"), what: *what, label: (*label).into() }).collect(), deny_with_reason } }
     }
     fn asks(ask: Ask) -> H { shown(know(events(1, vec![EventBody::TurnStarted, EventBody::Asked { ask: ask.clone() }]), ChatState::YourTurn, vec![ask])) }
+    /// The button of a choice that didn't fit.
+    fn long(h: &H) -> String { h.get_all_by_role(Role::Button).filter_map(|b| b.accesskit_node().label()).find(|l| l.contains("Always allow")).unwrap() }
+    fn no() -> How { How::Refused(Problem::Failed { text: "it can't".into() }) }
+    fn send(text: &str) -> Command { Command::Send { chat: id(), text: text.into(), attachments: vec![Attachment::Image { name: "a.png".into(), mime: "image/png".into() }], when: When::Soon } }
+    fn has(h: &H, words: &str) -> bool { h.query_by_label_contains(words).is_some() }
     fn the_answer(h: &H) -> Answer { match told(h).pop() { Some(Command::Answer { answer, .. }) => answer, other => panic!("{other:?}") } }
 
     #[test]
@@ -736,8 +839,9 @@ mod tests {
         let all = [(ChoiceKind::AllowOnce, "Yes"), (ChoiceKind::AllowAlways, "Always allow Bash(echo *) and all edits in this folder"), (ChoiceKind::DenyOnce, "No")];
         let mut h = asks(approval(&all, true));
         h.get_by_label_contains("echo \\u{202e}hello");
-        h.get_by_label_contains("Bash(echo *) and all edits");
-        click(&mut h, "Always allow");
+        h.get_by_label("2. Always allow Bash(echo *) and all edits in this folder");
+        let always = long(&h);
+        click(&mut h, &always);
         assert_eq!(the_answer(&h), Answer::Choice { id: format!("id {}", all[1].1), reason: None });
         click(&mut h, "No");
         assert_eq!(told(&h).len(), 1, "first why");
@@ -815,5 +919,162 @@ mod tests {
         let want = [(0, "", "Top"), (0, "", "A big x here (http://a.b)"), (1, "1.", "one"), (2, "•", "in"), (1, "2.", "two"), (0, "", "[let a;\n\nb]"), (0, "", "[|a|b|\n|-|-|\n|1|2|]"), (0, "", "<b>")];
         assert_eq!(flat, want.map(|(d, s, t)| (d, s, t.to_owned())));
         assert!(matches!(&shown[1].what, Shown::Words(w) if w[1].1.strong && w[3].1.code && !w[2].1.strong));
+        let links = |s: &str| parse(s).remove(0).links;
+        assert_eq!(links("A [here](http://a.b)"), [(2..19, "http://a.b".to_owned())]);
+        assert_eq!(links("é (see https://a.b/c_d?e=1). Not http:// or [this](file:///x)"), [(7..26, "https://a.b/c_d?e=1".to_owned())]);
+    }
+
+    #[test]
+    fn what_the_engine_has_not_saved_is_seen_and_can_go_again() {
+        let stopped = || know(events(1, vec![EventBody::RunEnded { run: RunId(uuid::Uuid::nil()), end: RunEnd::Lost }]), ChatState::Stopped, vec![]);
+        let with = |how, link| { let (mut known, line) = stopped(); known.ask_made_up(send("Look at this"), how); if let Some(l) = link { known.link = l; } shown((known, line)) };
+        let h = with(How::OnItsWay, None);
+        assert!(has(&h, "Look at this") && has(&h, "With a picture") && !has(&h, "Continue") && !has(&h, "Not sent"));
+        assert!(has(&with(How::OnItsWay, Some(Link::Coming)), "Goes out when the engine is there"));
+        assert!(has(&with(How::NoAnswer, None), "It may have it all the same"));
+        let mut h = with(no(), None);
+        assert!(has(&h, "Not sent: ") && has(&h, "Continue"), "a refused one starts nothing");
+        click(&mut h, "Send again");
+        assert_eq!(told(&h), [send("Look at this")]);
+
+        let refused = |command| { let (mut known, line) = stopped(); known.ask_made_up(command, no()); shown((known, line)) };
+        for c in [Command::Resume { chat: id() }, Command::TakeBack { chat: id(), message: message(1) }] { let h = refused(c); assert!(has(&h, "That didn't work: ") && has(&h, "Continue")); }
+        let (mut known, line) = stopped();
+        known.ask_made_up(Command::Resume { chat: id() }, How::OnItsWay);
+        assert!(!has(&shown((known, line)), "Continue"));
+    }
+
+    #[test]
+    fn an_answer_that_was_refused_is_given_again_with_one_click() {
+        let q = Question { id: "q".into(), text: "Which?".into(), options: vec![QuestionOption { id: "x".into(), label: "This".into(), about: String::new() }], several: false, own_text: false };
+        let mut h = asks(Ask { id: "a".into(), tool: None, title: "Which?".into(), details: String::new(), what: AskWhat::Questions { questions: vec![q] } });
+        click(&mut h, "This");
+        let first = told(&h).pop().unwrap();
+        h.state_mut().known.ask_made_up(first.clone(), no());
+        h.run_steps(2);
+        assert!(has(&h, "The answer wasn't taken: "));
+        click(&mut h, "✔ This");
+        assert_eq!(told(&h), [first.clone(), first.clone()]);
+        h.state_mut().known.ask_made_up(first, How::OnItsWay);
+        h.run_steps(2);
+        assert!(has(&h, "Your answer is on its way") && !has(&h, "This"));
+    }
+
+    #[test]
+    fn choices_that_do_not_fit_are_told_apart_and_a_form_may_have_gaps() {
+        let long = |end: &str| format!("Always allow all that begins with the same long command {end}");
+        let (one, all) = (long("in this folder"), long("everywhere"));
+        let mut h = asks(approval(&[(ChoiceKind::AllowAlways, &one), (ChoiceKind::AllowAlways, &all)], false));
+        h.get_by_label(&format!("2. {all}"));
+        let buttons: Vec<_> = h.get_all_by_role(Role::Button).filter_map(|b| b.accesskit_node().label()).collect();
+        assert!(buttons.len() == 2 && buttons[0].starts_with("1. ") && buttons[1].starts_with("2. "), "{buttons:?}");
+        click(&mut h, &buttons[1]);
+        assert_eq!(the_answer(&h), Answer::Choice { id: format!("id {all}"), reason: None });
+
+        let field = |id: &str| Question { id: id.into(), text: format!("{id}?"), options: vec![], several: false, own_text: true };
+        let mut h = asks(Ask { id: "a".into(), tool: None, title: "Fill this in".into(), details: String::new(), what: AskWhat::Questions { questions: vec![field("Name"), field("Remark")] } });
+        h.get_all_by_role(Role::TextInput).next().unwrap().focus(); h.run_steps(2);
+        h.event(egui::Event::Text("Bean".into())); h.run_steps(2);
+        h.get_by_label("1 of 2 without an answer");
+        click(&mut h, "Send");
+        assert_eq!(the_answer(&h), Answer::Questions { answers: vec![QuestionAnswer { question: "Name".into(), options: vec![], text: Some("Bean".into()) }] });
+    }
+
+    #[test]
+    fn a_paused_chat_and_what_the_agent_needs() {
+        let (known, mut line) = know(events(1, [vec![EventBody::TurnStarted], sent(1, "And this", MessageState::Waiting)].concat()), ChatState::Working, vec![]);
+        line.paused = true;
+        let h = shown((known, line));
+        assert!(has(&h, "Goes out when the chats go on") && has(&h, "Paused"));
+        let need = |state, need| { let (known, mut line) = know(events(1, vec![said(0)]), state, vec![]); line.need = Some(need); shown((known, line)) };
+        assert!(has(&need(ChatState::YourTurn, Need::Reply("Which folder".into())), "Which folder"));
+        assert!(has(&need(ChatState::Waiting, Need::Waiting("the tests".into())), "Waiting for the tests"));
+    }
+
+    #[test]
+    fn text_is_copied_and_an_address_opens() {
+        let mut h = shown(know(events(1, vec![EventBody::Text { block: "b".into(), text: "**Read** all of it.".into() }, EventBody::Text { block: "c".into(), text: "http://made.up/page.".into() }]), ChatState::Done, vec![]));
+        let commands = |h: &H| h.output().platform_output.commands.clone();
+        let words = h.get_by_label("Read all of it.").rect();
+        h.drag_at(words.left_center() + vec2(1.0, 0.0)); h.step();
+        h.hover_at(words.right_center() - vec2(1.0, 0.0)); h.step();
+        h.drop_at(words.right_center() - vec2(1.0, 0.0)); h.step();
+        h.event(egui::Event::Copy); h.step();
+        assert!(matches!(&commands(&h)[..], [egui::OutputCommand::CopyText(t)] if t == "Read all of it."), "{:?}", commands(&h));
+
+        h.get_by_label("Read all of it.").click_secondary(); h.run_steps(3);
+        h.get_by_label("Copy message").click(); h.step();
+        assert!(matches!(&commands(&h)[..], [egui::OutputCommand::CopyText(t)] if t == "**Read** all of it."), "{:?}", commands(&h));
+        h.run_steps(3);
+        assert!(!has(&h, "Copy message"));
+
+        h.get_by_label_contains("made.up").click(); h.step();
+        assert!(matches!(&commands(&h)[..], [egui::OutputCommand::OpenUrl(o)] if o.url == "http://made.up/page"), "{:?}", commands(&h));
+    }
+
+    #[test]
+    fn what_moves_comes_to_rest() {
+        let (mut known, line) = know(events(1, vec![said(0)]), ChatState::Done, vec![]);
+        let quiet = |h: &H| h.output().viewport_output[&egui::ViewportId::ROOT].repaint_delay > std::time::Duration::from_secs(60);
+        let mut h = shown((known.clone(), line));
+        (h.state_mut().moves, h.state_mut().set_up) = (true, false);
+        h.run_steps(8);
+        assert!(quiet(&h));
+        known.ask_made_up(send("New"), How::OnItsWay);
+        h.state_mut().known = known;
+        h.step(); h.step();
+        assert!(!quiet(&h), "it slides in");
+        h.run_steps(8);
+        assert!(quiet(&h));
+    }
+
+    #[test]
+    fn what_is_written_keeps_its_distance_and_a_tool_is_told_before_it_runs() {
+        let tool = |t: &str| EventBody::ToolStarted { tool: t.into(), name: "Bash".into(), what: ToolKind::Command, title: "Build".into(), input: Default::default() };
+        let (_, line) = know(vec![], ChatState::Working, vec![]);
+        let writing = vec![Live::Text { block: "b".into(), piece: "So far".into() }, Live::Tool { tool: "1".into(), piece: "compiling".into() }, Live::Tool { tool: "2".into(), piece: "{\"comm".into() }];
+        let known = Known::made_up(Picture { chats: vec![line.clone()], ..Picture::default() }, [(id(), events(1, vec![EventBody::TurnStarted, tool("1")]), writing)]);
+        let h = shown((known, line));
+        h.get_by_label("Preparing the next step");
+        let gap = y(&h, "Preparing") - h.get_by_label("So far").rect().bottom();
+        assert!((gap - MESSAGE_GAP).abs() < 1.0, "{gap}");
+    }
+
+    #[test]
+    fn the_history_says_what_became_of_it() {
+        use EventBody as E;
+        let row = |b: &Built, open: &OpenChat, seq: u64| b.rows.iter().position(|r| r.key == b.placed[&seq]).map(|n| match &b.rows[n].what { What::Note(w) => w.clone(), What::You(at) => format!("{:?}", open.events[*at].body), w => format!("{w:?}") }).unwrap();
+        let ask = Ask { id: "a".into(), tool: None, title: "Change a.rs".into(), details: "{\n  \"file\": \"a.rs\"\n}".into(), what: AskWhat::Approval { options: vec![Choice { id: "y".into(), what: ChoiceKind::AllowOnce, label: "Allow".into() }], deny_with_reason: false } };
+        let mut run = ask.clone();
+        (run.id, run.title, run.details) = ("b".into(), "Run a command".into(), "{\n  \"command\": \"make all\",\n  \"timeout\": 5\n}".into());
+        let picture = E::MessageAdded { message: message(2), text: String::new(), attachments: vec![Attachment::Image { name: "a".into(), mime: String::new() }] };
+        let moved = |n, state| E::MessageMoved { message: message(n), state };
+        let end = |n: u128, end| E::RunEnded { run: RunId(uuid::Uuid::from_u128(n)), end };
+        let added = |n, text: &str| E::MessageAdded { message: message(n), text: text.into(), attachments: vec![] };
+        let all = vec![added(1, "First"), picture, E::TurnStarted, said(1), E::Asked { ask: ask.clone() }, E::Asked { ask: run }, said(2), E::AskAnswered { ask: "a".into(), answer: Answer::Choice { id: "y".into(), reason: None } }, E::AskGone { ask: "b".into() },
+            moved(1, MessageState::Sent), moved(2, MessageState::Unclear), moved(2, MessageState::TakenBack), added(3, "Waits"),
+            E::TurnEnded { end: TurnEnd::Failed { reason: "Not signed in".into(), why: FailWhy::SignIn }, need: None }, end(1, RunEnd::Died { code: Some(1) })];
+        let (known, _) = know(events(1, all.clone()), ChatState::Stopped, vec![]);
+        let open = &known.open[&id()];
+        let b = build(open);
+        assert!(row(&b, open, 1).contains("First"));
+        assert_eq!([2, 5, 6].map(|n| row(&b, open, n)), ["Nobody can tell whether the agent got this: With a picture", "Allow: Change a.rs", "No longer asked: make all"]);
+        assert_eq!(b.placed[&13], UNDER);
+        assert!(b.stop.as_ref().is_some_and(|s| s.why.contains("Sign in") && s.middle));
+        // Started again and gone again: that is news.
+        let again = [all, vec![E::RunStarted { run: RunId(uuid::Uuid::nil()), resumed: true }, end(0, RunEnd::Died { code: Some(2) })]].concat();
+        assert!(build(&know(events(1, again), ChatState::Stopped, vec![]).0.open[&id()]).stop.is_some_and(|s| s.why.contains("code 2")));
+        // What a search found stands where it was sent.
+        let far = [vec![added(9, "Needle")], (0..60).map(said).collect(), vec![moved(9, MessageState::Sent)], (60..120).map(said).collect()].concat();
+        let mut h = shown(know(events(1, far), ChatState::Done, vec![]));
+        h.state_mut().place = Some((id(), 1));
+        h.run_steps(4);
+        assert!((0.0..60.0).contains(&y(&h, "Needle")));
+        // The same file, first in vain.
+        let edit = |t: &str| E::ToolStarted { tool: t.into(), name: "Edit".into(), what: ToolKind::Edit, title: "Change a.rs".into(), input: Default::default() };
+        let done = |t: &str, ok| E::ToolEnded { tool: t.into(), ok, output: "no such text".into(), files: if ok { vec![FileChange { path: "a.rs".into(), diff: None }] } else { vec![] } };
+        let mut h = shown(know(events(1, vec![edit("1"), done("1", false), edit("2"), done("2", true)]), ChatState::Done, vec![]));
+        click(&mut h, "Edited 1 file, 1 failed");
+        h.get_by_label("no such text");
     }
 }

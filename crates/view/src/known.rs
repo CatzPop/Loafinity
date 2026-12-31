@@ -102,6 +102,13 @@ impl Known {
         self
     }
 
+    /// For pictures and tests: something this screen asked, and how far it is.
+    pub fn ask_made_up(&mut self, command: Command, how: How) -> CommandId {
+        let id = CommandId::new();
+        Arc::make_mut(&mut self.asked).insert(id, Arc::new(Asked { command, since: Instant::now(), how, keep: false, landed: false }));
+        id
+    }
+
     /// Messages for this chat that aren't among its events: on their way, or refused.
     pub fn sending(&self, chat: ChatId) -> impl Iterator<Item = (CommandId, &Asked)> {
         self.asked.iter().filter(move |(_, a)| !a.landed && !matches!(a.how, How::Done(_)) && matches!(&a.command, Command::Send { chat: c, .. } if *c == chat)).map(|(id, a)| (*id, &**a))
