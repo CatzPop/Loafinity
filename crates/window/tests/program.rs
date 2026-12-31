@@ -565,6 +565,13 @@ fn at_login_nothing_is_seen_until_the_user_wants_it() {
     let second = desk.start(&w, &env);
     until("it is open", || seen(window).then_some(()));
     second.ends();
+    // The keyboard is in the box of the page for a new chat, though the window was drawn before it was seen.
+    asks(&w, "it is known what the agent can do", vec![], |k| k.agents.iter().any(|a| a.id.0 == "fake" && a.abilities.images).then_some(()));
+    write(window, "go");
+    std::thread::sleep(Duration::from_secs(1));
+    let (x, y) = middle(window);
+    click(window, x - 205, y + 98);
+    asks(&w, "it starts with what was typed", vec![], |k| (!k.chats.is_empty()).then_some(()));
     drop(p);
     // Of a program that was ended by force Windows frees the lock only a moment later, and one at login ends at once when there is another.
     let lock = std::fs::File::options().write(true).open(log(&w).with_file_name("window.lock")).unwrap();

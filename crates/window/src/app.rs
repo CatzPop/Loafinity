@@ -218,7 +218,8 @@ impl App {
         let was_away = self.screens.system.hidden();
         self.screens.system.frame(ctx, &mut here);
         // The frame in which it goes to the tray is still a whole one: a click on "Start" just before the one on the cross can be in it too.
-        let away = was_away && self.screens.system.hidden();
+        // Not the first one after a start at login: nobody saw that page yet.
+        let away = self.screens.system.hidden() && (was_away || self.was.is_none());
         self.screens.compose.frame(ctx, &here);
         if away || page != Page::NewChat { self.screens.new_chat.hear(ctx, &mut here); }
         if away {
