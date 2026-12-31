@@ -48,7 +48,7 @@ impl View {
         let (tx, shared) = (todo.downgrade(), known.clone());
         let git = Git::new(Box::new(move |project, line| if let Some(t) = tx.upgrade() { t.send(Todo::Git(project, line)).ok(); }));
         let thread = std::thread::Builder::new().name("view".into()).spawn(move || {
-            let w = Worker { o: options, shared, changed: Box::new(changed), known: Known::default(), dirty: false, list_dirty: false, shown: Instant::now(), todo: rx, follow: BTreeMap::new(), out: None, looks: HashMap::new(), follows: 0, sent: HashMap::new(), next_start: Instant::now(), pause: GRACE, finish: None, git };
+            let w = Worker { o: options, shared, changed: Box::new(changed), known: Known::default(), dirty: false, list_dirty: false, shown: Instant::now(), todo: rx, follow: BTreeMap::new(), out: None, looks: HashMap::new(), follows: 0, sent: HashMap::new(), next_start: Instant::now(), again: false, pause: GRACE, finish: None, git };
             runtime.block_on(w.run());
         })?;
         Ok(Self { todo, known, thread })
@@ -110,6 +110,8 @@ struct Worker {
     /// Until when the answer is waited for, of what went out on this connection.
     sent: HashMap<CommandId, Instant>,
     next_start: Instant,
+    /// The user wants to try again now, so nothing is waited for.
+    again: bool,
     pause: Duration,
     finish: Option<Instant>,
     git: Git,
@@ -132,6 +134,8 @@ impl Worker {
 
     async fn connect(&mut self) -> Option<(Reader, Writer, VecDeque<FromEngine>)> {
         let began = Instant::now();
+        // Since when somebody listens and doesn't talk with us.
+        let mut silent = None;
         loop {
             if self.known.link == Link::Ended { if !self.wait(None).await { return None; } continue; }
             let hello = ToEngine::Hello { protocol: PROTOCOL, screen: format!("{} {}", self.o.screen, env!("CARGO_PKG_VERSION")), have_pos: None, watch: vec![] };
@@ -144,7 +148,8 @@ impl Worker {
             if self.known.link == Link::Ended { continue; }
             let pause = match greeted {
                 Greeted::Here { link, engine, picture } => { self.hello(engine, *picture); return Some((link.from, link.to, link.early)); }
-                Greeted::HungUp(why) => { let pause = if why.is_some() { 1000 } else { 100 }; if let Some(why) = why { self.trouble(why); } pause }
+                Greeted::HungUp(Some(why)) => { self.trouble(why); 1000 }
+                Greeted::HungUp(None) => { if silent.get_or_insert_with(Instant::now).elapsed() > PATIENCE { self.trouble("the engine hangs up at once".into()); } 100 }
                 Greeted::Failed(e) => { self.trouble(format!("{e:#}")); 2000 }
                 Greeted::CannotReach(e) if e.kind() == io::ErrorKind::NotFound => {
                     let nobody = || format!("the engine isn't running (nobody listens on {pipe})");
@@ -160,6 +165,8 @@ impl Worker {
                     }
                     if began.elapsed() > PATIENCE { 500 } else { 50 }
                 }
+                // For a moment it may only be letting somebody else in.
+                Greeted::CannotReach(_) if silent.get_or_insert_with(Instant::now).elapsed() < GRACE => 50,
                 Greeted::CannotReach(e) => { self.trouble(format!("can't reach the engine on {pipe}: {e}")); 1000 }
             };
             if !self.wait(Some(Duration::from_millis(pause))).await { return None; }
@@ -170,11 +177,11 @@ impl Worker {
 
     /// `false`: it is over. Ends early when the user wants to try again.
     async fn wait(&mut self, time: Option<Duration>) -> bool {
-        let (until, before) = (time.map(|t| Instant::now() + t), self.next_start);
+        let until = time.map(|t| Instant::now() + t);
         loop {
             let left = async { match until { Some(u) => sleep_until(u).await, None => std::future::pending().await } };
             tokio::select! { () = left => return true, on = self.step() => if !on { return false; } }
-            if self.next_start < before || until.is_none() && self.known.link != Link::Ended { return true; }
+            if std::mem::take(&mut self.again) { return true; }
         }
     }
 
@@ -239,9 +246,8 @@ impl Worker {
         k.chats = Arc::new(p.chats.into_iter().map(|c| (c.id, Arc::new(c))).collect());
         k.projects = Arc::new(p.projects.into_iter().map(|p| (p.id, Arc::new(p))).collect());
         k.agents = Arc::new(p.agents);
-        k.open.retain(|c, _| k.chats.contains_key(c));
-        self.follow.retain(|c, _| k.chats.contains_key(c));
         (self.dirty, self.list_dirty) = (true, true);
+        for gone in self.follow.keys().copied().filter(|c| !self.known.chats.contains_key(c)).collect::<Vec<_>>() { self.leave(gone); }
     }
 
     /// First what the user asked, so that the history that is read after it has all of it.
@@ -333,9 +339,7 @@ impl Worker {
             Todo::Reach(chat, seq) => { if let Some(f) = self.follow.get_mut(&chat) { f.reach = Some(seq); } return self.complete(chat); }
             Todo::Again => {
                 (self.next_start, self.pause) = (Instant::now(), GRACE);
-                // Also when it was due already: `wait` looks for an earlier time.
-                self.next_start -= Duration::from_millis(1);
-                if self.out.is_none() { self.known.link = Link::Coming; }
+                if self.out.is_none() { (self.known.link, self.again) = (Link::Coming, true); }
                 for (chat, f) in &mut self.follow { if f.state == Step::Not { f.holes = 0; if let Some(o) = self.known.open.get_mut(chat) { Arc::make_mut(o).trouble = None; } } }
                 for chat in self.follow.iter().filter(|(_, f)| f.state == Step::Not).map(|(c, _)| *c).collect::<Vec<_>>() { self.read(chat); }
             }
@@ -447,7 +451,7 @@ impl Worker {
         let Some(a) = self.known.asked.get(&id).cloned() else { return };
         match (&a.command, result) {
             (Command::Send { chat, .. }, Ok(Reply::Accepted { message })) => if self.known.open.get(chat).is_none_or(|o| o.messages.contains_key(&message)) { self.saved(id, message); } else { self.set_how(id, How::Saved(message)); },
-            (Command::Quit { .. }, Ok(_)) => { self.drop_asked(id); self.end(); }
+            (Command::Quit { .. }, Ok(reply)) => { if a.keep { self.set_how(id, How::Done(reply)); } else { self.drop_asked(id); } self.end(); }
             (_, Ok(reply)) => if a.keep { self.set_how(id, How::Done(reply)); } else { self.drop_asked(id); },
             (command, Err(p)) => {
                 // What it is set to is what the engine has.
@@ -474,9 +478,10 @@ impl Worker {
         if self.follow.get(&chat).is_none_or(|f| f.nr != nr) { return; }
         match (look, result) {
             (Look::Newest(_), Ok(Reply::Events { events, more })) => {
-                let here: Vec<_> = events.iter().filter_map(|e| match e.body { EventBody::MessageAdded { message, .. } => Some(message), _ => None }).collect();
                 self.with(chat, |o| o.begin(events, more));
-                for m in here { if let Some(id) = self.known.asked.iter().find(|(_, a)| a.how == How::Saved(m)).map(|(id, _)| *id) { self.saved(id, m); } }
+                // What was saved before this answer is in the history now, though maybe further back than this page.
+                let there: Vec<_> = self.known.asked.iter().filter_map(|(id, a)| match (&a.how, &a.command) { (How::Saved(m), Command::Send { chat: c, .. }) if *c == chat => Some((*id, *m)), _ => None }).collect();
+                for (id, m) in there { self.saved(id, m); }
                 self.watch(chat);
                 self.complete(chat);
             }
@@ -488,7 +493,7 @@ impl Worker {
             }
             (Look::Older(_), Ok(Reply::Events { events, more })) => {
                 let mut fits = true;
-                self.with(chat, |o| fits = o.add_older(events, more));
+                self.with(chat, |o| { o.trouble = None; fits = o.add_older(events, more); });
                 if let Some(f) = self.follow.get_mut(&chat) { f.older = false; }
                 if fits { self.complete(chat); }
             }

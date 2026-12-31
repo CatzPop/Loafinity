@@ -23,6 +23,8 @@ pub struct State {
     pub refuse: Option<Problem>,
     /// Do the next command, but hang up instead of answering.
     pub hang_up_before_answer: bool,
+    /// From the next command on it can't run any more, see `bye`.
+    pub bye_after_command: Option<String>,
     /// Hang up after this many events, once.
     pub cut_after: Option<usize>,
     /// Leave out the event with this `seq`.
@@ -136,7 +138,8 @@ impl State {
             C::AddArea { project, name, parent } => { let id = AreaId::new(); self.picture.areas.push(Area { id, project, parent, name }); Reply::AreaAdded { area: id } }
             C::RenameArea { area, name } => { self.picture.areas.iter_mut().find(|a| a.id == area).unwrap().name = name; Reply::Ok }
             C::RemoveArea { area } => { self.picture.areas.retain(|a| a.id != area); Reply::Ok }
-            C::Watch { chat, after_seq } => { self.screens[screen].watching.push(chat); self.catch_up(screen, |e| e.chat == chat && e.seq > after_seq); Reply::Ok }
+            // What it missed comes behind the answer, as from the real one.
+            C::Watch { chat, .. } => { self.screens[screen].watching.push(chat); Reply::Ok }
             C::List => Reply::Chats { chats: self.picture.chats.clone() },
             C::History { chat, before_seq, limit } => {
                 let all: Vec<Event> = self.events.iter().filter(|e| e.chat == chat && before_seq.is_none_or(|b| e.seq < b)).cloned().collect();
@@ -243,9 +246,13 @@ async fn serve(mut from: loaf_pipe::Reader, to: Writer, state: Arc<Mutex<State>>
                     let mine = me.as_ref().expect("a command before the hello");
                     let i = s.screens.iter().position(|x| x.to.same_channel(mine)).unwrap();
                     s.asked += 1;
+                    let watch = match command { Command::Watch { chat, after_seq } => Some((chat, after_seq)), _ => None };
                     let result = match s.answers.get(&id) { Some(r) => r.clone(), None => { let r = s.carry_out(i, command); s.answers.insert(id, r.clone()); r } };
+                    if let Some(why) = s.bye_after_command.take() { s.bye = Some(why); }
                     if std::mem::take(&mut s.hang_up_before_answer) { return; }
+                    let done = result.is_ok();
                     tell.send(Some(FromEngine::Answer { id, result })).ok();
+                    if let Some((chat, after)) = watch.filter(|_| done) { s.catch_up(i, |e| e.chat == chat && e.seq > after); }
                 }
             }
         }

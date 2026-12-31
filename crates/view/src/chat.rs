@@ -11,9 +11,21 @@ const TOOL: usize = 256 << 10;
 pub struct Writing {
     /// All there is of it until now.
     pub live: Live,
-    /// The connection was lost since. The next piece brings all of it again.
-    old: bool,
+    since: Since,
 }
+
+/// Whether the connection was lost since, and how much of it came again.
+#[derive(Clone, Debug, Default, PartialEq)]
+enum Since {
+    #[default] Whole,
+    /// The next piece brings it from its beginning.
+    Lost,
+    /// An engine that has just started may not have read as far as it was shown already. What came until now; it takes the place of the other as soon
+    /// as it is as long.
+    Behind(String),
+}
+
+fn piece_of(l: &Live) -> &str { match l { Live::Text { piece, .. } | Live::Thinking { piece, .. } | Live::Tool { piece, .. } => piece } }
 
 #[derive(Clone, Debug, Default)]
 pub struct OpenChat {
@@ -100,8 +112,14 @@ impl OpenChat {
             (Live::Tool { tool: a, .. }, Live::Tool { tool: b, .. }) => a == b,
             _ => false,
         };
-        let Some(w) = self.writing.iter_mut().find(same) else { return self.writing.push(Writing { live, old: false }) };
-        if std::mem::take(&mut w.old) { w.live = live; return; }
+        let Some(w) = self.writing.iter_mut().find(same) else { return self.writing.push(Writing { live, since: Since::Whole }) };
+        let again = match std::mem::take(&mut w.since) { Since::Whole => None, Since::Lost => Some(piece_of(&live).to_owned()), Since::Behind(came) => Some(came + piece_of(&live)) };
+        if let Some(again) = again {
+            let had = piece_of(&w.live);
+            if again.len() < had.len() && had.starts_with(&again) { w.since = Since::Behind(again); return; }
+            match &mut w.live { Live::Text { piece, .. } | Live::Thinking { piece, .. } | Live::Tool { piece, .. } => *piece = again }
+            return;
+        }
         match (&mut w.live, &live) {
             (Live::Text { piece, .. } | Live::Thinking { piece, .. }, Live::Text { piece: more, .. } | Live::Thinking { piece: more, .. }) => piece.push_str(more),
             (Live::Tool { piece, .. }, Live::Tool { piece: more, .. }) => {
@@ -112,7 +130,7 @@ impl OpenChat {
         }
     }
     /// Another connection: what is being written stays on the screen until it comes again.
-    pub(crate) fn writing_is_old(&mut self) { for w in &mut self.writing { w.old = true; } }
+    pub(crate) fn writing_is_old(&mut self) { for w in &mut self.writing { w.since = Since::Lost; } }
 
     /// Whether something is missing that the user needs to see: the whole last turn, the text of a message that waits or is unclear, and what makes the
     /// chat "your turn".
@@ -146,7 +164,9 @@ mod tests {
         for l in [text("a", "one "), text("b", "x"), text("a", "two ")] { c.write(l); }
         c.writing_is_old();
         assert_eq!(written(&c), [text("a", "one two "), text("b", "x")], "it stays meanwhile");
-        c.write(text("a", "one two three "));
+        // The new engine isn't as far yet.
+        for l in [text("a", "one "), text("a", "tw")] { c.write(l); assert_eq!(written(&c)[0], text("a", "one two "), "it never gets shorter"); }
+        c.write(text("a", "o three "));
         c.write(text("a", "four"));
         assert_eq!(written(&c), [text("a", "one two three four"), text("b", "x")]);
         c.add(event(1, EventBody::Text { block: "a".into(), text: "one two three four".into() }));

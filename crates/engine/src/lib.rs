@@ -73,7 +73,7 @@ fn var(name: &str) -> Option<std::ffi::OsString> { env::var_os(name).filter(|v| 
 fn version() -> String { var("LOAF_VERSION").and_then(|v| v.into_string().ok()).unwrap_or_else(|| env!("CARGO_PKG_VERSION").into()) }
 fn pipe() -> String { var("LOAF_PIPE").and_then(|p| p.into_string().ok()).unwrap_or_else(default_pipe) }
 
-/// The same as `default_pipe` in `crates/cli/src/client.rs`; a test compares them.
+/// The same as `default_pipe` in `crates/view/src/client.rs`; a test compares them.
 fn default_pipe() -> String {
     // Elsewhere each user has a folder of its own for these names, and what the environment calls the user can differ between a terminal and a service.
     if !cfg!(windows) { return "loafinity-engine".into(); }
