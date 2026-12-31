@@ -190,7 +190,8 @@ mod system {
             std::thread::sleep(Duration::from_millis(5));
         }
     }
-    fn see(h: &mut H, words: &str) { until(h, words, |h| h.query_by_label_contains(words).map(|_| ())); }
+    /// And a moment more: what is new moves the rest a frame later, away from under a click.
+    fn see(h: &mut H, words: &str) { until(h, words, |h| h.query_by_label_contains(words).map(|_| ())); h.run_steps(3); }
     fn click(h: &mut H, words: &str) { h.get_by_label(words).click(); h.run_steps(3); }
     fn add(h: &mut H, what: &str) { click(h, "Add"); click(h, what); }
 
@@ -218,7 +219,7 @@ mod system {
         while picker(title).is_some() {
             // It isn't ready at once.
             assert!(began.elapsed() < Duration::from_secs(120), "it stays: {:?}\n{:?}", windows(), within(Some(window)).into_iter().map(|w| (class(w), unsafe { GetDlgCtrlID(w) }, words(w))).collect::<Vec<_>>());
-            let there = typed.is_some_and(|t| within(Some(window)).into_iter().any(|w| words(w) == format!("Address: {t}")));
+            let there = typed.is_some_and(|t| within(Some(window)).into_iter().any(|w| class(w) == "ToolbarWindow32" && words(w).ends_with(t)));
             if let Some(typed) = typed && !there && let Some(name) = within(Some(window)).into_iter().find(|w| class(*w) == "Edit" && unsafe { IsWindowVisible(*w) } != 0) {
                 let mut n = 0;
                 unsafe { SendMessageTimeoutW(name, WM_SETTEXT, 0, wide(typed).as_ptr() as LPARAM, SMTO_ABORTIFHUNG, 5000, &mut n); }
@@ -270,6 +271,19 @@ mod system {
         add(&mut h, "Folder");
         answer(&mut h, "Add folders", Some(far.to_str().unwrap()));
         see(&mut h, "far  ×");
+        // One it may work in too, that is gone when the user says so, and then there again.
+        let extra = far.with_file_name("extra");
+        std::fs::create_dir(&extra).unwrap();
+        click(&mut h, "Extra folders");
+        click(&mut h, "Add a folder it may work in");
+        answer(&mut h, "A folder the agent may work in", Some(extra.to_str().unwrap()));
+        see(&mut h, "Do you trust");
+        std::fs::remove_dir(&extra).unwrap();
+        click(&mut h, "I trust it");
+        see(&mut h, "extra can't be trusted: there is no such folder.");
+        std::fs::create_dir(&extra).unwrap();
+        click(&mut h, "Try again");
+        until(&mut h, "it may work there", |h| h.state().known.chats.values().any(|c| c.folders.iter().any(|f| same(f, &extra))).then_some(()));
         let went = send(&mut h, "picked");
         let paths: Vec<_> = went.iter().filter_map(|a| if let Attachment::Path { path } = a { Some(path) } else { None }).collect();
         assert!(went.len() == 3 && paths.len() == 2 && same(paths[0], &note) && same(paths[1], &far), "{went:?}");

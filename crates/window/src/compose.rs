@@ -40,7 +40,7 @@ pub struct State {
 
 /// Not the whole list: it may be another one by the time the user answers.
 #[derive(Clone, Debug, Default, PartialEq)]
-struct Folders { add: Vec<PathBuf>, out: Vec<PathBuf> }
+struct Folders { add: Vec<PathBuf>, out: Vec<PathBuf>, /** What was told first, so that these are taken. */ trust: Option<CommandId> }
 
 impl Folders {
     /// This one, and then the other.
@@ -483,20 +483,22 @@ fn refusals(ui: &mut Ui, here: &Here, line: &ChatLine, changes: &mut BTreeMap<Co
                 // More than one change can wait for the same answer.
                 if asked.contains(&folder) { continue; }
                 asked.push(folder);
-                // The user did, and it didn't work, as with a folder that is gone since.
-                let tried: Vec<_> = here.known.asked.iter().filter(|(_, a)| matches!(&a.command, Command::TrustFolder { folder: f } if f == folder)).filter_map(|(id, a)| match &a.how { How::Refused(p) => Some((*id, p.to_string())), How::NoAnswer => Some((*id, "the engine didn't answer".into())), _ => None }).collect();
-                let (words, yes) = match tried.last() {
-                    Some((_, why)) => (format!("{} can't be trusted: {why}.", folder.display()), "Try again"),
+                let these: Vec<_> = here.known.asked.iter().filter(|(_, a)| matches!(&a.command, Command::Set { chat: c, .. } if *c == chat) && matches!(&a.how, How::Refused(Problem::NotTrusted { folder: f }) if f == folder)).map(|(id, _)| *id).collect();
+                // The user does trust it, but that didn't work, as with a folder that is gone since.
+                let tried: Vec<_> = these.iter().filter_map(|id| changes.get(id)?.trust).collect();
+                let why = tried.iter().rev().find_map(|id| match here.known.asked.get(id)? { a if a.command != (Command::TrustFolder { folder: folder.clone() }) => None, a => match &a.how { How::Refused(p) => Some(p.to_string()), How::NoAnswer => Some("the engine didn't answer".into()), _ => None } });
+                let (words, yes) = match why {
+                    Some(why) => (format!("{} can't be trusted: {why}.", folder.display()), "Try again"),
                     None => (format!("Do you trust {}? An agent can read and change everything in it, and run what is in it.", folder.display()), "I trust it"),
                 };
                 if let Some(n) = notice(ui, &words, &[(Kind::Normal, yes), (Kind::Main, "Leave it out")]) {
-                    for (id, _) in tried { here.forget(id); }
+                    for id in tried { here.forget(id); }
                     let mut all = Folders::default();
-                    for (id, _) in here.known.asked.iter().filter(|(_, a)| matches!(&a.command, Command::Set { chat: c, .. } if *c == chat) && matches!(&a.how, How::Refused(Problem::NotTrusted { folder: f }) if f == folder)) {
-                        all = all.and(changes.remove(id).unwrap_or_default());
-                        here.forget(*id);
+                    for id in these {
+                        all = all.and(changes.remove(&id).unwrap_or_default());
+                        here.forget(id);
                     }
-                    if n == 0 { here.tell(Command::TrustFolder { folder: folder.clone() }); } else { all.add.retain(|f| f != folder); }
+                    if n == 0 { all.trust = Some(here.tell(Command::TrustFolder { folder: folder.clone() })); } else { all.add.retain(|f| f != folder); }
                     all.tell(here, line, changes);
                 }
                 continue;
@@ -875,10 +877,15 @@ mod tests {
             let mut h = harness(scene::known(false), 0);
             h.state().state.post.tx.send((chat(0), Got::Folders(vec!["far".into(), "near".into()]))).unwrap();
             h.run_steps(2);
-            let w = h.state_mut();
             let trust = Command::TrustFolder { folder: "far".into() };
-            for id in w.state.folders.keys() { w.known = w.known.clone().refused(*id, Command::Set { chat: chat(0), setting: Setting::Folders(vec![]) }, Problem::NotTrusted { folder: "far".into() }); }
-            w.known = w.known.clone().refused(CommandId::new(), trust.clone(), Problem::NotThere { what: "folder".into() });
+            let asks = |w: &mut World, known: Known| w.known = w.state.folders.keys().fold(known, |k, id| k.refused(*id, Command::Set { chat: chat(0), setting: Setting::Folders(vec![]) }, Problem::NotTrusted { folder: "far".into() }));
+            // It didn't work in another chat either, but here nobody was asked yet.
+            let known = h.state().known.clone().refused(CommandId::new(), trust.clone(), Problem::NotThere { what: "folder".into() });
+            asks(h.state_mut(), known.clone());
+            h.run_steps(2);
+            click(&mut h, "I trust it");
+            let tried = h.state().state.folders.values().find_map(|f| f.trust).unwrap();
+            asks(h.state_mut(), known.refused(tried, trust.clone(), Problem::NotThere { what: "folder".into() }));
             h.run_steps(2);
             h.get_by_label_contains("far can't be trusted: there is no such folder.");
             assert!(h.query_by_label_contains("Do you trust").is_none(), "the same question again, without a word");
