@@ -80,7 +80,7 @@ jobs:
         if: runner.os == 'Linux' && (contains(inputs.crates, 'loaf-window') || contains(inputs.crates, 'loaf-look'))
         run: |
           sudo apt-get update -q
-          sudo apt-get install -qy --no-install-recommends libasound2-dev mesa-vulkan-drivers fonts-noto-core fonts-noto-mono xvfb openbox xdotool x11-utils zsh fish
+          sudo apt-get install -qy --no-install-recommends libasound2-dev mesa-vulkan-drivers fonts-noto-core fonts-noto-mono xvfb openbox xdotool x11-utils wmctrl zsh fish
       # The keeper's tests stop a systemd service of this user.
       - name: A systemd for this user
         if: runner.os == 'Linux'

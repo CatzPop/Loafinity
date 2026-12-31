@@ -218,7 +218,7 @@ fn one_window(events: &mut EventLoop<UserEvent>, goes: &Goes, folder: &Path, pip
         let _ = again;
         goes.came.set(true);
         let full = place.as_ref().is_some_and(|p| p.fullscreen);
-        Ok(Box::new(Window { goes, lost, focused: false, ctx, from: goes.time.get(), asked: !quiet, to_fill: (quiet || cfg!(windows)) && place.as_ref().is_some_and(|p| p.maximized), place, seen: None, moved: false, gone: false, to_full: quiet && full }) as _)
+        Ok(Box::new(Window { goes, lost, focused: false, ctx, from: goes.time.get(), asked: !quiet, to_fill: (quiet || cfg!(windows)) && place.as_ref().is_some_and(|p| p.maximized), place, seen: None, moved: false, gone: false, to_full: quiet && full, hid: None }) as _)
     })), events);
     TROUBLE.lock().unwrap_or_else(PoisonError::into_inner).take();
     let mut window = Guarded { window: Some(window), broke: None };
@@ -293,6 +293,15 @@ const PLACE: &str = "window";
 struct Place { inner_position_pixels: Option<egui::Pos2>, outer_position_pixels: Option<egui::Pos2>, fullscreen: bool, maximized: bool, inner_size_points: Option<egui::Vec2>, /** Our own, only on Windows: see `loaf_window::place`. */ pixels: Option<[i32; 4]> }
 
 impl Place {
+    /// How the window stands in this frame, as eframe itself would write it. `None`: it is minimized.
+    fn seen(ctx: &egui::Context) -> Option<Self> {
+        let (scale, size) = (ctx.pixels_per_point(), ctx.input(|i| i.viewport_rect().size()));
+        ctx.input(|i| {
+            let v = i.viewport();
+            let at = |r: Option<egui::Rect>| r.map(|r| (r.min * scale).round());
+            (v.minimized != Some(true)).then(|| Self { inner_position_pixels: at(v.inner_rect), outer_position_pixels: at(v.outer_rect), fullscreen: v.fullscreen == Some(true), maximized: v.maximized == Some(true), inner_size_points: Some(size), pixels: None })
+        })
+    }
     /// What is worth keeping of how the window stands. `zoom`: of the text; eframe measures with it, but makes the next window before it is known.
     fn keep(self, before: Option<&Self>, zoom: f32) -> Self {
         // Minimized on Windows: it has no size, and stands far outside of every screen.
@@ -309,7 +318,7 @@ impl Place {
 /// `place`: as it was kept last. `seen`: where the window stood in the last frame, and `moved`: that isn't kept yet. `to_fill`: it filled the
 /// screen, and does so again when the user opens it. `from`: its clock begins here. `asked`: the user started it.
 /// On Windows it always fills the screen only now: one that is made so doesn't always keep the place to go back to.
-struct Window<'a> { goes: &'a Goes, lost: Arc<AtomicBool>, from: f64, asked: bool, focused: bool, ctx: egui::Context, place: Option<Place>, seen: Option<Seen>, moved: bool, to_fill: bool, /** The same for one without its title bar, on Mac and Linux. */ to_full: bool, /** The card is lost, and it closes itself. */ gone: bool }
+struct Window<'a> { goes: &'a Goes, lost: Arc<AtomicBool>, from: f64, asked: bool, focused: bool, ctx: egui::Context, place: Option<Place>, seen: Option<Seen>, moved: bool, to_fill: bool, /** The same for one without its title bar, on Mac and Linux. */ to_full: bool, /** The card is lost, and it closes itself. */ gone: bool, /** On Linux: how it stood just before it was hidden. */ hid: Option<Place> }
 /// On Wayland no window knows where it is.
 type Seen = (Option<egui::Rect>, egui::Vec2, Option<bool>);
 
@@ -317,22 +326,31 @@ type Seen = (Option<egui::Rect>, egui::Vec2, Option<bool>);
 const SETTLES: Duration = Duration::from_secs(2);
 
 impl Window<'_> {
+    /// Taken before it is hidden: on Linux one that is hidden no longer knows that it filled the screen, nor always where it stood.
+    fn stands(&self, ctx: &egui::Context) -> Option<Place> {
+        if !cfg!(target_os = "linux") { return None; }
+        Some(Place::seen(ctx).map_or_else(|| self.place.clone().unwrap_or_default(), |p| p.keep(self.place.as_ref(), ctx.zoom_factor())))
+    }
     fn show(&mut self, ctx: &egui::Context) {
         ctx.input(|i| { self.goes.focused.set(i.focused); self.goes.time.set(i.time); });
         // The user may have changed it in the system's settings.
         if std::mem::replace(&mut self.focused, ctx.input(|i| i.focused)) != self.focused && self.focused { loaf_look::follow_system(ctx); }
-        if (self.focused || self.asked) && std::mem::take(&mut self.to_fill) { ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true)); }
-        if (self.focused || self.asked) && std::mem::take(&mut self.to_full) { ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true)); }
+        let wanted = (self.focused || self.asked) && self.hid.is_none();
+        if wanted && std::mem::take(&mut self.to_fill) { ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true)); }
+        if wanted && std::mem::take(&mut self.to_full) { ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true)); }
         // One that is minimized has no place.
         let seen = ctx.input(|i| { let v = i.viewport(); (v.minimized != Some(true)).then(|| (v.outer_rect, i.viewport_rect().size(), v.maximized)) });
         if seen.is_some() && std::mem::replace(&mut self.seen, seen) != seen { self.moved = true; }
         // Each time: a frame in between forgets the wish of the one before.
         if self.moved { ctx.request_repaint_after(SETTLES + Duration::from_millis(100)); }
+        let stood = self.stands(ctx);
         let mut app = self.goes.app.borrow_mut();
         let Some(app) = &mut *app else { return };
         let Engine::Real(view) = &app.engine else { return };
         let known = view.known();
         app.frame(ctx, &known, SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64));
+        if app.hidden() || loaf_window::leaves() { self.hid = self.hid.take().or(stood); }
+        else if let Some(p) = self.hid.take() { (self.to_fill, self.to_full) = (self.to_fill || p.maximized, self.to_full || p.fullscreen); ctx.request_repaint(); }
     }
 }
 
@@ -348,6 +366,7 @@ impl eframe::App for Window<'_> {
             let closes = ctx.input(|i| i.viewport().events.iter().filter(|e| **e == egui::ViewportEvent::Close).count());
             if closes <= usize::from(self.gone) {
                 self.gone = true;
+                self.hid = self.hid.take().or_else(|| self.stands(ctx));
                 // Its end can take seconds, in which nobody should click on it.
                 if closes == 0 { ctx.send_viewport_cmd(egui::ViewportCommand::Close); } else { loaf_window::vanish(ctx); }
                 return ctx.request_repaint();
@@ -360,7 +379,7 @@ impl eframe::App for Window<'_> {
         // Also when the card is lost: eframe wrote its own over what was kept.
         self.moved = false;
         let Some(now) = eframe::get_value::<Place>(storage, PLACE) else { return };
-        let mut place = now.keep(self.place.as_ref(), self.ctx.zoom_factor());
+        let mut place = self.hid.clone().unwrap_or_else(|| now.keep(self.place.as_ref(), self.ctx.zoom_factor()));
         place.maximized |= self.to_fill;
         place.fullscreen |= self.to_full;
         #[cfg(windows)]

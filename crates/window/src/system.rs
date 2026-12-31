@@ -288,9 +288,9 @@ impl State {
     }
 }
 
-/// For a window that closes: gone at once, as what still has to end can take a while on a busy PC. Not on Linux: one that is hidden there no longer
-/// knows that it filled the screen, and its place is only kept after this.
-pub fn vanish(ctx: &Context) { if !cfg!(target_os = "linux") { ctx.send_viewport_cmd(ViewportCommand::Visible(false)); } }
+/// For a window that closes: gone at once, as what still has to end can take a while on a busy PC. Not on Wayland, which hides none. How it stood is
+/// taken before this (`Window::stands` in `main.rs`).
+pub fn vanish(ctx: &Context) { ctx.send_viewport_cmd(ViewportCommand::Visible(false)); }
 
 /// Wayland lets no program hide its window.
 fn can_hide() -> bool { !cfg!(target_os = "linux") || std::env::var_os("WAYLAND_DISPLAY").is_none_or(|w| w.is_empty()) }

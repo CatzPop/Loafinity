@@ -13,7 +13,7 @@ const OPEN_NOW: &str = "open";
 pub const SCREEN: &str = "window";
 /// What was just changed gets so long to reach the engine when the window closes: on a busy PC one second was too short. Less than the 10 seconds a next
 /// start waits for this one (`only_one` in `system.rs`).
-/// On Linux the window is still seen meanwhile (`vanish`), but that is better than a lost draft.
+/// On Wayland the window is still seen meanwhile (`vanish`), but that is better than a lost draft.
 const LAST_WORDS: Duration = Duration::from_secs(5);
 /// Seconds: a change is kept when it stays so long, a chat counts as looked at after so long, and an engine that is away may be so for so long unsaid.
 const STAYS: f64 = 1.0;
@@ -202,6 +202,9 @@ impl App {
             let gone = matches!(v.known().link, Link::Trouble { .. } | Link::Ended); v.finish(if gone { Duration::from_secs(1) } else { LAST_WORDS });
         }
     }
+
+    /// In the tray.
+    pub fn hidden(&self) -> bool { self.screens.system.hidden() }
 
     pub fn frame(&mut self, ctx: &Context, known: &Known, now: Millis) {
         let time = ctx.input(|i| i.time);
