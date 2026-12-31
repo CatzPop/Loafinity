@@ -222,7 +222,7 @@ impl State {
 
         match act {
             Some(Act::Send(when)) => {
-                if on { d.send(here, chat, when); }
+                if on { d.send(here, chat, when); ui.ctx().request_repaint(); }
                 ui.memory_mut(|m| m.request_focus(id));
             }
             Some(Act::Stop) => { here.tell(Command::Stop { chat }); }
@@ -238,8 +238,8 @@ impl State {
             }
             _ => {}
         }
-        // `frame` comes before this one.
-        if d.changed.is_some() { ui.ctx().request_repaint(); }
+        // `frame` comes before this one, and looks after it from then on.
+        if d.changed == Some(time) { ui.ctx().request_repaint_after(Duration::from_secs_f64(KEEP)); }
     }
 
     /// Each frame, before anything is drawn: what came goes into its draft, what waited for it goes out, and what changed is kept.
@@ -247,7 +247,9 @@ impl State {
         let time = ctx.input(|i| i.time);
         self.collect(ctx, here, time);
         if on(here.known) { for (chat, d) in &mut self.drafts { if !d.waits() && here.known.chats.contains_key(chat) && let Some(when) = d.wants { d.send(here, *chat, when); } } }
-        if let Some(left) = self.keep(here.known, here.engine, Some(time)) { ctx.request_repaint_after(Duration::from_secs_f64(left)); }
+        // At once when the user may be on the way to a quit: after that the engine takes nothing.
+        let leaves = ctx.input(|i| i.pointer.any_down() || !i.focused);
+        if let Some(left) = self.keep(here.known, here.engine, (!leaves).then_some(time)) { ctx.request_repaint_after(Duration::from_secs_f64(left)); }
     }
 
     /// What came from the threads and the engine since the last frame, also for chats that aren't shown now.
@@ -293,7 +295,7 @@ impl State {
         }
     }
 
-    /// Gives the engine what changed, a moment later. `None`: now, as the window closes. Gives how long until there is something to keep.
+    /// Gives the engine what changed, a moment later. `None`: now. Gives how long until there is something to keep.
     pub fn keep(&mut self, known: &Known, engine: &Engine, time: Option<f64>) -> Option<f64> {
         // After a quit nobody takes it: it goes to the next engine.
         let there = known.settings.as_ref().filter(|_| known.link != Link::Ended)?;
@@ -733,6 +735,30 @@ mod tests {
         assert_eq!(kept(&h).settings.unwrap().len(), 1);
         press(&mut h, Modifiers::NONE, Key::Enter);
         assert_eq!((sent(&h).len(), kept(&h).settings.unwrap().len()), (1, 0));
+    }
+
+    /// After it may come a quit, and then the engine takes nothing any more.
+    #[test]
+    fn a_click_and_a_lost_focus_keep_it_at_once() {
+        for click in [true, false] {
+            let mut h = harness(scene::known(false), 5);
+            write(&mut h, "quick");
+            assert!(told(&h).is_empty());
+            if click { h.event(Input::PointerButton { pos: egui::pos2(5.0, 5.0), button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }); } else { h.input_mut().focused = false; }
+            h.run_steps(1);
+            assert_eq!(kept(&h).settings.unwrap().len(), 1);
+        }
+    }
+
+    #[test]
+    fn a_draft_that_is_not_kept_yet_draws_nothing_anew() {
+        for locked in [true, false] {
+            let mut h = harness(scene::known(false), 5);
+            draft(&mut h).locked = locked;
+            write(&mut h, "a");
+            h.run_steps(4);
+            assert!(draft(&mut h).changed.is_some() && h.output().viewport_output[&egui::ViewportId::ROOT].repaint_delay > Duration::ZERO);
+        }
     }
 
     #[test]
