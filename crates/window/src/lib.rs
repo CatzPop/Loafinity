@@ -21,7 +21,7 @@ mod system;
 
 pub use app::{App, SCREEN};
 pub use here::{Engine, Go, Here, Page, Tab, mark, word};
-pub use system::{begin, drawn_by, give_up, leaves, wake};
+pub use system::{begin, drawn_by, give_up, leaves, vanish, wake};
 #[cfg(windows)]
 pub use system::place;
 

@@ -342,7 +342,7 @@ impl eframe::App for Window<'_> {
             if closes <= usize::from(self.gone) {
                 self.gone = true;
                 // Its end can take seconds, in which nobody should click on it.
-                ctx.send_viewport_cmd(if closes == 0 { egui::ViewportCommand::Close } else { egui::ViewportCommand::Visible(false) });
+                if closes == 0 { ctx.send_viewport_cmd(egui::ViewportCommand::Close); } else { loaf_window::vanish(ctx); }
                 return ctx.request_repaint();
             }
         }

@@ -200,8 +200,7 @@ impl State {
         let (there, leaving) = ((self.no_icon || self.tray.there()) && can_hide(), o.leaving.load(Ordering::Relaxed));
         if ctx.input(|i| i.viewport().close_requested()) {
             if there && !leaving { ctx.send_viewport_cmd(ViewportCommand::CancelClose); self.hide(ctx); }
-            // Gone at once: what still has to end can take a while on a busy PC.
-            else { o.leaving.store(true, Ordering::Relaxed); ctx.send_viewport_cmd(ViewportCommand::Visible(false)); }
+            else { o.leaving.store(true, Ordering::Relaxed); vanish(ctx); }
         } else if self.to_hide && !leaving {
             // Once: each time asks for another frame.
             if there { self.hide(ctx); self.to_hide = false; } else if self.tray.none() || !can_hide() { self.to_hide = false; }
@@ -235,6 +234,10 @@ impl State {
         if !std::mem::replace(&mut self.told_of_quit, true) { self.open(ctx); here.go(Go::Page(Page::Settings)); }
     }
 }
+
+/// For a window that closes: gone at once, as what still has to end can take a while on a busy PC. Not on Linux: one that is hidden there no longer
+/// knows that it filled the screen, and its place is only kept after this.
+pub fn vanish(ctx: &Context) { if !cfg!(target_os = "linux") { ctx.send_viewport_cmd(ViewportCommand::Visible(false)); } }
 
 /// Wayland lets no program hide its window.
 fn can_hide() -> bool { !cfg!(target_os = "linux") || std::env::var_os("WAYLAND_DISPLAY").is_none_or(|w| w.is_empty()) }
