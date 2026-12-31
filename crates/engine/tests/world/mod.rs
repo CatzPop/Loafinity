@@ -19,10 +19,12 @@ pub const AT_LAST: Duration = Duration::from_secs(400);
 
 /// Built by `cargo test -p loaf-engine`; with `--test` cargo leaves them out, or as they were.
 pub fn program(name: &str) -> PathBuf {
-    let p = Path::new(env!("CARGO_BIN_EXE_loaf-engine")).with_file_name("examples").join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
+    let p = place_of(name);
     assert!(p.is_file(), "{} isn't there: run `cargo build -p loaf-engine --examples`", p.display());
     p
 }
+
+fn place_of(name: &str) -> PathBuf { Path::new(env!("CARGO_BIN_EXE_loaf-engine")).with_file_name("examples").join(format!("{name}{}", std::env::consts::EXE_SUFFIX)) }
 
 pub fn is_outside() -> bool { std::env::args().any(|a| a == "outside") }
 
@@ -104,7 +106,7 @@ impl World {
     }
     /// What `loaf` prints: one answer.
     pub fn loaf(&self, args: &[&str]) -> Value {
-        let text = said(self.program(args), AT_LAST).unwrap_or_else(|| panic!("{args:?}: it never ends"));
+        let text = said(self.program(args), AT_LAST).unwrap_or_else(|| panic!("{args:?}: it never ends, or can't be started"));
         serde_json::from_str(text.lines().last().unwrap_or("null")).unwrap_or_else(|e| panic!("{args:?}: {e}: {text}\n{}", self.log()))
     }
     pub fn start(&self, text: &str) -> String {
@@ -116,7 +118,7 @@ impl World {
         let mut child = self.program(&[&["watch", chat], more].concat()).stdout(Stdio::piped()).spawn().unwrap();
         // Read beside the test: a chat of which nothing comes any more must not hold it for good.
         let (out, (tx, lines)) = (BufReader::new(child.stdout.take().unwrap()), channel());
-        std::thread::spawn(move || for line in out.lines() { if tx.send(line.unwrap()).is_err() { return; } });
+        std::thread::spawn(move || for line in out.lines() { if tx.send(line).is_err() { return; } });
         Watch { child, lines }
     }
     /// All events, once the chat is at rest.
@@ -136,9 +138,9 @@ impl Drop for World {
         // Whatever failed, here is what the engine knows of it. Nothing in here may fail too: that would end the whole test program.
         if std::thread::panicking() {
             eprintln!("---- the engine's log\n{}", self.log());
-            if self.engine.is_some() {
+            if self.engine.is_some() && place_of("loaf").is_file() {
                 let short = Duration::from_secs(60);
-                let list = said(self.program_that_waits("20", &["list"]), short).unwrap_or_else(|| "`loaf list` never ends".into());
+                let list = said(self.program_that_waits("20", &["list"]), short).unwrap_or_else(|| "`loaf list` never ends, or can't be started".into());
                 eprintln!("---- the chats\n{list}");
                 // A failed test leaves no agent behind.
                 let list: Value = serde_json::from_str(list.lines().last().unwrap_or_default()).unwrap_or_default();
@@ -154,12 +156,12 @@ impl Drop for World {
     }
 }
 
-pub struct Watch { child: Child, lines: Receiver<String> }
+pub struct Watch { child: Child, lines: Receiver<std::io::Result<String>> }
 impl Watch {
     /// `None`: it has ended.
     fn next(&mut self, by: Instant) -> Result<Option<FromEngine>, RecvTimeoutError> {
         match self.lines.recv_timeout(by.saturating_duration_since(Instant::now())) {
-            Ok(line) => Ok(Some(serde_json::from_str(&line).unwrap_or_else(|e| panic!("{e}: {line}")))),
+            Ok(line) => { let line = line.unwrap(); Ok(Some(serde_json::from_str(&line).unwrap_or_else(|e| panic!("{e}: {line}")))) }
             Err(RecvTimeoutError::Disconnected) => Ok(None),
             Err(e) => Err(e),
         }
@@ -198,24 +200,26 @@ pub fn wait_for(what: &str, mut f: impl FnMut() -> bool) {
 
 /// How a program ended by itself. One that doesn't is ended here, and the test has failed.
 pub fn ended(child: &mut Child) -> ExitStatus { ended_within(child, AT_LAST).expect("a program never ends") }
+/// `None`: it doesn't end, or nobody can tell. Like the two below it never panics: a test that has failed already uses them to clean up.
 fn ended_within(child: &mut Child, within: Duration) -> Option<ExitStatus> {
     let by = Instant::now() + within;
     loop {
-        if let Some(how) = child.try_wait().unwrap() { return Some(how); }
-        if Instant::now() > by { child.kill().ok(); child.wait().ok(); return None; }
+        let how = child.try_wait();
+        if let Ok(Some(how)) = how { return Some(how); }
+        if how.is_err() || Instant::now() > by { child.kill().ok(); child.wait().ok(); return None; }
         std::thread::sleep(Duration::from_millis(5));
     }
 }
-/// All that a program prints until it ends. `None`: it doesn't end.
-fn said(mut p: Program, within: Duration) -> Option<String> {
-    let mut child = p.stdout(Stdio::piped()).spawn().unwrap();
-    let from = child.stdout.take().unwrap();
+/// All that a program prints until it ends.
+pub fn said(mut p: Program, within: Duration) -> Option<String> {
+    let mut child = p.stdout(Stdio::piped()).spawn().ok()?;
+    let from = child.stdout.take()?;
     all_of(child, from, within)
 }
 fn all_of(mut child: Child, mut from: impl Read + Send + 'static, within: Duration) -> Option<String> {
     let text = std::thread::spawn(move || { let mut text = String::new(); from.read_to_string(&mut text).map(|_| text) });
     ended_within(&mut child, within)?;
-    Some(text.join().unwrap().unwrap())
+    text.join().ok()?.ok()
 }
 
 /// By force, and its agent with it.

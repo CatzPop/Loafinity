@@ -140,12 +140,12 @@ fn loaf_finds_the_engine_without_being_told_where() {
     let user = format!("Zoë O'Till-{}", std::process::id());
     let run = |p: std::path::PathBuf| { let mut p = Program::new(p); p.env("USERNAME", &user).env_remove("LOAF_PIPE").stdin(Stdio::null()).stderr(Stdio::null()); system::hide(&mut p); p };
     let mut engine = run(env!("CARGO_BIN_EXE_loaf-engine").into()).env("LOAF_DATA", dir.path()).env("LOAF_KEEPER", program("loaf-keeper")).stdout(Stdio::null()).spawn().unwrap();
-    let mut out = run(program("loaf")).args(["--json", "--wait", "120", "list"]).stdout(Stdio::piped()).spawn().unwrap();
-    // It prints one line, so nobody has to read it meanwhile.
-    ended(&mut out);
-    let out = out.wait_with_output().unwrap();
+    let mut loaf = run(program("loaf"));
+    loaf.args(["--json", "--wait", "120", "list"]);
+    // Whatever came of it, first the engine ends.
+    let out = said(loaf, AT_LAST).unwrap_or_else(|| "it never ends".into());
     engine.kill().unwrap();
     engine.wait().unwrap();
     let log = std::fs::read_to_string(dir.path().join("engine.log")).unwrap_or_else(|e| format!("no log: {e}"));
-    assert_eq!(serde_json::from_slice::<serde_json::Value>(&out.stdout).ok(), Some(json!({ "kind": "chats", "chats": [] })), "{}\n{log}", String::from_utf8_lossy(&out.stdout));
+    assert_eq!(serde_json::from_str::<serde_json::Value>(&out).ok(), Some(json!({ "kind": "chats", "chats": [] })), "{out}\n{log}");
 }
