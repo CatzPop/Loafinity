@@ -37,6 +37,15 @@ fn held<T>(m: &Mutex<T>) -> MutexGuard<'_, T> { m.lock().unwrap_or_else(PoisonEr
 
 impl Outside {
     fn wake(&self) { if let Some(ctx) = &*held(&self.ctx) { ctx.request_repaint(); } }
+    /// Another copy asks for the window. In one go with [`give_up`]: whoever is told that it comes is counted there.
+    fn comes(&self) -> bool {
+        let mut wants = held(&self.wants);
+        if self.leaving.load(Ordering::Relaxed) { return false; }
+        wants.push(Want::Open);
+        drop(wants);
+        self.wake();
+        true
+    }
     fn want(&self, w: Want) { held(&self.wants).push(w); self.wake(); }
 }
 
@@ -54,7 +63,7 @@ pub fn begin(at_login: bool, folder: &std::path::Path, pipe: &str) -> Result<boo
     };
     OUTSIDE.set(Outside { lock, at_login, ctx: Mutex::default(), wants: Mutex::default(), login: Mutex::default(), leaving: AtomicBool::new(false), given_up: tokio::sync::Notify::new() }).ok().context("begun twice")?;
     let outside = OUTSIDE.get().context("not begun")?;
-    std::thread::Builder::new().name("one copy".into()).spawn(move || if let Err(e) = runtime.block_on(listen(&pipe, || !outside.leaving.load(Ordering::Relaxed), || outside.want(Want::Open), &outside.given_up)) { tracing::warn!("another copy can't call this one: {e}"); })?;
+    std::thread::Builder::new().name("one copy".into()).spawn(move || if let Err(e) = runtime.block_on(listen(&pipe, || outside.comes(), &outside.given_up)) { tracing::warn!("another copy can't call this one: {e}"); })?;
     login(None);
     Ok(true)
 }
@@ -83,7 +92,8 @@ async fn call(pipe: &str) -> bool {
     tokio::time::timeout(Duration::from_secs(2), ask).await.ok().flatten() == Some(true)
 }
 
-async fn listen(pipe: &str, stays: impl Fn() -> bool, show: impl Fn(), given_up: &tokio::sync::Notify) -> std::io::Result<()> {
+/// `comes`: shows the window, or says that it can't any more.
+async fn listen(pipe: &str, comes: impl Fn() -> bool, given_up: &tokio::sync::Notify) -> std::io::Result<()> {
     let since = Instant::now();
     // The copy before this one may not be done with it yet.
     let mut l = loop {
@@ -94,11 +104,10 @@ async fn listen(pipe: &str, stays: impl Fn() -> bool, show: impl Fn(), given_up:
         let Ok((mut from, mut to)) = next else { tokio::time::sleep(Duration::from_millis(100)).await; continue };
         let one = async {
             if !matches!(from.next::<String>().await, Ok(Some(w)) if w == SHOW) { return; }
-            let stays = stays();
             // First the window: the other one ends at the answer, and with it goes its right to bring something forward.
-            if stays { show(); }
+            let comes = comes();
             // Its `None` says that it has read the answer.
-            if to.send(&stays).await.is_ok() { from.next::<bool>().await.ok(); }
+            if to.send(&comes).await.is_ok() { from.next::<bool>().await.ok(); }
         };
         tokio::time::timeout(Duration::from_secs(2), one).await.ok();
     }
@@ -140,10 +149,10 @@ pub fn leaves() -> bool { OUTSIDE.get().is_some_and(|o| o.leaving.load(Ordering:
 /// There will be no window: from here on another copy may try it. Gives whether the user asked for it meanwhile, and was told that it comes.
 pub fn give_up() -> bool {
     let Some(o) = OUTSIDE.get() else { return false };
-    o.leaving.store(true, Ordering::Relaxed);
+    let asked = { let wants = held(&o.wants); o.leaving.store(true, Ordering::Relaxed); wants.contains(&Want::Open) };
     o.given_up.notify_one();
     if let Some(Err(e)) = o.lock.as_ref().map(File::unlock) { tracing::warn!("another copy can't start yet: {e}"); }
-    held(&o.wants).contains(&Want::Open)
+    asked
 }
 
 /// Ends the program, whatever the engine says.
@@ -572,7 +581,7 @@ mod tests {
         let first = only_one(folder.path(), || panic!("nobody to call")).unwrap().expect("the first one has it");
         let (shown, stays) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(true)));
         let runtime = || tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        std::thread::spawn({ let (p, n, s) = (pipe.clone(), shown.clone(), stays.clone()); move || runtime().block_on(listen(&p, || s.load(Ordering::Relaxed), || { n.fetch_add(1, Ordering::Relaxed); }, &tokio::sync::Notify::new())) });
+        std::thread::spawn({ let (p, n, s) = (pipe.clone(), shown.clone(), stays.clone()); move || runtime().block_on(listen(&p, || { let s = s.load(Ordering::Relaxed); if s { n.fetch_add(1, Ordering::Relaxed); } s }, &tokio::sync::Notify::new())) });
         let here = runtime();
         for n in 1..=3 {
             assert!(only_one(folder.path(), || here.block_on(call(&pipe))).unwrap().is_none());
@@ -593,12 +602,12 @@ mod tests {
         let runtime = || tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let given_up = Arc::new(tokio::sync::Notify::new());
         // The box with the error is still there, but nobody listens to it any more.
-        let first = std::thread::spawn({ let (p, g) = (pipe.clone(), given_up.clone()); move || runtime().block_on(listen(&p, || false, || {}, &g)) });
+        let first = std::thread::spawn({ let (p, g) = (pipe.clone(), given_up.clone()); move || runtime().block_on(listen(&p, || false, &g)) });
         let here = runtime();
         let since = Instant::now();
         let calls = |wanted| while here.block_on(call(&pipe)) != wanted { assert!(since.elapsed() < Duration::from_secs(30)); std::thread::sleep(Duration::from_millis(20)); };
         calls(false);
-        std::thread::spawn({ let p = pipe.clone(); move || runtime().block_on(listen(&p, || true, || {}, &tokio::sync::Notify::new())) });
+        std::thread::spawn({ let p = pipe.clone(); move || runtime().block_on(listen(&p, || true, &tokio::sync::Notify::new())) });
         std::thread::sleep(Duration::from_millis(300));
         given_up.notify_one();
         first.join().unwrap().unwrap();

@@ -217,7 +217,8 @@ fn one_window(events: &mut EventLoop<UserEvent>, goes: &Goes, folder: &Path, pip
         #[cfg(not(windows))]
         let _ = again;
         goes.came.set(true);
-        Ok(Box::new(Window { goes, lost, focused: false, ctx, from: goes.time.get(), asked: !quiet, to_fill: (quiet || cfg!(windows)) && place.as_ref().is_some_and(|p| p.maximized), place, seen: None, moved: false, gone: false }) as _)
+        let full = place.as_ref().is_some_and(|p| p.fullscreen);
+        Ok(Box::new(Window { goes, lost, focused: false, ctx, from: goes.time.get(), asked: !quiet, to_fill: (quiet || cfg!(windows)) && place.as_ref().is_some_and(|p| p.maximized), place, seen: None, moved: false, gone: false, to_full: quiet && full }) as _)
     })), events);
     TROUBLE.lock().unwrap_or_else(PoisonError::into_inner).take();
     let mut window = Guarded { window: Some(window), broke: None };
@@ -299,14 +300,16 @@ impl Place {
         if !self.maximized && !self.fullscreen { return Self { inner_size_points: Some(size * zoom), ..self }; }
         // One that fills the screen goes back to the size it had. Its frame lies a bit outside, on the screen beside it, where it would come back.
         let usual = before.and_then(|b| b.inner_size_points).unwrap_or(size * zoom);
-        Self { inner_size_points: Some(usual), outer_position_pixels: self.inner_position_pixels.or(self.outer_position_pixels), ..self }
+        // Not on a Mac: there it has no such frame, and would come back lower by its title.
+        let inner = self.inner_position_pixels.filter(|_| !cfg!(target_os = "macos"));
+        Self { inner_size_points: Some(usual), outer_position_pixels: inner.or(self.outer_position_pixels), ..self }
     }
 }
 
 /// `place`: as it was kept last. `seen`: where the window stood in the last frame, and `moved`: that isn't kept yet. `to_fill`: it filled the
 /// screen, and does so again when the user opens it. `from`: its clock begins here. `asked`: the user started it.
 /// On Windows it always fills the screen only now: one that is made so doesn't always keep the place to go back to.
-struct Window<'a> { goes: &'a Goes, lost: Arc<AtomicBool>, from: f64, asked: bool, focused: bool, ctx: egui::Context, place: Option<Place>, seen: Option<Seen>, moved: bool, to_fill: bool, /** The card is lost, and it closes itself. */ gone: bool }
+struct Window<'a> { goes: &'a Goes, lost: Arc<AtomicBool>, from: f64, asked: bool, focused: bool, ctx: egui::Context, place: Option<Place>, seen: Option<Seen>, moved: bool, to_fill: bool, /** The same for one without its title bar, on Mac and Linux. */ to_full: bool, /** The card is lost, and it closes itself. */ gone: bool }
 /// On Wayland no window knows where it is.
 type Seen = (Option<egui::Rect>, egui::Vec2, Option<bool>);
 
@@ -319,6 +322,7 @@ impl Window<'_> {
         // The user may have changed it in the system's settings.
         if std::mem::replace(&mut self.focused, ctx.input(|i| i.focused)) != self.focused && self.focused { loaf_look::follow_system(ctx); }
         if (self.focused || self.asked) && std::mem::take(&mut self.to_fill) { ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true)); }
+        if (self.focused || self.asked) && std::mem::take(&mut self.to_full) { ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true)); }
         // One that is minimized has no place.
         let seen = ctx.input(|i| { let v = i.viewport(); (v.minimized != Some(true)).then(|| (v.outer_rect, i.viewport_rect().size(), v.maximized)) });
         if seen.is_some() && std::mem::replace(&mut self.seen, seen) != seen { self.moved = true; }
@@ -358,6 +362,7 @@ impl eframe::App for Window<'_> {
         let Some(now) = eframe::get_value::<Place>(storage, PLACE) else { return };
         let mut place = now.keep(self.place.as_ref(), self.ctx.zoom_factor());
         place.maximized |= self.to_fill;
+        place.fullscreen |= self.to_full;
         #[cfg(windows)]
         // One that will fill the screen only later stands where it stood before that.
         { place.pixels = loaf_window::place::of().or(self.place.as_ref().and_then(|p| p.pixels)); }
@@ -434,6 +439,6 @@ mod tests {
         assert_eq!(at(-32000.0, 0.0).keep(Some(&kept), 1.2), kept, "minimized");
         assert_eq!(at(-32000.0, 0.0).keep(None, 1.0), Place::default());
         let full = Place { maximized: true, inner_position_pixels: Some(pos2(0.0, 23.0)), ..at(-8.0, 2560.0) }.keep(Some(&kept), 1.2);
-        assert_eq!((full.maximized, full.outer_position_pixels, full.inner_size_points), (true, Some(pos2(0.0, 23.0)), kept.inner_size_points), "not on the screen beside it");
+        assert_eq!((full.maximized, full.outer_position_pixels, full.inner_size_points), (true, Some(if cfg!(target_os = "macos") { pos2(-8.0, 50.0) } else { pos2(0.0, 23.0) }), kept.inner_size_points), "not on the screen beside it");
     }
 }
