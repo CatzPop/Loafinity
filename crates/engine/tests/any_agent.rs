@@ -112,7 +112,7 @@ async fn one_of_the_public_list_is_picked_added_and_runs() {
     assert_eq!((started(&w), w.loaf(&["agents"])["agents"].as_array().unwrap().len()), (0, 3), "looking at the list starts and adds nothing");
     let setup = one.setup.unwrap();
     assert_eq!(setup.program.to_str(), Some(file.as_str()));
-    assert_eq!(s.ask(Command::AddAgent { agent: setup, change: false }).await, Ok(Reply::AgentAdded { agent: "made-up".into(), note: None }), "{}", w.log());
+    assert_eq!(s.ask(Command::AddAgent { agent: setup, change: false, keep: vec![] }).await, Ok(Reply::AgentAdded { agent: "made-up".into(), note: None }), "{}", w.log());
     let shop = w.dir.path().join("shop");
     let chat = w.loaf(&["start", "made-up", "hello", "--folder", shop.to_str().unwrap()])["chat"].as_str().unwrap().to_string();
     assert_eq!(text(&w.at_rest(&chat)), "You said: hello");

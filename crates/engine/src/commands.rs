@@ -69,7 +69,7 @@ impl Heart {
             Command::RenameArea { area, name: typed } => name(&typed).and_then(|n| self.done(id, |w| w.rename_area(area, &n))).and_then(|()| self.tell_areas(|a| a.id == area)),
             Command::RemoveArea { area } => self.remove_area(id, area),
             Command::AddImage { image } => self.add_image(id, &image),
-            Command::AddAgent { agent, change } => match self.add_agent(id, agent, change) { Ok(()) => { self.asking.insert(id, vec![screen]); return } Err(e) => Err(e) },
+            Command::AddAgent { agent, change, keep } => match self.add_agent(id, agent, change, keep) { Ok(()) => { self.asking.insert(id, vec![screen]); return } Err(e) => Err(e) },
             Command::AskAgent { agent } => match self.ask_agent(id, &agent) { Ok(()) => { self.asking.insert(id, vec![screen]); return } Err(e) => Err(e) },
             Command::PublicAgents => return self.public_agents(screen, id),
             Command::TrustFolder { folder } => self.trust(id, &folder),

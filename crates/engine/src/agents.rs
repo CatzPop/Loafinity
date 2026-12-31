@@ -23,8 +23,7 @@ const END_TRIES: Duration = Duration::from_secs(20);
 pub(crate) struct Told { abilities: Abilities, note: Option<String> }
 
 /// What an agent is asked for.
-#[derive(Clone, Copy)]
-pub(crate) enum For { /** To be saved. `change`: one of this name may be there; `was`: one was, when it began. */ Add { change: bool, was: bool }, /** It is there, and maybe can do something else by now. */ News }
+pub(crate) enum For { /** To be saved. `change`: one of this name may be there; `was`: one was, when it began, and of that one are the values of these variables. */ Add { change: bool, was: Option<Vec<String>> }, /** It is there, and maybe can do something else by now. */ News }
 
 /// An agent that is asked. `left`: it couldn't be ended, and nobody tries any more.
 pub(crate) struct Asked { pub name: String, left: bool }
@@ -71,11 +70,22 @@ impl Heart {
     fn removed(&self) -> loaf_store::Result<BTreeMap<AgentId, Talk>> { Ok(self.store.setting(REMOVED)?.unwrap_or_default()) }
 
     /// The answer comes when the agent has told what it can do.
-    pub(crate) fn add_agent(&mut self, id: CommandId, mut setup: AgentSetup, change: bool) -> Result<(), Problem> {
+    pub(crate) fn add_agent(&mut self, id: CommandId, mut setup: AgentSetup, change: bool, mut keep: Vec<String>) -> Result<(), Problem> {
         setup.name = name(&setup.name)?;
         let short = &setup.id.0;
         if short.is_empty() || short.chars().count() > 64 || !short.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.')) { return Err(failed("the short name of an agent can have letters, numbers, \"-\", \"_\" and \".\"")); }
-        let was = self.may_save(&setup, change)?;
+        let there = self.may_save(&setup, change)?;
+        keep.sort();
+        keep.dedup();
+        if !keep.is_empty() {
+            let mut old = self.store.agent(&setup.id)?.map(|a| a.setup.env).unwrap_or_default();
+            for n in &keep {
+                if setup.env.0.contains_key(n) { return Err(failed(&format!("{n} can't both keep its value and get another one"))); }
+                let (n, value) = old.0.remove_entry(n).ok_or_else(|| failed(&format!("the agent has no variable {n} whose value it could keep")))?;
+                setup.env.0.insert(n, value);
+            }
+        }
+        let was = there.then_some(keep);
         self.ask(id, setup, For::Add { change, was });
         Ok(())
     }
@@ -128,9 +138,17 @@ impl Heart {
         for (run, name) in self.asked.iter().filter(|(_, a)| a.left).map(|(run, a)| (*run, a.name.clone())).collect::<Vec<_>>() { self.end_asked(run, name); }
     }
 
-    pub(crate) fn agent_asked(&mut self, id: CommandId, setup: AgentSetup, (change, was): (bool, bool), told: Result<Told, String>) {
+    pub(crate) fn agent_asked(&mut self, id: CommandId, setup: AgentSetup, (change, was): (bool, Option<Vec<String>>), told: Result<Told, String>) {
         // Things may have changed meanwhile.
-        let told = told.map_err(|why| Problem::Failed { text: format!("the agent wasn't saved: {why}") }).and_then(|t| if self.may_save(&setup, change)? || !was { Ok(t) } else { Err(failed("the agent was removed meanwhile")) });
+        let told = told.map_err(|why| Problem::Failed { text: format!("the agent wasn't saved: {why}") }).and_then(|t| {
+            let there = self.may_save(&setup, change)?;
+            let Some(keep) = was else { return Ok(t) };
+            if !there { return Err(failed("the agent was removed meanwhile")); }
+            // Else an old key would be written over a new one, unseen.
+            let now = if keep.is_empty() { None } else { self.store.agent(&setup.id)?.map(|a| a.setup.env) };
+            if let Some(n) = keep.iter().find(|n| now.as_ref().and_then(|e| e.0.get(*n)) != setup.env.0.get(*n)) { return Err(failed(&format!("the value of {n} was changed meanwhile; try again"))); }
+            Ok(t)
+        });
         let Told { abilities, note } = match told { Ok(t) => t, Err(e) => return self.finish(id, Err(e)) };
         let abilities = match self.store.agent(&setup.id) {
             Ok(Some(a)) if note.is_some() && same_program(&a.setup, &setup) => without_sign_in(abilities, a.abilities),
@@ -373,7 +391,7 @@ mod tests {
         let there = |h: &Heart| h.store.agent(&"x".into()).unwrap().is_some();
         // A look that began before it was added finds what was true then.
         h.look_for_agents();
-        h.agent_asked(CommandId::new(), setup("x"), (false, false), told());
+        h.agent_asked(CommandId::new(), setup("x"), (false, None), told());
         assert!(there(&h));
         h.programs_found([("x".into(), false)].into());
         assert_eq!(h.found.get(&"x".into()), Some(&true));
@@ -381,9 +399,18 @@ mod tests {
         h.look_for_agents();
         h.programs_found([("x".into(), false)].into());
         assert_eq!(h.found.get(&"x".into()), Some(&false));
+        // Its key was changed on another screen while it was asked with the old one: the new one stays.
+        let with = |key: &str| AgentSetup { env: Env([("KEY".to_string(), key.to_string())].into()), ..setup("x") };
+        let key = |h: &Heart| h.store.agent(&"x".into()).unwrap().unwrap().setup.env.0["KEY"].clone();
+        let keep = || Some(vec!["KEY".to_string()]);
+        h.agent_asked(CommandId::new(), with("new"), (true, Some(vec![])), told());
+        h.agent_asked(CommandId::new(), AgentSetup { name: "Y".into(), ..with("old") }, (true, keep()), told());
+        assert_eq!((key(&h).as_str(), h.store.agent(&"x".into()).unwrap().unwrap().setup.name.as_str()), ("new", "X"));
+        h.agent_asked(CommandId::new(), AgentSetup { name: "Y".into(), ..with("new") }, (true, keep()), told());
+        assert_eq!((key(&h).as_str(), h.store.agent(&"x".into()).unwrap().unwrap().setup.name.as_str()), ("new", "Y"));
         // Removed while it was asked for a change: it doesn't come back.
         h.remove_agent(CommandId::new(), &"x".into()).unwrap();
-        h.agent_asked(CommandId::new(), setup("x"), (true, true), told());
+        h.agent_asked(CommandId::new(), setup("x"), (true, Some(vec![])), told());
         assert!(!there(&h));
     }
 

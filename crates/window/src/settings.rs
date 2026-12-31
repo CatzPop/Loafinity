@@ -67,21 +67,27 @@ impl Form {
     fn lost(&self, agents: &[AgentLine]) -> bool { self.old.as_ref().is_some_and(|o| agents.iter().all(|a| a.id != o.id)) }
     fn typed(&self) -> [String; 3] { [self.name.clone(), self.command.clone(), self.env.clone()] }
     fn begun_with(mut self) -> Self { self.was = self.typed(); self }
-    fn setup(&self, agents: &[AgentLine]) -> Result<AgentSetup, String> {
+    /// With the variables that keep their value.
+    fn setup(&self, agents: &[AgentLine]) -> Result<(AgentSetup, Vec<String>), String> {
         let name = self.name.trim();
         if name.is_empty() { return Err("Give it a name.".into()); }
         let mut words = words(&self.command)?;
         if words.is_empty() { return Err("Write the command that starts it.".into()); }
         let program = words.remove(0).into();
-        let mut env = Env::default();
+        let (mut env, mut keep) = (Env::default(), Vec::<String>::new());
+        // Also one that got there after the form was opened: its value would be taken away unseen.
+        let has = |n: &str| self.old.as_ref().is_some_and(|o| std::iter::once(o).chain(agents.iter().filter(|a| a.id == o.id)).any(|a| a.env_names.iter().any(|e| e == n)));
         for l in self.env.lines().map(str::trim).filter(|l| !l.is_empty()) {
             let (n, v) = l.split_once('=').map(|(n, v)| (n.trim(), v)).filter(|(n, _)| !n.is_empty()).ok_or("Write each variable as NAME=value, on a line of its own.")?;
-            // Saved as it is here, so an empty one would take the old value away unseen.
-            if v.is_empty() && self.old.as_ref().is_some_and(|o| o.env_names.iter().any(|e| e == n)) { return Err(format!("Type the value of {n} again, as values are never shown. Or take its line away.")); }
-            env.0.insert(n.into(), v.into());
+            // Of two lines with one name the last one counts.
+            keep.retain(|k| k != n);
+            env.0.remove(n);
+            if !v.is_empty() || !has(n) { env.0.insert(n.into(), v.into()); continue; }
+            if self.lost(agents) { return Err(format!("Type the value of {n} again, as it was removed with the agent. Or take its line away.")); }
+            keep.push(n.into());
         }
         let id = match &self.old { Some(o) => o.id.clone(), None => free_id(self.id.as_deref().unwrap_or(name), agents) };
-        Ok(AgentSetup { id, name: name.into(), talk: TALKS[self.talk].0, program, args: words, env })
+        Ok((AgentSetup { id, name: name.into(), talk: TALKS[self.talk].0, program, args: words, env }, keep))
     }
 }
 
@@ -285,6 +291,7 @@ impl State {
                 if !std::mem::replace(&mut f.begun, true) { name.text.request_focus(); name.text.scroll_to_me(None); }
                 Input { id: Id::new("agent command"), hint: "Start command, for example: opencode acp", lines: 0, enter_ends: true }.show(ui, &mut f.command);
                 Input { id: Id::new("agent env"), hint: "Variables it needs, one NAME=value on each line", lines: 2, enter_ends: false }.show(ui, &mut f.env);
+                if !lost && f.old.as_ref().is_some_and(|o| !o.env_names.is_empty()) { ui.label(side("Values are never shown. A line without one, like NAME=, keeps the value it has. Without its line a variable is taken away.")); }
                 choice(ui, "talk", &TALKS.map(|t| t.1), &mut f.talk);
             });
             if let Some(w) = &f.wrong { ui.add(egui::Label::new(text(w)).wrap()); }
@@ -292,7 +299,7 @@ impl State {
                 if saving { ui.label(side("Starting it once to ask what it can do. A download can take a few minutes.")); }
                 else if button(ui, Kind::Main, "Save").clicked() {
                     match f.setup(&here.known.agents) {
-                        Ok(agent) => { f.wrong = None; f.saving = Some(here.ask(Command::AddAgent { agent, change: f.old.is_some() && !lost })); }
+                        Ok((agent, keep)) => { f.wrong = None; f.saving = Some(here.ask(Command::AddAgent { agent, change: f.old.is_some() && !lost, keep })); }
                         Err(why) => f.wrong = Some(why),
                     }
                 }
@@ -515,7 +522,7 @@ mod tests {
         write(&mut h, "agent env", "KEY=1");
         picture(&mut h, "form", 900, 700, TextSize::Normal);
         click(&mut h, "Save");
-        assert!(matches!(told(&h).last(), Some(Command::AddAgent { agent, change: false }) if agent.id.0 == "mine" && agent.args == ["acp"] && agent.env.0["KEY"] == "1"), "{:?}", told(&h));
+        assert!(matches!(told(&h).last(), Some(Command::AddAgent { agent, change: false, .. }) if agent.id.0 == "mine" && agent.args == ["acp"] && agent.env.0["KEY"] == "1"), "{:?}", told(&h));
         let id = saving(&h);
         refuses(&mut h, id);
         assert!(says(&h, "No luck.") && h.state().state.form.as_ref().unwrap().name == "Mine");
@@ -557,7 +564,7 @@ mod tests {
         change(&mut h, 0);
         assert!(says(&h, "Save this first, or cancel it."));
         click(&mut h, "Save");
-        assert!(matches!(told(&h).last(), Some(Command::AddAgent { agent, change: false }) if agent.id.0 == "grok" && agent.name == "Grok 2"), "{:?}", told(&h));
+        assert!(matches!(told(&h).last(), Some(Command::AddAgent { agent, change: false, .. }) if agent.id.0 == "grok" && agent.name == "Grok 2"), "{:?}", told(&h));
         let id = saving(&h);
         refuses(&mut h, id);
         click(&mut h, "Cancel");
@@ -617,7 +624,7 @@ mod tests {
         click(&mut h, "Look at it");
         assert!(says(&h, "written by strangers") && told(&h) == [Command::PublicAgents], "nothing is added by looking");
         click(&mut h, "Save");
-        assert!(matches!(told(&h).last(), Some(Command::AddAgent { agent, change: false }) if agent.id.0 == "one" && agent.program.to_str() == Some("npx")));
+        assert!(matches!(told(&h).last(), Some(Command::AddAgent { agent, change: false, .. }) if agent.id.0 == "one" && agent.program.to_str() == Some("npx")));
     }
 
     #[test]
@@ -670,7 +677,7 @@ mod tests {
     #[test]
     fn a_new_agent_gets_a_short_name_of_its_own() {
         let agents = &scene::known(false).agents;
-        let form = |name: &str, command: &str, env: &str| Form { name: name.into(), command: command.into(), env: env.into(), ..Form::new() }.setup(agents);
+        let form = |name: &str, command: &str, env: &str| Form { name: name.into(), command: command.into(), env: env.into(), ..Form::new() }.setup(agents).map(|(a, _)| a);
         let made = form(" Open Code! ", "opencode acp", "KEY = a=b\n\n").unwrap();
         assert_eq!((made.id.0.as_str(), made.name.as_str(), made.program.to_str(), &made.args[..], made.env.0["KEY"].as_str()), ("open-code", "Open Code!", Some("opencode"), &["acp".to_owned()][..], " a=b"));
         assert_eq!(form("Claude", "claude", "").unwrap().id.0, "claude-2", "never over one that is there");
@@ -683,11 +690,31 @@ mod tests {
         let mut a = scene::known(false).agents[0].clone();
         a.env_names = vec!["KEY".into()];
         let mut f = Form::of(&a);
+        // Its value went with the agent.
         assert!(f.setup(&[]).unwrap_err().contains("KEY"));
-        f.env = "KEY=new".into();
-        assert_eq!(f.setup(std::slice::from_ref(&a)).unwrap().id, a.id);
-        f.env.clear();
-        assert!(f.setup(&[]).unwrap().env.0.is_empty());
+        // Added on another screen since.
+        a.env_names.push("LATER".into());
+        let now = std::slice::from_ref(&a);
+        for (env, set, keeps) in [("KEY=", vec![], vec!["KEY"]), ("KEY=new", vec![("KEY", "new")], vec![]), ("", vec![], vec![]), ("LATER=\nNEW=", vec![("NEW", "")], vec!["LATER"]), ("KEY=\nKEY=new", vec![("KEY", "new")], vec![]), ("KEY=new\nKEY=\nKEY=", vec![], vec!["KEY"])] {
+            f.env = env.into();
+            let (agent, keep) = f.setup(now).unwrap();
+            assert_eq!((agent.id, agent.env.0.iter().map(|(n, v)| (n.as_str(), v.as_str())).collect::<Vec<_>>(), keep), (a.id.clone(), set, keeps.into_iter().map(String::from).collect()), "{env}");
+        }
+    }
+
+    #[test]
+    fn a_new_name_needs_no_key_again() {
+        let mut known = scene::known(false);
+        Arc::make_mut(&mut known.agents)[0].env_names = vec!["KEY".into()];
+        let mut h = harness(known, 1800.0);
+        change(&mut h, 1);
+        assert!(!says(&h, "keeps the value it has"), "it has none");
+        change(&mut h, 0);
+        assert!(says(&h, "keeps the value it has"));
+        write(&mut h, "agent name", "Work");
+        picture(&mut h, "change", 900, 700, TextSize::Normal);
+        click(&mut h, "Save");
+        assert!(matches!(told(&h).last(), Some(Command::AddAgent { agent, change: true, keep }) if agent.name == "Work" && agent.env.0.is_empty() && *keep == ["KEY"]), "{:?}", told(&h));
     }
 
     #[test]

@@ -286,6 +286,9 @@ enum AgentWhat {
         /// Change the one that is there: its whole start command and environment
         #[arg(long)]
         change: bool,
+        /// Something of its environment that keeps the value it has. What is in neither --env nor --keep is taken away
+        #[arg(long, value_name = "NAME", requires = "change")]
+        keep: Vec<String>,
         /// The start command, last: a program and its arguments
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true, value_name = "COMMAND")]
         command: Vec<String>,
@@ -434,11 +437,11 @@ async fn run(cli: Cli) -> Result<()> {
         What::Search { text, chat, limit } => Command::Search { text, chat: chat.map(|x| find::chat(&c.picture, &x)).transpose()?, limit },
         What::Usage { chat } => Command::Usage { chat: chat.map(|x| find::chat(&c.picture, &x)).transpose()? },
         What::Agents => Command::Agents,
-        What::Agent(AgentWhat::Add { name, talk, env, change, command }) => {
+        What::Agent(AgentWhat::Add { name, talk, env, change, keep, command }) => {
             let agent = find::new_agent(name, match talk { How::Acp => Talk::Acp, How::Claude => Talk::Claude }, &env, command)?;
             ensure!(change || !c.picture.agents.iter().any(|a| a.id == agent.id), "there is an agent {} already; --change gives it this start command", agent.id);
             if agent.may_download() { eprintln!("loaf: {} may have to download it first, which can take some minutes", show::clean(&agent.program.display().to_string())); }
-            Command::AddAgent { agent, change }
+            Command::AddAgent { agent, change, keep }
         }
         What::Models { agent, ask } => {
             let agent = agent.map(AgentId::from);

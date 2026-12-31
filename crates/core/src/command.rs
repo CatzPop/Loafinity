@@ -91,8 +91,10 @@ pub enum Command {
     Agents,
     /// It is started once and asked what it can do; one that doesn't answer isn't saved. `change`: one of this short name may be there, and is
     /// started like this from now on. Else it is refused, so that nobody's agent is written over unseen.
+    /// `keep`: variables that aren't in its `env` and keep the value they have, as a screen is never told one. Refused when one of them isn't there;
+    /// one that is there and named in neither is taken away.
     /// Runs a program on this PC, so a phone may not.
-    AddAgent { agent: AgentSetup, #[serde(default)] change: bool },
+    AddAgent { agent: AgentSetup, #[serde(default)] change: bool, #[serde(default)] keep: Vec<String> },
     /// Start it once and ask again what it can do, for example which models it has. Without a message, so it costs no tokens.
     AskAgent { agent: AgentId },
     /// The agents of the public list, with how to start each. Fetched from the internet; nothing is installed or added.
@@ -337,7 +339,7 @@ mod tests {
             assert_eq!((agent.may_download(), agent.tells_within() > Duration::from_secs(120)), (long, long), "{program}");
             // Else the screen gives up before the engine can say why.
             let line = AgentLine { id: "x".into(), name: "X".into(), talk: Talk::Acp, program: program.into(), args: vec![], env_names: vec![], found: None, tested: false, abilities: Abilities::default(), limits: vec![] };
-            for c in [Command::AskAgent { agent: "x".into() }, Command::AddAgent { agent: agent.clone(), change: false }] {
+            for c in [Command::AskAgent { agent: "x".into() }, Command::AddAgent { agent: agent.clone(), change: false, keep: vec![] }] {
                 let within = c.answer_within(std::slice::from_ref(&line));
                 // And one that isn't downloaded is not waited for so long.
                 assert!(within > agent.tells_within() && (long || within <= Duration::from_secs(60)), "{program}: {within:?}");

@@ -99,6 +99,55 @@ fn a_changed_one_that_wants_a_sign_in_keeps_what_is_known_of_it() {
     assert_eq!((models(), agents(&w).into_iter().find(|a| a.id.0 == "mine").unwrap().abilities.version.as_deref()), (2, Some("7.8.9")));
 }
 
+/// A screen knows only the names of its variables, and never the values.
+#[test]
+fn a_changed_one_keeps_the_values_that_are_named() {
+    let mut w = World::new(Talk::Acp, json!({ "version": "1" }));
+    // What it is started with is seen in its version: the script it plays is in one of the variables.
+    let scripts = ["2", "3"].map(|v| { let f = w.dir.path().join(format!("secret-{v}.json")); std::fs::write(&f, json!({ "version": v }).to_string()).unwrap(); f });
+    let (exe, dir) = (program("loaf-fake-agent").display().to_string(), w.dir.path().join("agent").display().to_string());
+    let add = |w: &World, name: &str, more: &[&str]| w.loaf(&[&["agent", "add"][..], more, &[name, &exe, "--dialect=acp", "--dir", &dir]].concat());
+    let mine = |w: &World| agents(w).into_iter().find(|a| a.id.0 == "mine").unwrap();
+    let script = format!("LOAF_FAKE_SCRIPT={}", scripts[0].display());
+    assert_eq!(add(&w, "Mine", &["--env", &script, "--env", "KEY=very secret", "--env", "GONE=x"])["kind"], "agent_added", "{}", w.log());
+    assert_eq!(mine(&w).abilities.version.as_deref(), Some("2"));
+
+    // It is tried with them, so it tells what is true now.
+    std::fs::write(&scripts[0], json!({ "version": "2.1" }).to_string()).unwrap();
+    assert_eq!(add(&w, "MINE", &["--change", "--keep", "KEY", "--keep", "LOAF_FAKE_SCRIPT", "--keep", "KEY", "--env", "NEW=n"])["kind"], "agent_added", "{}", w.log());
+    let a = mine(&w);
+    assert_eq!((a.name.as_str(), a.abilities.version.as_deref(), &a.env_names[..]), ("MINE", Some("2.1"), &["KEY", "LOAF_FAKE_SCRIPT", "NEW"].map(String::from)[..]));
+
+    // One it doesn't have, and one that is to get another value too: nothing changes.
+    for (more, says) in [(&["--change", "--keep", "GONE"][..], "no variable GONE"), (&["--change", "--keep", "KEY", "--env", "KEY=other"], "can't both keep")] {
+        let r = add(&w, "Mine", more);
+        assert!(why(&r).contains(says), "{r}");
+    }
+    let other = format!("LOAF_FAKE_SCRIPT={}", scripts[1].display());
+    assert_eq!(add(&w, "Mine", &["--change", "--keep", "KEY", "--env", &other])["kind"], "agent_added", "{}", w.log());
+    assert_eq!(mine(&w).abilities.version.as_deref(), Some("3"));
+
+    let told = w.loaf(&["agents"]).to_string() + &w.log();
+    assert!(!told.contains("very secret") && !told.contains("secret-"), "{told}");
+    w.kill_engine();
+    let env = w.store().agent(&"mine".into()).unwrap().unwrap().setup.env.0;
+    assert_eq!(env, [("KEY".to_string(), "very secret".to_string()), ("LOAF_FAKE_SCRIPT".into(), scripts[1].display().to_string())].into());
+}
+
+/// One that isn't there has nothing to keep.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_one_can_keep_nothing() {
+    let mut w = World::asleep(Talk::Acp, json!({}));
+    let agent = AgentSetup { id: "mine".into(), ..w.setup() };
+    w.start_engine();
+    let mut s = Screen::new(&w, vec![]).await;
+    for change in [false, true] {
+        let r = s.ask(Command::AddAgent { agent: agent.clone(), change, keep: vec!["KEY".into()] }).await;
+        assert!(matches!(&r, Err(Problem::Failed { text }) if text.contains("no variable KEY")), "{r:?}");
+    }
+    assert!(!ids(&w).contains(&"mine".into()));
+}
+
 /// Grok tells of one way of working by itself, and of the others only in an open chat.
 #[test]
 fn a_changed_grok_that_wants_a_sign_in_keeps_its_ways_of_working() {
@@ -118,7 +167,7 @@ async fn of_two_added_at_once_with_one_name_the_second_is_refused() {
     let setup = w.setup();
     w.start_engine();
     let (mut a, mut b) = (Screen::new(&w, vec![]).await, Screen::new(&w, vec![]).await);
-    let one = |name: &str| Command::AddAgent { agent: AgentSetup { id: "mine".into(), name: name.into(), ..setup.clone() }, change: false };
+    let one = |name: &str| Command::AddAgent { agent: AgentSetup { id: "mine".into(), name: name.into(), ..setup.clone() }, change: false, keep: vec![] };
     let (a, b) = tokio::join!(a.ask(one("A")), b.ask(one("B")));
     let (name, no) = match (a, b) { (Ok(_), Err(no)) => ("A", no), (Err(no), Ok(_)) => ("B", no), both => panic!("{both:?}") };
     assert!(matches!(&no, Problem::Failed { text } if text.contains("already")), "{no:?}");
@@ -154,7 +203,7 @@ async fn claude_and_grok_are_there_and_one_that_was_removed_stays_away() {
     assert_eq!(s.told.iter().filter(|m| matches!(m, FromEngine::AgentRemoved { agent } if agent.0 == "grok")).count(), 1);
     assert!(matches!(s.ask(remove).await, Err(Problem::NotThere { .. })));
     let bad = AgentSetup { id: "a b".into(), name: "x".into(), talk: Talk::Acp, program: "x".into(), args: vec![], env: Env::default() };
-    assert!(s.ask(Command::AddAgent { agent: bad, change: false }).await.is_err());
+    assert!(s.ask(Command::AddAgent { agent: bad, change: false, keep: vec![] }).await.is_err());
     w.kill_engine();
     // What can't be read is not written over, but can be removed.
     assert_eq!(rusqlite::Connection::open(w.db()).unwrap().execute("UPDATE agents SET setup = '{}' WHERE id = 'claude'", []).unwrap(), 1);
@@ -173,7 +222,7 @@ async fn one_that_is_being_asked_when_the_engine_ends_is_ended_too() {
         let program = system::deaf();
         let (_r, mut to) = hello(w.pipe(), vec![]).await;
         let agent = AgentSetup { id: "deaf".into(), name: "Deaf".into(), talk: Talk::Acp, program, args: vec![], env: Env::default() };
-        to.send(&ToEngine::Do { id: CommandId::new(), command: Command::AddAgent { agent, change: false } }).await.unwrap();
+        to.send(&ToEngine::Do { id: CommandId::new(), command: Command::AddAgent { agent, change: false, keep: vec![] } }).await.unwrap();
         let folder = w.dir.path().join("data/ask");
         let log = || std::fs::read_dir(&folder).into_iter().flatten().flatten().map(|f| f.path()).find(|p| p.extension().is_some_and(|e| e == "log"));
         wait_for("it is asked", || log().is_some_and(|l| std::fs::read_to_string(l).is_ok_and(|t| t.contains("initialize"))));
