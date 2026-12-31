@@ -50,7 +50,7 @@ impl Screen {
         }
     }
     /// What the frame keeps and tells by itself is done, so the next command is one of the list.
-    fn quiet(&mut self) { self.frames(40); self.until("all is told", |k| k.asked.values().all(|a| !matches!(a.how, How::OnItsWay))); }
+    fn quiet(&mut self) { self.frames(40); self.until("all is told", |k| k.asked.values().all(|a| a.command == Command::AskAgent { agent: "fake".into() })); }
 
     fn find(&self, words: &str) -> Option<Rect> { self.0.query_all_by_label_contains(words).map(|n| n.rect()).find(|r| r.left() < 310.0) }
     fn at(&self, words: &str) -> Rect { self.find(words).unwrap_or_else(|| panic!("{words} isn't in the list")) }
@@ -170,7 +170,10 @@ async fn a_pause_says_that_it_is_on_its_way_what_it_left_out_and_that_nobody_ans
 fn a_real_engine_and_the_list_agree() {
     let tool = json!({ "tool": { "name": "Bash", "input": { "command": "echo hi" }, "output": "hi", "ask": true } });
     let w = world::World::new(Talk::Claude, &json!({ "turns": [{ "when": "use", "do": [tool, { "text": "used it" }, { "hang": "quiet" }] }] }));
-    let mut s = Screen::new(&w.pipe, Some(w.engine()));
+    // An engine always knows Claude and Grok, and the page for a new chat asks those that are there what they can do. So its PATH leads nowhere.
+    let mut engine = w.engine();
+    engine.env.push(("PATH".into(), w.shop().into()));
+    let mut s = Screen::new(&w.pipe, Some(engine));
     s.view().tell(Command::Start { agent: "fake".into(), folder: w.shop(), text: Some("use it".into()), attachments: vec![], model: None, effort: None, permissions: Permissions::default(), folders: vec![] });
     let k = s.until("the question", |k| k.chats.values().any(|c| !c.asks.is_empty()));
     let chat = *k.chats.keys().next().unwrap();

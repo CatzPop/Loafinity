@@ -493,10 +493,10 @@ fn wants(ui: &Ui, c: &ChatLine) -> Wants {
     let (title, details) = (ask.title.trim(), ask.details.trim_end());
     let bare = details.trim().is_empty();
     // Nothing says what is done with it: a file alone doesn't tell that it will be deleted.
-    let nameless = title.is_empty() || title == details.trim();
+    let nameless = title.is_empty() || title.trim_matches('`') == details.trim();
     // An agent may write any title, so one is left out only when it surely says no more than the command below it.
     let command = !bare && (title == "Run a command" || ticked(title) == Some(details.trim()));
-    if !bare && nameless || title.len() + details.len() > LONG { return one(if title.is_empty() { details.trim_start() } else { title }, "Open"); }
+    if !bare && nameless || title.len() + details.len() > LONG { return one(&(if title.is_empty() { details } else { title }).chars().take(LONG).collect::<String>(), "Open"); }
     let all = format!("{}\n{details}", if command { "" } else { title });
     let whole = all.trim_matches('\n');
     // Hidden signs and what an agent gives as JSON are read in the chat.
@@ -511,7 +511,7 @@ fn wants(ui: &Ui, c: &ChatLine) -> Wants {
 
 /// The command in a title such as "Run `npm test`", when there is nothing else in it.
 fn ticked(title: &str) -> Option<&str> {
-    ["Run ", "Execute "].into_iter().find_map(|w| title.strip_prefix(w)).unwrap_or(title).strip_prefix('`')?.strip_suffix('`').filter(|c| !c.contains('`'))
+    ["Run ", "Execute "].into_iter().find_map(|w| title.strip_prefix(w))?.strip_prefix('`')?.strip_suffix('`').filter(|c| !c.contains('`'))
 }
 
 const UNCLEAR: &str = "A message may not have arrived";
@@ -701,9 +701,9 @@ mod tests {
         assert_eq!((find(&h, "Allow").is_some(), wants_high(&h)), (true, 2 * 21), "with its title");
         // An agent writes any title, so it is left out only when it says no more than the command.
         let says = |title: &str, details: &str| { let h = window(with(|n, c| match n { 0 => { asks(c, "a", details); c.asks[0].title = title.into(); } 1 => c.state = ChatState::Done, _ => {} }), true); find(&h, "Allow").map(|_| at(&h, details).height().round() as i32 / 21) };
-        assert_eq!([says("Run a command", "npm test"), says("Run `npm test`", "npm test"), says("`npm test`", "npm test")], [Some(1); 3]);
+        assert_eq!([says("Run a command", "npm test"), says("Run `npm test`", "npm test"), says("Execute `npm test`", "npm test")], [Some(1); 3]);
         assert_eq!([says("Run it on the server", "npm test"), says("delete", "shop/delete-me.txt"), says("Delete `a.txt`", "a.txt")], [Some(2); 3]);
-        assert_eq!([says("", "src/main.rs"), says("src/main.rs", "src/main.rs")], [None; 2], "nobody says what is done with it");
+        assert_eq!([says("", "src/main.rs"), says("src/main.rs", "src/main.rs"), says("`src/main.rs`", "src/main.rs")], [None; 3], "nobody says what is done with it");
         // An agent that has no plain "yes" is answered in the chat.
         let h = window(with(|n, c| if n == 0 && let AskWhat::Approval { options, .. } = &mut c.asks[0].what { options.remove(0); }), true);
         assert!(find(&h, "Allow").is_none());
