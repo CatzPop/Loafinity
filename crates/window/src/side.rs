@@ -597,7 +597,7 @@ fn right(c: &ChatLine, now: Millis, tokens: bool, zone: &TimeZone) -> (String, b
 
 const MINUTE: Millis = 60_000;
 
-fn when(now: Millis, then: Millis, zone: &TimeZone) -> String {
+pub(crate) fn when(now: Millis, then: Millis, zone: &TimeZone) -> String {
     let minutes = now.saturating_sub(then) / MINUTE;
     let day = |t: Millis| i64::try_from(t).ok().and_then(|t| Timestamp::from_millisecond(t).ok()).map(|t| t.to_zoned_datetime(zone.clone()).date());
     let (Some(today), Some(that)) = (day(now), day(then)) else { return String::new() };

@@ -116,6 +116,9 @@ impl App {
         if let Some(go) = go { self.go(go, known); }
     }
 
+    /// For a picture: the page for searching as it is after this search.
+    pub(crate) fn searched(&mut self, with: search::State) { self.screens.search = with; }
+
     pub(crate) fn split(&mut self, known: &Known) {
         let panes = &mut self.open.panes;
         if panes.widths(self.wide).get(panes.on).is_some_and(|w| *w < 2.0 * NARROW) { return; }

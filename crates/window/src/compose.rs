@@ -477,7 +477,7 @@ fn files(all: &[PathBuf], images: bool) -> Vec<Result<Found, String>> {
 }
 
 /// `None`: a folder, or no picture an agent can be given. What kind it is follows from its first bytes, not its name.
-fn picture(path: &Path) -> Result<Option<ImageData>, String> {
+pub(crate) fn picture(path: &Path) -> Result<Option<ImageData>, String> {
     let no = |e: std::io::Error| format!("can't be read ({e})");
     // Before it is opened: opening a pipe would wait for ever.
     if !std::fs::metadata(path).map_err(no)?.is_file() { return Ok(None); }

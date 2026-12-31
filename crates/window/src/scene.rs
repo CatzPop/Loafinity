@@ -1,6 +1,6 @@
 //! Made-up chats, those of `docs/look/mockup.html`, for pictures and tests without an engine. A scene for each of its twelve situations, in the same order.
 
-use crate::{App, Engine, Go, Page, Tab};
+use crate::{App, Engine, Go, Page, Tab, search};
 use loaf_core::{Millis, command::*, event::*, ids::*, plugin::{Abilities, Model}, status::ChatState};
 use loaf_view::Known;
 use serde_json::{Value, json};
@@ -27,12 +27,22 @@ pub fn open(name: &str) -> Option<(App, Known)> {
         4 => go(Go::Chat(chat(8))),
         5 | 6 => { go(Go::Chat(chat(0))); go(Go::Tab(chat(0), if n == 5 { Tab::Code } else { Tab::Console })); }
         8 => go(Go::Page(Page::NewChat)),
-        9 => go(Go::Page(Page::Search)),
+        9 => { go(Go::Page(Page::Search)); app.searched(search::State::of("phone", said(&known, "phone"))); }
         10 => go(Go::Page(Page::Settings)),
         _ => {}
     }
     if n == 7 { app.split(&known); }
     Some((app, known))
+}
+
+/// Where this was said, the newest first, as the engine finds it.
+fn said(known: &Known, word: &str) -> Vec<Hit> {
+    let mut all: Vec<_> = known.open.iter().flat_map(|(chat, o)| o.events.iter().map(move |e| (*chat, e))).filter_map(|(chat, e)| match &e.body {
+        EventBody::Text { text, .. } | EventBody::MessageAdded { text, .. } if text.contains(word) => Some(Hit { chat, seq: e.seq, at: e.at, text: text.clone() }),
+        _ => None,
+    }).collect();
+    all.sort_by_key(|h| std::cmp::Reverse(h.at));
+    all
 }
 
 const fn id(kind: u128, n: usize) -> uuid::Uuid { uuid::Uuid::from_u128((kind << 64) + n as u128 + 1) }

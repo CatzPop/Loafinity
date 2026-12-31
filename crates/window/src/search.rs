@@ -1,8 +1,9 @@
 //! Search in the names of chats and in everything said. The names are known here; what was said is asked of the engine, a moment after the last letter.
 
-use crate::{here::*, new_chat::how};
+use crate::{here::*, new_chat::how, side::when};
 use egui::{Align, FontSelection, Id, Key, Modifiers, RichText, ScrollArea, Sense, Ui, WidgetInfo, WidgetType, pos2, text::{LayoutJob, TextWrapping}, vec2};
-use loaf_core::{Millis, command::{ChatLine, Command, Hit, Reply}, ids::*};
+use jiff::tz::TimeZone;
+use loaf_core::{command::{ChatLine, Command, Hit, Reply}, ids::*};
 use loaf_look::*;
 use loaf_view::How;
 use std::{cmp::Reverse, collections::{BTreeMap, HashSet}, ops::Range, sync::Arc, time::Duration};
@@ -29,37 +30,46 @@ pub struct State {
     whole: HashSet<ChatId>,
     /// The line that Enter opens.
     at: usize,
+    /// Enter was pressed before the engine's answer was here.
+    enter: bool,
 }
 
 /// A chat, or one more find in the chat above it.
 struct Line<'a> { chat: &'a Arc<ChatLine>, hit: Option<&'a Hit>, first: bool, /** Finds in this chat that aren't shown. */ more: usize }
 
 impl State {
+    /// As if this was looked for and found, for a picture.
+    pub(crate) fn of(typed: &str, hits: Vec<Hit>) -> Self { Self { typed: typed.into(), found: Some((typed.into(), hits)), ..Self::default() } }
+
     pub fn show(&mut self, ui: &mut Ui, here: &mut Here) {
         let time = ui.input(|i| i.time);
         let step = ui.input_mut(|i| i32::from(i.consume_key(Modifiers::NONE, Key::ArrowDown)) - i32::from(i.consume_key(Modifiers::NONE, Key::ArrowUp)));
         let id = Id::new("search");
         ui.add_space(EDGES);
-        let enter = column(ui, |ui| {
+        column(ui, |ui| {
             let r = Input { id, hint: "Search names and everything said", lines: 0, enter_ends: true }.show(ui, &mut self.typed);
-            if r.text.changed() { (self.since, self.at) = (time, 0); self.whole.clear(); }
+            if r.text.changed() { (self.since, self.at, self.enter) = (time, 0, false); self.whole.clear(); }
             if here.just_opened {
                 r.text.request_focus();
+                self.enter = false;
                 // What was looked for the last time is still there, and the first letter writes over it.
                 let mut edit = egui::text_edit::TextEditState::load(ui.ctx(), id).unwrap_or_default();
                 edit.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(self.typed.chars().count()))));
                 edit.store(ui.ctx(), id);
             }
-            r.enter
+            // One line lets go of the keyboard at Enter; it stays here as long as nothing opens.
+            if r.enter { self.enter = true; r.text.request_focus(); }
         });
         ui.add_space(12.0);
         self.ask(ui, here, time);
 
         let (words, now) = (words(&self.typed), self.found.as_ref().is_some_and(|f| f.0 == self.typed.trim()));
-        let known = here.known;
+        let (known, zone) = (here.known, TimeZone::system());
         let lines = if words.is_empty() { vec![] } else { lines(&known.chats, self.found.as_ref().map_or(&[], |f| &f.1), &words, &self.whole) };
         self.at = self.at.saturating_add_signed(step as isize).min(lines.len().saturating_sub(1));
-        let mut go = lines.get(self.at).filter(|_| enter && now).map(|l| (l.chat.id, l.hit));
+        // Without an answer to come, what was found by its name is all there is.
+        let mut go = None;
+        if self.enter && (now || self.trouble.is_some() || words.is_empty()) { self.enter = false; go = lines.get(self.at).map(|l| (l.chat.id, l.hit)); }
         let mut whole = None;
         ScrollArea::vertical().auto_shrink(false).show(ui, |ui| column(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
@@ -68,7 +78,7 @@ impl State {
             else if lines.is_empty() && now { ui.label(side(format!("No chat has “{}” in it.", self.typed.trim()))); }
             else if lines.is_empty() && self.trouble.is_none() && time - self.since > 1.0 { ui.label(side("Searching")); }
             for (n, l) in lines.iter().enumerate() {
-                let r = line(ui, here, l, &words, n == self.at);
+                let r = line(ui, here, l, &words, n == self.at, &zone);
                 if step != 0 && n == self.at { r.scroll_to_me(None); }
                 if r.clicked() { go = Some((l.chat.id, l.hit)); }
                 if l.more > 0 { ui.push_id(("more", l.chat.id), |ui| ui.horizontal(|ui| {
@@ -96,7 +106,7 @@ impl State {
         }
         if self.asked.as_ref().is_none_or(|a| a.1 != query) {
             let left = PAUSE - (time - self.since);
-            if left > 0.0 { return ui.ctx().request_repaint_after(Duration::from_secs_f64(left)); }
+            if left > 0.0 && !self.enter { return ui.ctx().request_repaint_after(Duration::from_secs_f64(left)); }
             if let Some((id, _)) = self.asked.take() { here.forget(id); }
             self.trouble = None;
             self.asked = Some((here.ask(Command::Search { text: query.into(), chat: None, limit: FINDS }), query.into()));
@@ -113,13 +123,28 @@ impl State {
     }
 }
 
-/// The words as they are looked for: small letters, and without the signs around them.
-fn words(typed: &str) -> Vec<Vec<char>> { typed.split_whitespace().map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()).chars().map(small).collect()).filter(|w: &Vec<char>| !w.is_empty()).collect() }
-fn small(c: char) -> char { c.to_lowercase().next().unwrap_or(c) }
+/// The words as they are looked for: small letters without accents, and without the signs around them.
+fn words(typed: &str) -> Vec<Vec<char>> { typed.split_whitespace().map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()).chars().filter(|c| !accent(*c)).map(small).collect()).filter(|w: &Vec<char>| !w.is_empty()).collect() }
+/// A sign of its own that belongs to the letter before it.
+fn accent(c: char) -> bool { ('\u{300}'..='\u{36f}').contains(&c) }
+/// A small letter, without its accent: the engine's index doesn't count them either. Only the usual ones; any other letter is found as it is written.
+fn small(c: char) -> char {
+    const ALL: [&str; 26] = [
+        "aàáâãäåāăąǎ", "cçćĉċč", "dď", "eèéêëēĕėęě", "gĝğġģ", "hĥ", "iìíîïĩīĭįǐ", "jĵ", "kķ", "lĺļľ", "nñńņň", "oòóôõöōŏőơǒ", "rŕŗř", "sśŝşšș", "tţťț", "uùúûüũūŭůűųưǔ", "wŵ", "yýÿŷ", "zźżž",
+        "αά", "εέ", "ηή", "ιίϊΐ", "οό", "υύϋΰ", "ωώ",
+    ];
+    let c = c.to_lowercase().next().unwrap_or(c);
+    match c {
+        _ if c.is_ascii() => c,
+        'ё' => 'е', 'й' => 'и', 'ї' => 'і',
+        'ạ'..='ặ' => 'a', 'ẹ'..='ệ' => 'e', 'ỉ'..='ị' => 'i', 'ọ'..='ợ' => 'o', 'ụ'..='ự' => 'u', 'ỳ'..='ỹ' => 'y',
+        _ => ALL.iter().find(|a| a.contains(c)).and_then(|a| a.chars().next()).unwrap_or(c),
+    }
+}
 
 /// Where in `text` one of the words stands. `inside`: also in the middle of another word; the engine finds only how one begins.
 fn places(text: &str, words: &[Vec<char>], inside: bool) -> Vec<Range<usize>> {
-    let chars: Vec<_> = text.char_indices().map(|(n, c)| (n, small(c))).collect();
+    let chars: Vec<_> = text.char_indices().filter(|(_, c)| !accent(*c)).map(|(n, c)| (n, small(c))).collect();
     let (mut all, mut i) = (vec![], 0);
     while i < chars.len() {
         let begins = inside || i == 0 || !chars[i - 1].1.is_alphanumeric();
@@ -165,11 +190,11 @@ fn marked(ui: &Ui, words: &str, at: &[Range<usize>], width: f32, rows: usize) ->
     ui.painter().layout_job(job)
 }
 
-fn line(ui: &mut Ui, here: &Here, l: &Line, words: &[Vec<char>], on: bool) -> egui::Response {
+fn line(ui: &mut Ui, here: &Here, l: &Line, words: &[Vec<char>], on: bool, zone: &TimeZone) -> egui::Response {
     let width = ui.available_width() - 2.0 * AROUND.x;
     let said = l.hit.map(|h| marked(ui, &h.text, &places(&h.text, words, false), width, 3));
     let head = l.first.then(|| {
-        let when = marked_side(ui, &ago(here.now, l.hit.map_or(l.chat.changed, |h| h.at)), width);
+        let when = marked_side(ui, &when(here.now, l.hit.map_or(l.chat.changed, |h| h.at), zone), width);
         let project = marked_side(ui, here.project(l.chat), width / 3.0);
         let name = marked(ui, &l.chat.title, &places(&l.chat.title, words, true), width - when.size().x - project.size().x - 2.0 * GAP, 1);
         (name, project, when)
@@ -195,17 +220,6 @@ fn marked_side(ui: &Ui, words: &str, width: f32) -> Arc<egui::Galley> {
     egui::WidgetText::from(side(words).color(SIDE)).into_galley(ui, Some(egui::TextWrapMode::Truncate), width.max(0.0), egui::TextStyle::Body)
 }
 
-/// How long ago, in a word or two.
-fn ago(now: Millis, at: Millis) -> String {
-    match now.saturating_sub(at) / 60_000 {
-        0 => "now".into(),
-        m @ 1..60 => format!("{m} min"),
-        m @ 60..1440 => format!("{} h", m / 60),
-        m if m < 2880 => "yesterday".into(),
-        m => format!("{} days", m / 1440),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -223,7 +237,9 @@ mod tests {
         assert_eq!(at("The PHONE and my iphone", "\"phone\"", true), ["PHONE", "phone"]);
         assert_eq!(at("Größe İstanbul 漢字", "grö 漢", false), ["Grö", "漢"]);
         assert!(words(" ... \" ").is_empty());
-        assert_eq!([30_000, 5 * 60_000, 7_200_000, 90_000_000, 260_000_000].map(|m| ago(NOW, NOW - m)), ["now", "5 min", "2 h", "yesterday", "3 days"]);
+        // As the engine finds what was said: accents don't matter, also those that are a sign of their own.
+        assert_eq!(at("Café, cafe\u{301} and Việt Ångström", "cafe viet ang", false), ["Café", "cafe\u{301}", "Việt", "Ång"]);
+        assert_eq!(at("cafe", "CAFÉ", true), ["cafe"]);
     }
 
     #[test]
@@ -241,6 +257,26 @@ mod tests {
         assert_eq!(h.state().gone, [Go::Place(chat(0), 7)]);
         h.get_by_label_contains("number is wrong").click(); h.run_steps(3);
         assert_eq!(h.state().gone.last(), Some(&Go::Place(chat(0), 2)));
+    }
+
+    #[test]
+    fn enter_opens_the_line_also_when_it_comes_before_the_answer() {
+        let mut h = world(State::default(), false, State::show);
+        h.event(egui::Event::Text("double".into()));
+        press(&mut h, Key::Enter);
+        assert!(h.state().gone.is_empty());
+        found(&mut h, How::Done(Reply::Found { hits: vec![hit(6, 4, "212 doubles")] }));
+        assert_eq!(h.state().gone, [Go::Place(chat(6), 4)]);
+        // Nothing to open: the keyboard stays, and what is typed next counts.
+        h.event(egui::Event::Text("zz".into())); h.run_steps(5);
+        found(&mut h, How::Done(Reply::Found { hits: vec![] }));
+        press(&mut h, Key::Enter);
+        for _ in 0..2 { press(&mut h, Key::Backspace); }
+        h.run_steps(5);
+        // Without the engine's answer a name can still be opened.
+        found(&mut h, How::NoAnswer);
+        press(&mut h, Key::Enter);
+        assert_eq!(h.state().gone.last(), Some(&Go::Chat(chat(6))));
     }
 
     #[test]
