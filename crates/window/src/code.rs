@@ -66,7 +66,7 @@ struct File {
 struct Command { start: usize, how: How }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum How { Runs, Ended(usize), /** The agent ended before it, or the end was lost. */ Unknown }
+enum How { Runs, /** For the user's yes. */ Waits, Ended(usize), /** The agent ended before it, or the end was lost. */ Unknown }
 
 impl Chat {
     fn read(&mut self, open: &Arc<OpenChat>) {
@@ -85,22 +85,29 @@ impl Story {
     fn of(events: &[Arc<Event>], counts: &mut HashMap<(u64, usize), (usize, usize)>) -> Self {
         let (mut files, mut commands): (Vec<File>, Vec<Command>) = (vec![], vec![]);
         let (mut places, mut running) = (HashMap::<String, usize>::new(), HashMap::<&ToolId, usize>::new());
+        let (mut asks, mut edits) = (HashMap::<&AskId, &ToolId>::new(), HashMap::<&ToolId, &str>::new());
         for (n, e) in events.iter().enumerate() {
             match &e.body {
                 EventBody::ToolStarted { tool, what: ToolKind::Command, .. } => { running.insert(tool, commands.len()); commands.push(Command { start: n, how: How::Runs }); }
+                EventBody::ToolStarted { tool, what: ToolKind::Edit, input, .. } => if let Some(path) = ["file_path", "notebook_path", "path"].iter().find_map(|k| input[*k].as_str()) { edits.insert(tool, path); },
+                EventBody::Asked { ask: Ask { id, tool: Some(tool), .. } } => { asks.insert(id, tool); }
+                EventBody::AskAnswered { ask, .. } | EventBody::AskGone { ask } => { asks.remove(ask); }
                 EventBody::ToolEnded { tool, ok, files: changed, .. } => {
                     if let Some(c) = running.remove(tool) { commands[c].how = How::Ended(n); }
                     // One that failed, or got a "no", tells what it would have changed.
-                    for (part, f) in changed.iter().enumerate().filter(|_| *ok) {
-                        let key = f.path.replace('\\', "/");
-                        let place = *places.entry(key.clone()).or_insert_with(|| { files.push(File { key, path: f.path.clone(), name: String::new(), changes: vec![], lines: String::new() }); files.len() - 1 });
+                    // One that went well and names no file did change the one it was given.
+                    let given = edits.remove(tool).filter(|_| changed.is_empty());
+                    for (part, path) in changed.iter().map(|f| &*f.path).chain(given).enumerate().filter(|_| *ok) {
+                        let key = path.replace('\\', "/");
+                        let place = *places.entry(key.clone()).or_insert_with(|| { files.push(File { key, path: path.to_owned(), name: String::new(), changes: vec![], lines: String::new() }); files.len() - 1 });
                         files[place].changes.push((n, part));
                     }
                 }
-                EventBody::RunEnded { .. } => for (_, c) in running.drain() { commands[c].how = How::Unknown; },
+                EventBody::RunEnded { .. } => { for (_, c) in running.drain() { commands[c].how = How::Unknown; } asks.clear(); }
                 _ => {}
             }
         }
+        for tool in asks.values() { if let Some(c) = running.get(tool) { commands[*c].how = How::Waits; } }
         for f in &mut files {
             let (mut added, mut removed) = (0, 0);
             for &(n, part) in &f.changes {
@@ -243,8 +250,10 @@ impl Chat {
             return;
         };
         // It stays the same one when files from before it come in above it.
-        let on = self.picked.as_ref().and_then(|p| files.iter().position(|f| f.key == *p)).unwrap_or(0);
-        if on == 0 { self.picked = Some(first.key.clone()); }
+        let picked = self.picked.as_ref().and_then(|p| files.iter().position(|f| f.key == *p));
+        // While older events are missing, the one the user picked may be among them.
+        if picked.is_none() && (self.picked.is_none() || !open.more) { self.picked = Some(first.key.clone()); }
+        let on = picked.unwrap_or(0);
         let all = ui.available_rect_before_wrap();
         let (left, right) = all.split_left_right_at_x(all.left() + if all.width() < 600.0 { 150.0 } else { 220.0 });
         ui.painter().vline(left.right() - 0.5, left.y_range(), egui::Stroke::new(1.0_f32, LINE));
@@ -269,8 +278,8 @@ impl Chat {
 
 // Console
 
-/// How high a line is.
-const HIGH: f32 = SMALL * LINES;
+/// How high a line is: whole pixels, as egui sets the lines of a text that way.
+fn row(ui: &Ui) -> f32 { let pixels = ui.ctx().pixels_per_point(); (SMALL * LINES * pixels).round() / pixels }
 const TOP: f32 = 20.0;
 /// Between a command and what it said, and below that.
 const UNDER: f32 = 2.0;
@@ -285,8 +294,8 @@ struct Console {
     /// Where each command begins, and at last where the next one would.
     tops: Vec<f32>,
     order: Vec<u64>,
-    /// How wide a line may be, and how high the window on it was.
-    size: (f32, f32),
+    /// How wide a line may be, how high the window on it was, and how high a row is.
+    size: (f32, f32, f32),
     /// Something may have changed since `tops` was made.
     stale: bool,
     /// What stood at the top of the screen: the command, and how far below its beginning. `None`: the end is shown, and stays shown.
@@ -294,22 +303,40 @@ struct Console {
 }
 
 /// A command with what it said, cut into lines.
-struct Block { how: How, width: f32, command: Lines, said: Lines, last: Option<(&'static str, Color32)> }
+struct Block { how: How, command: Lines, said: Lines, last: Option<(&'static str, Color32)> }
 
 impl Block {
-    fn rows(&self) -> usize { self.said.rows.len() + usize::from(self.last.is_some()) }
-    fn height(&self) -> f32 { (self.command.rows.len() + self.rows()) as f32 * HIGH + UNDER + AFTER }
+    fn rows(&self) -> usize { self.said.rows + usize::from(self.last.is_some()) }
+    fn height(&self, row: f32) -> f32 { (self.command.rows + self.rows()) as f32 * row + UNDER + AFTER }
 }
 
-/// Text as a terminal would show it, and the place of each of its lines.
+/// Text as a terminal would show it. A line of it that is too wide goes on below, and is still one line for who copies it.
 #[derive(Default)]
-struct Lines { text: String, rows: Vec<Range<usize>> }
+struct Lines { text: String, /** On which row each line begins, and its place in the text. */ all: Vec<(usize, Range<usize>)>, rows: usize, fit: Fit }
+
+/// What a row has room for.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Fit { /** Letters of plain text, as nearly all is. */ letters: usize, /** How wide one is. */ one: f32 }
+impl Fit {
+    fn new(ui: &Ui, width: f32) -> Self {
+        // As it comes out, which differs a little from what the font says.
+        let one = (ui.painter().layout_no_wrap("0".repeat(100), egui::FontId::monospace(SMALL), TEXT).size().x / 100.0).max(1.0);
+        Self { letters: ((width / one) as usize).max(10), one }
+    }
+    /// Half a letter more than fits, so that no rounding makes another row of it.
+    fn width(self) -> f32 { (self.letters as f32 + 0.5) * self.one }
+}
 
 impl Lines {
-    fn new(raw: &str, width: f32, one: f32, wide: impl FnMut(char) -> f32) -> Self {
-        let text = clean(raw).trim_start_matches('\n').trim_end().to_owned();
-        let rows = if text.is_empty() { vec![] } else { wrap(&text, width, one, wide) };
-        Self { text, rows }
+    fn new(raw: &str) -> Self { Self { text: clean(raw).trim_start_matches('\n').trim_end().to_owned(), ..Self::default() } }
+    fn fit(mut self, fit: Fit, wide: impl FnMut(char) -> f32) -> Self {
+        if self.fit != fit { (self.all, self.rows) = if self.text.is_empty() { (vec![], 0) } else { wrap(&self.text, fit, wide) }; self.fit = fit; }
+        self
+    }
+    /// Those that have a row among these.
+    fn on(&self, rows: Range<usize>) -> impl Iterator<Item = (usize, &str)> {
+        let first = self.all.partition_point(|l| l.0 <= rows.start).saturating_sub(1);
+        self.all[first..].iter().take_while(move |l| !rows.is_empty() && l.0 < rows.end).map(|l| (l.0, &self.text[l.1.clone()]))
     }
 }
 
@@ -321,7 +348,8 @@ impl Console {
             column(ui, |ui| ui.label(side(if open.more { "No commands in the newest part. Older parts aren't here yet." } else { "This chat hasn't run any commands" })));
             return true;
         }
-        let size = (ui.available_width() - 2.0 * EDGES, ui.available_height());
+        let size = (ui.available_width() - 2.0 * EDGES, ui.available_height(), row(ui));
+        let row = size.2;
         let changed = std::mem::take(&mut self.stale) || self.size != size;
         if changed { self.size = size; self.lay(ui, open, commands); }
         let mut area = ScrollArea::vertical().id_salt("console").auto_shrink(false);
@@ -332,19 +360,23 @@ impl Console {
         }
         let out = area.show_viewport(ui, |ui, view| {
             let (all, _) = ui.allocate_exact_size(vec2(ui.available_width(), self.high()), Sense::hover());
-            if open.more { at(ui, Id::new((chat, "older")), Rect::from_min_size(all.min + vec2(EDGES, TOP), vec2(size.0, HIGH)), |ui| ui.label(small("Older commands aren't here yet").color(SIDE))); }
+            if open.more { at(ui, Id::new((chat, "older")), Rect::from_min_size(all.min + vec2(EDGES, TOP), vec2(size.0, row)), |ui| ui.label(small("Older commands aren't here yet").color(SIDE))); }
             let first = self.tops.partition_point(|t| *t <= view.min.y).saturating_sub(1);
             for (seq, top) in self.order.iter().zip(&self.tops).skip(first).take_while(|(_, t)| **t < view.max.y) {
                 let b = &self.blocks[seq];
-                let mut lines = |from: f32, what: &str, lines: &Lines, colour| for n in seen(view.y_range(), from, HIGH, lines.rows.len()) {
-                    let place = Rect::from_min_size(all.min + vec2(EDGES, from + n as f32 * HIGH), vec2(size.0, HIGH));
-                    at(ui, Id::new((chat, seq, what, n)), place, |ui| ui.add(Label::new(mono_small(&lines.text[lines.rows[n].clone()]).color(colour)).extend()));
+                let mut lines = |from: f32, what: &str, lines: &Lines, colour| for (n, line) in lines.on(seen(view.y_range(), from, row, lines.rows)) {
+                    let mut job = egui::text::LayoutJob::default();
+                    mono_small(line).color(colour).append_to(&mut job, ui.style(), egui::FontSelection::Default, egui::Align::Min);
+                    (job.wrap.max_width, job.wrap.break_anywhere) = (lines.fit.width(), true);
+                    let words = ui.painter().layout_job(job);
+                    let place = Rect::from_min_size(all.min + vec2(EDGES, from + n as f32 * row), words.size());
+                    at(ui, Id::new((chat, seq, what, n)), place, |ui| ui.add(Label::new(words).extend()));
                 };
                 lines(*top, "command", &b.command, TEXT);
-                let under = top + b.command.rows.len() as f32 * HIGH + UNDER;
+                let under = top + b.command.rows as f32 * row + UNDER;
                 lines(under, "said", &b.said, SIDE);
                 if let Some((words, colour)) = b.last {
-                    let place = Rect::from_min_size(all.min + vec2(EDGES, under + b.said.rows.len() as f32 * HIGH), vec2(size.0, HIGH));
+                    let place = Rect::from_min_size(all.min + vec2(EDGES, under + b.said.rows as f32 * row), vec2(size.0, row));
                     at(ui, Id::new((chat, seq, "last")), place, |ui| ui.label(small(words).color(colour)));
                 }
             }
@@ -358,13 +390,12 @@ impl Console {
 
     fn high(&self) -> f32 { self.tops.last().copied().unwrap_or_default() }
 
-    /// Finds the place of every command. What was cut into lines before and is still the same isn't cut again.
+    /// Finds the place of every command. What was cleaned and cut into lines before isn't done again while it is the same.
     fn lay(&mut self, ui: &Ui, open: &OpenChat, commands: &[Command]) {
-        let width = self.size.0.max(80.0);
-        // One size for the letters of plain text, as nearly all is; the others are asked for one by one.
-        let one = letter(ui);
-        let wide = |c: char| if c.is_ascii() { one } else { ui.fonts_mut(|f| f.glyph_width(&egui::FontId::monospace(SMALL), c)) };
-        let mut top = TOP + if open.more { HIGH + AFTER } else { 0.0 };
+        let (fit, row) = (Fit::new(ui, self.size.0), self.size.2);
+        let off = fit.one / letter(ui);
+        let wide = |c: char| if c.is_ascii() { fit.one } else { ui.fonts_mut(|f| f.glyph_width(&egui::FontId::monospace(SMALL), c)) * off };
+        let mut top = TOP + if open.more { row + AFTER } else { 0.0 };
         self.order.clear();
         self.tops.clear();
         for c in commands {
@@ -374,26 +405,27 @@ impl Console {
             let how = if let How::Ended(n) = c.how { How::Ended(open.events[n].seq as usize) } else { c.how };
             let had = self.blocks.remove(&e.seq);
             let block = match had {
-                Some(b) if b.how == how && b.width == width && how != How::Runs => b,
+                Some(b) if b.how == how && matches!(how, How::Ended(_) | How::Unknown) => Block { command: b.command.fit(fit, wide), said: b.said.fit(fit, wide), ..b },
                 had => {
-                    let command = had.filter(|b| b.width == width).map_or_else(|| Lines::new(&command(input, title), width, one, wide), |b| b.command);
+                    let command = had.map_or_else(|| Lines::new(&command(input, title)), |b| b.command).fit(fit, wide);
                     let (said, ok) = match c.how {
                         How::Ended(n) => match &open.events[n].body { EventBody::ToolEnded { output, ok, .. } => (&**output, *ok), _ => ("", true) },
                         _ => (open.writing.iter().find_map(|w| match &w.live { Live::Tool { tool: t, piece } if t == tool => Some(&**piece), _ => None }).unwrap_or(""), true),
                     };
-                    let said = Lines::new(said, width, one, wide);
+                    let said = Lines::new(said).fit(fit, wide);
                     let last = match how {
                         How::Runs => Some(("Still running", Mark::Working.text_colour())),
+                        How::Waits => Some(("Waits for your answer", Mark::YourTurn.text_colour())),
                         How::Unknown => Some(("Cut off: how it ended isn't known", SIDE)),
                         How::Ended(_) if !ok => Some(("Didn't succeed", Mark::Stopped.text_colour())),
-                        How::Ended(_) => said.rows.is_empty().then_some(("It said nothing", SIDE)),
+                        How::Ended(_) => (said.rows == 0).then_some(("It said nothing", SIDE)),
                     };
-                    Block { how, width, command, said, last }
+                    Block { how, command, said, last }
                 }
             };
             self.tops.push(top);
             self.order.push(e.seq);
-            top += block.height();
+            top += block.height(row);
             self.blocks.insert(e.seq, block);
         }
         self.tops.push(top);
@@ -402,10 +434,17 @@ impl Console {
     }
 }
 
-/// What was run. An agent that doesn't tell it in the usual place has said something in the title.
+/// What was run, with all that comes with it, such as another folder. An agent that doesn't tell it in the usual place has said something in the title.
 fn command(input: &serde_json::Value, title: &str) -> String {
-    let c = &input["command"];
-    c.as_str().map(Into::into).or_else(|| Some(c.as_array()?.iter().map(|p| p.as_str().map_or_else(|| p.to_string(), Into::into)).collect::<Vec<_>>().join(" "))).filter(|c| !c.trim().is_empty()).unwrap_or_else(|| title.into())
+    let word = |v: &serde_json::Value| v.as_str().map_or_else(|| v.to_string(), Into::into);
+    let words = |v: &serde_json::Value| match v { serde_json::Value::Null => String::new(), serde_json::Value::Array(a) => a.iter().map(word).collect::<Vec<_>>().join(" "), v => word(v) };
+    let run = words(&input["command"]);
+    if run.trim().is_empty() { return title.into(); }
+    // These say nothing about what runs.
+    let idle = |k: &str, v: &serde_json::Value| matches!(k, "command" | "args" | "description" | "variant" | "timeout") || v.is_null() || *v == false;
+    let mut lines = vec![[run, words(&input["args"])].join(" ").trim_end().to_owned()];
+    lines.extend(input.as_object().into_iter().flatten().filter(|(k, v)| !idle(k, v)).map(|(k, v)| format!("{k}: {}", word(v))));
+    lines.join("\n")
 }
 
 /// What a terminal would show in the end: no colours, no line that was written over, spaces for tabs.
@@ -421,10 +460,15 @@ fn clean(raw: &str) -> Cow<'_, str> {
             '\r' => back = true,
             '\u{8}' => if out.len() > line { out.pop(); letters -= 1; },
             '\u{1b}' => match all.next() {
-                Some('[') => while all.next().is_some_and(|c| !('@'..='~').contains(&c)) {},
+                // Never past the end of the line: one that was cut off would take all that follows with it.
+                Some('[') => while all.next_if(|c| *c != '\n').is_some_and(|c| !('@'..='~').contains(&c)) {},
                 // A title or a link, until a bell or "ESC \".
-                Some(']') => if all.find(|c| matches!(c, '\u{7}' | '\u{1b}')) == Some('\u{1b}') { all.next_if_eq(&'\\'); },
-                Some('(' | ')') => { all.next(); }
+                Some(']') => while let Some(c) = all.next_if(|c| *c != '\n') {
+                    if c == '\u{1b}' { all.next_if_eq(&'\\'); }
+                    if matches!(c, '\u{7}' | '\u{1b}') { break; }
+                },
+                Some('(' | ')') => { all.next_if(|c| *c != '\n'); }
+                Some('\n') => { out.push('\n'); (line, letters, back) = (out.len(), 0, false); }
                 _ => {}
             },
             c if c.is_control() && c != '\t' => {}
@@ -439,28 +483,35 @@ fn clean(raw: &str) -> Cow<'_, str> {
     out.into()
 }
 
-/// The place of each line that fits in this width. It is cut after a space when there is one in the second half. `one`: how wide a
-/// plain letter is, as most lines are short and plain and need no closer look.
-fn wrap(text: &str, width: f32, one: f32, mut wide: impl FnMut(char) -> f32) -> Vec<Range<usize>> {
-    let (mut rows, mut at) = (vec![], 0);
+/// A line longer than this many letters is cut in pieces, as each one on the screen is laid out whole.
+const PIECE: usize = 4000;
+
+/// On which row each line begins, its place in the text, and how many rows there are. Broken after any letter, as a terminal does.
+fn wrap(text: &str, fit: Fit, mut wide: impl FnMut(char) -> f32) -> (Vec<(usize, Range<usize>)>, usize) {
+    let (mut all, mut row, mut at) = (vec![], 0, 0);
+    let piece = (PIECE / fit.letters).max(1);
     for line in text.split('\n') {
-        if line.len() as f32 * one <= width && line.is_ascii() { rows.push(at..at + line.len()); at += line.len() + 1; continue; }
-        // Where this row begins, how wide it is, and the last place to cut it with the width until there.
-        let (mut from, mut sum, mut cut) = (at, 0.0, None);
-        for (n, c) in line.char_indices() {
-            let (n, w) = (at + n, wide(c));
-            if sum + w > width && n > from {
-                let (to, until) = cut.take().filter(|(_, until)| *until > width / 2.0).unwrap_or((n, sum));
-                rows.push(from..to);
-                (from, sum) = (to, sum - until);
+        let end = at + line.len();
+        if line.is_ascii() {
+            while end - at > piece * fit.letters { all.push((row, at..at + piece * fit.letters)); row += piece; at += piece * fit.letters; }
+            all.push((row, at..end));
+            row += (end - at).div_ceil(fit.letters).max(1);
+        } else {
+            let (mut from, mut rows, mut sum) = (at, 1, 0.0);
+            for (n, c) in line.char_indices() {
+                let w = wide(c);
+                if sum + w > fit.width() && sum > 0.0 {
+                    if rows == piece { all.push((row, from..at + n)); row += rows; (from, rows) = (at + n, 0); }
+                    (rows, sum) = (rows + 1, 0.0);
+                }
+                sum += w;
             }
-            sum += w;
-            if c == ' ' { cut = Some((n + 1, sum)); }
+            all.push((row, from..end));
+            row += rows;
         }
-        rows.push(from..at + line.len());
-        at += line.len() + 1;
+        at = end + 1;
     }
-    rows
+    (all, row)
 }
 
 #[cfg(test)]
@@ -486,11 +537,12 @@ mod tests {
         let line = (**k.chats.get(&chat(0)).unwrap()).clone();
         Known::made_up(Picture { pos: 0, projects: k.projects.values().map(|p| (**p).clone()).collect(), areas: vec![], chats: vec![line], agents: vec![] }, [(chat(0), events(bodies), writing)])
     }
-    fn harness(known: Known, tab: Tab) -> Harness {
+    fn harness(known: Known, tab: Tab) -> Harness { sized(known, tab, vec2(1280.0, 800.0), 1.0) }
+    fn sized(known: Known, tab: Tab, size: egui::Vec2, scale: f32) -> Harness {
         let mut app = App::new(Engine::Played(RefCell::default()));
         app.go(Go::Chat(chat(0)), &known);
         app.go(Go::Tab(chat(0), tab), &known);
-        let mut h = Harness::builder().with_size(vec2(1280.0, 800.0)).with_step_dt(0.1).build_state(|ctx, w: &mut World| {
+        let mut h = Harness::builder().with_size(size).with_pixels_per_point(scale).with_step_dt(0.1).build_state(|ctx, w: &mut World| {
             if !std::mem::replace(&mut w.set_up, true) { loaf_look::apply(ctx); return loaf_look::set_less_movement(ctx, true); }
             w.app.frame(ctx, &w.known, scene::NOW);
         }, World { app, known, set_up: false });
@@ -512,19 +564,42 @@ mod tests {
         assert!(matches!(clean("a\nb …"), Cow::Borrowed(_)));
         for (raw, shown) in [
             ("\u{1b}[1;31mred\u{1b}[0m\r\nnext\r\r\n", "red\nnext\n"), ("10%\r50%\r100%\ndone\r", "100%\ndone"), ("a\tb\n12345678\tc", "a       b\n12345678        c"),
-            ("\u{1b}]8;;http://x\u{1b}\\link\u{1b}]0;title\u{7}!", "link!"), ("ab\u{8}c\n\u{8}d\u{7}", "ac\nd"), ("é\r\u{1b}[Kü\u{1b}", "ü"), ("\u{1b}(Bx\u{1b}[", "x"),
+            ("\u{1b}]8;;http://x\u{1b}\\link\u{1b}]0;title\u{7}!", "link!"), ("ab\u{8}c\n\u{8}d\u{7}", "ac\nd"), ("é\r\u{1b}[Kü\u{1b}", "ü"), ("\u{1b}(Bx\u{1b}[", "x"), ("\u{1b}]0;title\nfailed\u{1b}[\nx\u{1b}\ny", "\nfailed\nx\ny"),
         ] { assert_eq!(clean(raw), shown, "{raw:?}"); }
     }
 
     #[test]
-    fn long_lines_are_cut() {
-        let cut = |text: &str, width: f32| wrap(text, width, 1.0, |c| if c == '漢' { 2.0 } else { 1.0 }).into_iter().map(|r| text[r].to_owned()).collect::<Vec<_>>();
-        assert_eq!(cut("", 4.0), [""]);
-        assert_eq!(cut("abcd\n\nabcdefghi", 4.0), ["abcd", "", "abcd", "efgh", "i"]);
-        assert_eq!(cut("one two three", 8.0), ["one two ", "three"]);
-        assert_eq!(cut("a bcdefghij", 6.0), ["a bcde", "fghij"], "not after the first letter");
-        assert_eq!(cut("漢漢漢", 5.0), ["漢漢", "漢"]);
-        assert_eq!(cut("漢a", 1.0), ["漢", "a"], "never without end");
+    fn long_lines_go_on_below() {
+        let cut = |text: &str, letters| { let (all, rows) = wrap(text, Fit { letters, one: 1.0 }, |c| if c == '漢' { 2.0 } else { 1.0 }); (all.into_iter().map(|(row, r)| (row, text[r].to_owned())).collect::<Vec<_>>(), rows) };
+        let is = |all: &[(usize, &str)], rows| (all.iter().map(|(n, t)| (*n, (*t).to_owned())).collect::<Vec<_>>(), rows);
+        assert_eq!(cut("", 4), is(&[(0, "")], 1));
+        assert_eq!(cut("abcd\n\nabcdefghi\nx", 4), is(&[(0, "abcd"), (1, ""), (2, "abcdefghi"), (5, "x")], 6));
+        assert_eq!(cut("漢漢漢\nx", 5), is(&[(0, "漢漢漢"), (2, "x")], 3));
+        for text in ["x".repeat(3 * PIECE + 1), "é".repeat(3 * PIECE + 1)] {
+            let (all, rows) = cut(&text, 100);
+            assert_eq!((all.len(), all[1].0, rows), (4, 40, 121));
+            assert_eq!(all.into_iter().map(|a| a.1).collect::<String>(), text);
+        }
+    }
+
+    /// Else lines would lie over each other, or have holes between them.
+    #[test]
+    fn as_many_rows_are_kept_free_as_are_drawn() {
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            let long = format!("{}\nthe next\n{}\nthe last", "0123456789".repeat(77), "é–漢ab".repeat(150));
+            for wide in [900.0, 1111.0, 1280.0] {
+                let h = sized(known(ran("c", &long).into(), vec![]), Tab::Console, vec2(wide, 1500.0), scale);
+                let place = |w: &str| h.get_by_label_contains(w).rect();
+                let all = [place("run c"), place("0123"), place("the next"), place("é–"), place("the last")];
+                for (n, pair) in all.windows(2).enumerate() { let gap = pair[1].top() - pair[0].bottom() - if n == 0 { UNDER * scale } else { 0.0 }; assert!(gap.abs() < 1.0, "{gap} after {n}, {scale} {wide}: {all:?}"); }
+            }
+        }
+    }
+
+    #[test]
+    fn a_command_is_told_whole() {
+        assert_eq!(command(&json!({ "command": "git", "args": ["push", "--force"], "cwd": "other", "is_background": false, "timeout": 5, "description": "d" }), "t"), "git push --force\ncwd: other");
+        assert_eq!((command(&json!({ "command": ["a", "b"] }), "t"), command(&json!({ "command": " " }), "t"), command(&json!(null), "t")), ("a b".into(), "t".into(), "t".into()));
     }
 
     #[test]
@@ -540,9 +615,10 @@ mod tests {
         let all = events(vec![
             ended("a", true, "", &[("p/src/one/mod.rs", one), ("p/src/two/mod.rs", None)]), ended("b", false, "", &[("p/no.rs", one)]),
             ended("c", true, "", &[("p\\src\\one\\mod.rs", one), ("p/main.rs", Some("@@ -0,0 +1 @@\n+x\n"))]), ended("d", true, "", &[("mod.rs", None), ("", None)]),
+            began("e", ToolKind::Edit, json!({ "notebook_path": "p/n.ipynb" })), ended("e", true, "", &[]), began("f", ToolKind::Edit, json!({ "file_path": "p/refused.rs" })), ended("f", false, "", &[]),
         ]).into_iter().map(Arc::new).collect::<Vec<_>>();
         let s = Story::of(&all, &mut HashMap::new());
-        assert_eq!(s.files.iter().map(|f| (&*f.name, &*f.lines, f.changes.len())).collect::<Vec<_>>(), [("mod.rs (one)", "+4 −2", 2), ("mod.rs (two)", "", 1), ("main.rs", "+1", 1), ("mod.rs", "", 1), ("", "", 1)]);
+        assert_eq!(s.files.iter().map(|f| (&*f.name, &*f.lines, f.changes.len())).collect::<Vec<_>>(), [("mod.rs (one)", "+4 −2", 2), ("mod.rs (two)", "", 1), ("main.rs", "+1", 1), ("mod.rs", "", 1), ("", "", 1), ("n.ipynb", "", 1)]);
     }
 
     #[test]
@@ -561,6 +637,16 @@ mod tests {
         h.state_mut().known = known(all, vec![]);
         h.run_steps(3);
         assert!(there(&h, "older.rs, +1") && there(&h, "No line is different"));
+
+        // Read anew, and as yet without the one that was picked.
+        let whole = h.state().known.clone();
+        let open = Arc::make_mut(h.state_mut().known.open.get_mut(&chat(0)).unwrap());
+        (open.events, open.more) = (Arc::new(open.events[..2].to_vec()), true);
+        h.run_steps(2);
+        assert!(there(&h, "+older"));
+        h.state_mut().known = whole;
+        h.run_steps(2);
+        assert!(there(&h, "No line is different"), "it is open again");
     }
 
     #[test]
@@ -583,6 +669,17 @@ mod tests {
         let mut h = harness(known(all.clone(), vec![Live::Tool { tool: "now".into(), piece: "1 passed\n".into() }]), Tab::Console);
         for words in ["title lost", "Cut off: how it ended isn't known", "run quiet", "It said nothing", "git push", "refused", "Didn't succeed", "test", "1 passed", "Still running"] { h.get_by_label(words); }
         assert!(!there(&h, "not a command"));
+        // First the user has to allow it.
+        let ask = Ask { id: "q".into(), tool: Some("now".into()), title: String::new(), details: String::new(), what: AskWhat::Questions { questions: vec![] } };
+        let mut asked = all.clone();
+        asked.push(EventBody::Asked { ask });
+        h.state_mut().known = known(asked.clone(), vec![]);
+        h.run_steps(2);
+        assert!(there(&h, "Waits for your answer") && !there(&h, "Still running"));
+        asked.push(EventBody::AskAnswered { ask: "q".into(), answer: Answer::Skipped });
+        h.state_mut().known = known(asked, vec![]);
+        h.run_steps(2);
+        assert!(!there(&h, "Waits for your answer") && there(&h, "Still running"));
         // It says more, then ends.
         h.state_mut().known = known(all.clone(), vec![Live::Tool { tool: "now".into(), piece: "1 passed\n2 passed\n".into() }]);
         h.run_steps(2);
