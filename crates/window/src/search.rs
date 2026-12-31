@@ -65,7 +65,7 @@ impl State {
 
         let (words, now) = (words(&self.typed), self.found.as_ref().is_some_and(|f| f.0 == self.typed.trim()));
         let (known, zone) = (here.known, TimeZone::system());
-        let lines = if words.is_empty() { vec![] } else { lines(&known.chats, self.found.as_ref().map_or(&[], |f| &f.1), &words, &self.whole) };
+        let lines = if words.is_empty() { vec![] } else { lines(&known.chats, self.found.as_ref().filter(|_| now || self.trouble.is_none()).map_or(&[], |f| &f.1), &words, &self.whole) };
         self.at = self.at.saturating_add_signed(step as isize).min(lines.len().saturating_sub(1));
         // Without an answer to come, what was found by its name is all there is.
         let mut go = None;
@@ -273,7 +273,8 @@ mod tests {
         press(&mut h, Key::Enter);
         for _ in 0..2 { press(&mut h, Key::Backspace); }
         h.run_steps(5);
-        // Without the engine's answer a name can still be opened.
+        // Without the engine's answer a name can still be opened, and never what an earlier search found.
+        h.state_mut().state.found = Some(("old".into(), vec![hit(3, 9, "an old find")]));
         found(&mut h, How::NoAnswer);
         press(&mut h, Key::Enter);
         assert_eq!(h.state().gone.last(), Some(&Go::Chat(chat(6))));

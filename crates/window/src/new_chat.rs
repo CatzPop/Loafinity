@@ -12,7 +12,7 @@ use loaf_core::{command::*, event::{Attachment, Permissions}, ids::*, plugin::{A
 use loaf_look::*;
 use loaf_view::How;
 use serde::{Deserialize, Serialize};
-use std::{collections::{BTreeMap, BTreeSet}, path::PathBuf, pin::Pin, process, sync::{Arc, Mutex, PoisonError}};
+use std::{collections::{BTreeMap, BTreeSet}, path::PathBuf, pin::Pin, process, sync::{Arc, Mutex, PoisonError}, time::{Duration, Instant}};
 
 /// The setting that holds [`Wants`].
 const LAST: &str = "new_chat";
@@ -37,6 +37,8 @@ enum Step {
     #[default] Writing,
     /// Whether the user trusts the folder.
     Trust,
+    /// The user wants it to start, and pictures are still being read. The same `trust` as below.
+    Reading { trust: bool },
     /// `trust`: asked just before it, when the user said yes. `sent`: the files that went with it.
     Starting { start: CommandId, trust: Option<CommandId>, sent: Vec<PathBuf> },
 }
@@ -56,6 +58,8 @@ enum News { Folder(Option<PathBuf>), Files(Vec<PathBuf>), Pictures(Vec<(PathBuf,
 pub struct State {
     text: String,
     files: Vec<File>,
+    /// So many times files are being looked at.
+    reading: usize,
     project: Option<ProjectId>,
     wants: Wants,
     /// The settings are in `wants`.
@@ -121,13 +125,21 @@ impl State {
         }
         let news = std::mem::take(&mut *self.news.lock().unwrap_or_else(PoisonError::into_inner));
         for n in news { match n {
-            News::Folder(folder) => { self.picking = false; if let Some(folder) = folder { self.problem = None; self.adding = Some(here.ask(Command::AddProject { folder })); } }
+            News::Folder(folder) => { self.picking = false; if let Some(folder) = folder {
+                // A question about the folder before it is over.
+                if matches!(self.step, Step::Trust) { self.step = Step::Writing; }
+                self.problem = None;
+                self.adding = Some(here.ask(Command::AddProject { folder }));
+            } }
             News::Files(files) => { self.picking = false; self.attach(ctx, files); }
-            News::Pictures(all) => for (path, image) in all {
-                let Some(f) = self.files.iter_mut().find(|f| f.path == path && f.picture.is_none()) else { continue };
-                let kind = image.mime.clone();
-                f.picture = Some(Picture::Adding(here.ask(Command::AddImage { image }), kind));
-            },
+            News::Pictures(all) => {
+                self.reading = self.reading.saturating_sub(1);
+                for (path, image) in all {
+                    let Some(f) = self.files.iter_mut().find(|f| f.path == path && f.picture.is_none()) else { continue };
+                    let kind = image.mime.clone();
+                    f.picture = Some(Picture::Adding(here.ask(Command::AddImage { image }), kind));
+                }
+            }
             News::SignIn(agent, Ok(())) => self.look(here, agent),
             News::SignIn(agent, Err(why)) => { self.looks.insert(agent, Look::Failed(format!("No terminal could be opened: {why}."))); }
         } }
@@ -147,6 +159,10 @@ impl State {
                 Ok(_) => {}
                 Err(p) => self.problem = Some(format!("The folder can't be used: {p}")),
             }
+        }
+        if let Step::Reading { trust } = self.step {
+            // Who left and comes back for another chat isn't surprised by this one.
+            if here.just_opened { self.step = Step::Writing; } else { self.start(here, trust); }
         }
         if let Step::Starting { start, trust, .. } = self.step && let Some(r) = taken(here, start) {
             // The engine does one after the other, so this one is answered too.
@@ -174,7 +190,7 @@ impl State {
             self.files.push(File { path, picture: None });
         }
         // One that can't be read as a picture goes along as a file.
-        if !new.is_empty() { self.beside(ctx, move || News::Pictures(new.into_iter().filter_map(|p| Some((compose::picture(&p).ok()??, p))).map(|(image, p)| (p, image)).collect())); }
+        if !new.is_empty() && self.beside(ctx, move || News::Pictures(new.into_iter().filter_map(|p| Some((compose::picture(&p).ok()??, p))).map(|(image, p)| (p, image)).collect())) { self.reading += 1; }
     }
 
     fn look(&mut self, here: &Here, agent: AgentId) {
@@ -190,7 +206,7 @@ impl State {
         let there = known.agents.iter().any(|a| a.found == Some(true));
         ui.label(title("Pick a folder to work in"));
         ui.add_space(6.0);
-        ui.label(side(if there { "These agents were found on this PC. You sign in to them with your own account." } else if known.agents.iter().any(|a| a.found.is_none()) { "Looking for agents on this PC." } else { "No agent was found on this PC. Install one, for example Claude Code or Grok Build, and look again." }));
+        ui.label(text(if there { "These agents were found on this PC. You sign in to them with your own account." } else if known.agents.iter().any(|a| a.found.is_none()) { "Looking for agents on this PC." } else { "No agent was found on this PC. Install one, for example Claude Code or Grok Build, and look again." }));
         ui.add_space(20.0);
         for a in known.agents.iter() {
             self.look_at_new(here, a);
@@ -232,7 +248,7 @@ impl State {
 
         ui.label(title("New chat"));
         ui.add_space(16.0);
-        let busy = matches!(self.step, Step::Starting { .. });
+        let busy = matches!(self.step, Step::Reading { .. } | Step::Starting { .. });
         let r = ui.add_enabled_ui(!busy, |ui| Input { id: Id::new("first message"), hint: "What should it do?", lines: 5, enter_ends: true }.show(ui, &mut self.text)).inner;
         if here.just_opened { r.text.request_focus(); }
         let mut gone = None;
@@ -268,7 +284,7 @@ impl State {
             match self.looks.get(&a.id) {
                 Some(Look::Asking(_)) => { ui.label(side(format!("Looking what {} can do. {}", a.name, if no_plan { "Whether it can only plan is known after that." } else { "You can start already." }))); ui.add_space(12.0); }
                 _ if no_plan => {
-                    if notice(ui, &format!("{} doesn't say that it can only plan. It can ask first instead: then it may change something after your yes.", a.name), &[(Kind::Normal, "Ask first")]).is_some() { (self.wants.permissions, self.chose.permissions) = (Permissions::AskFirst, true); }
+                    if notice(ui, &format!("{} doesn't say that it can only plan, so it isn't started that way.", a.name), &[(Kind::Normal, "Ask first")]).is_some() { (self.wants.permissions, self.chose.permissions) = (Permissions::AskFirst, true); }
                     ui.add_space(12.0);
                 }
                 _ => {}
@@ -281,6 +297,7 @@ impl State {
                 match clicked { Some("Sign in") => self.sign_in(ui.ctx(), here, a), Some(_) => self.look(here, a.id.clone()), None => {} }
             }
             let model = self.wants.with.get(&a.id).and_then(|w| w.model.as_deref());
+            if may_not_ask(&a.abilities, self.wants.permissions) { ui.label(side(format!("{} doesn't say that it asks first: it may change something without a question.", a.name))); ui.add_space(12.0); }
             if a.abilities.by_key == Some(true) { ui.label(side(format!("{} is paid per use, with a key.", a.name))); ui.add_space(12.0); }
             else if model.is_some_and(|m| a.abilities.costs_extra(m) == Some(true)) { ui.label(side("This model is paid on top of your plan.")); ui.add_space(12.0); }
         } else if notice(ui, "No agent was found on this PC. Install one, for example Claude Code or Grok Build, or add another one in the settings.", &[(Kind::Normal, "Settings")]).is_some() { here.go(Go::Page(Page::Settings)); }
@@ -341,6 +358,8 @@ impl State {
         let (Some(a), Some(p)) = (agent, self.project.and_then(|p| known.projects.get(&p))) else { return };
         // Another agent may have been chosen while the question about the folder stood there.
         if no_plan(&a.abilities, self.wants.permissions) { return; }
+        // As under a chat: a picture goes along as one, so it is waited for.
+        if a.abilities.images && (self.reading > 0 || self.files.iter().any(|f| matches!(f.picture, Some(Picture::Adding(..))))) { self.step = Step::Reading { trust }; return; }
         let (can, with) = (&a.abilities, self.wants.with.get(&a.id).cloned().unwrap_or_default());
         // Only what is offered now: a model may be gone since the last time.
         let model = model(can, &with).map(|m| m.id.clone());
@@ -393,6 +412,8 @@ fn efforts(can: &Abilities, with: &With) -> Vec<String> {
 fn permissions(can: &Abilities, wanted: Permissions) -> Permissions { if can.permissions.contains(&wanted) || wanted == Permissions::PlanOnly { wanted } else { Permissions::AskFirst } }
 /// It shall only plan, and nobody knows that it can. Then nothing starts until the user chooses something else.
 fn no_plan(can: &Abilities, wanted: Permissions) -> bool { wanted == Permissions::PlanOnly && !can.permissions.contains(&wanted) }
+/// It is told to ask first, and by what it says of itself it has no such thing.
+fn may_not_ask(can: &Abilities, wanted: Permissions) -> bool { *can != Abilities::default() && permissions(can, wanted) == Permissions::AskFirst && !can.permissions.contains(&Permissions::AskFirst) }
 /// What can be chosen: what the agent has, and always what is sent for it now.
 fn offered(can: &Abilities, wanted: Permissions) -> Vec<Permissions> { [Permissions::Auto, Permissions::EditsOk, Permissions::AskFirst, Permissions::PlanOnly].into_iter().filter(|p| can.permissions.contains(p) || *p == Permissions::AskFirst || *p == permissions(can, wanted)).collect() }
 fn effort_word(e: &str) -> String {
@@ -431,12 +452,13 @@ fn sign_in(a: &AgentLine) -> Option<&'static [&'static str]> {
 
 /// Runs it in a terminal the user sees. Comes back when that is closed, or at once where the system doesn't tell.
 ///
-/// The next terminal is tried only when one isn't there: one that was closed in the middle also ends with an error. On a Mac there is only one, and
-/// that error is about opening it.
+/// The next terminal is tried only when one isn't there or fails at once: one that the user closed in the middle also ends with an error. On a Mac there
+/// is only one, and that error is about opening it.
 fn in_a_terminal(program: &str, args: &[&str]) -> Result<(), String> {
     let mut last = "there is none".to_owned();
     for mut c in terminals(program, args) {
-        match c.status() { Ok(s) if s.success() || !cfg!(target_os = "macos") => return Ok(()), Ok(s) => last = format!("it ended with {s}"), Err(e) => last = e.to_string() }
+        let began = Instant::now();
+        match c.status() { Ok(s) if s.success() || cfg!(windows) || cfg!(target_os = "linux") && began.elapsed() > Duration::from_secs(1) => return Ok(()), Ok(s) => last = format!("it ended with {s}"), Err(e) => last = e.to_string() }
     }
     Err(format!("{last}. Run this in one yourself: {program} {}", args.join(" ")))
 }
@@ -492,7 +514,12 @@ pub(crate) mod tests {
     pub fn press<S>(h: &mut Harness<World<S>>, key: Key) { h.key_press(key); h.run_steps(3); }
     fn click(h: &mut Harness<World<State>>, words: &str) { h.get_by_label(words).click(); h.run_steps(3); }
     fn failed(text: &str) -> How { How::Refused(Problem::Failed { text: text.into() }) }
-    fn news(h: &mut Harness<World<State>>, n: News) { h.state().state.news.lock().unwrap().push(n); h.run_steps(3); }
+    /// Files are looked at on a thread of their own.
+    fn news(h: &mut Harness<World<State>>, n: News) {
+        h.state().state.news.lock().unwrap().push(n); h.run_steps(3);
+        let began = Instant::now();
+        while h.state().state.reading > 0 { assert!(began.elapsed() < Duration::from_secs(30), "it was never read"); std::thread::sleep(Duration::from_millis(5)); h.step(); }
+    }
     fn asked(h: &Harness<World<State>>) -> CommandId { match h.state().state.step { Step::Starting { start, .. } => start, _ => panic!("nothing was asked") } }
     fn starts(h: &Harness<World<State>>) -> Vec<Command> { told(h).into_iter().filter(|c| matches!(c, Command::Start { .. })).collect() }
 
@@ -565,7 +592,8 @@ pub(crate) mod tests {
         let mut h = world(State::default(), false, State::show);
         h.event(egui::Event::Text("Hi".into())); h.run_steps(2);
         news(&mut h, News::Files(vec!["a.txt".into()]));
-        // While a folder is being added nothing starts in the one before it.
+        // While a folder is being added nothing starts in the one before it, and a question about that one is over.
+        h.state_mut().state.step = Step::Trust;
         news(&mut h, News::Folder(Some("projects/new".into())));
         click(&mut h, "Start");
         assert!(starts(&h).is_empty());
@@ -592,15 +620,10 @@ pub(crate) mod tests {
             let mut h = world(State::default(), false, State::show);
             for a in Arc::make_mut(&mut h.state_mut().known.agents) { a.abilities.images = images; }
             news(&mut h, News::Files(vec![file.clone(), dir.path().join("gone.png")]));
-            let began = std::time::Instant::now();
-            let id = loop {
-                h.step();
-                if let Some(Picture::Adding(id, _)) = h.state().state.files[0].picture { break id; }
-                assert!(began.elapsed() < std::time::Duration::from_secs(30), "it was never read");
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            };
-            answer(id, How::Done(Reply::Image { name: "p1".into() })); h.run_steps(2);
+            let Some(Picture::Adding(id, _)) = h.state().state.files[0].picture else { panic!("it is no picture") };
             click(&mut h, "Start");
+            assert_eq!(starts(&h).len(), usize::from(!images), "it is waited for where it counts");
+            answer(id, How::Done(Reply::Image { name: "p1".into() })); h.run_steps(3);
             let path = |p: &str| Attachment::Path { path: dir.path().join(p).to_str().unwrap().into() };
             let first = if images { Attachment::Image { name: "p1".into(), mime: "image/png".into() } } else { path("form.png") };
             assert!(matches!(&starts(&h)[..], [Command::Start { attachments, .. }] if *attachments == [first, path("gone.png")]), "{:?}", starts(&h));
@@ -619,6 +642,8 @@ pub(crate) mod tests {
         click(&mut h, "Start");
         assert_eq!(sent(&h), [Permissions::AskFirst]);
         answer(asked(&h), failed("no")); h.run_steps(3);
+
+        h.get_by_label_contains("may change something without a question");
 
         // Never more than only planning without a yes.
         h.state_mut().state.wants.permissions = Permissions::PlanOnly; h.run_steps(2);
