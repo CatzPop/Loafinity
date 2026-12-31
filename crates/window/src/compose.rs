@@ -36,11 +36,13 @@ pub struct State {
     v: bool,
     /// What the user changed in the extra folders, for when it is refused. So few that they stay.
     folders: BTreeMap<CommandId, Folders>,
+    /// The folders the user said to trust, for when that is refused.
+    trust: BTreeMap<(ChatId, PathBuf), CommandId>,
 }
 
 /// Not the whole list: it may be another one by the time the user answers.
 #[derive(Clone, Debug, Default, PartialEq)]
-struct Folders { add: Vec<PathBuf>, out: Vec<PathBuf>, /** What was told first, so that these are taken. */ trust: Option<CommandId> }
+struct Folders { add: Vec<PathBuf>, out: Vec<PathBuf> }
 
 impl Folders {
     /// This one, and then the other.
@@ -178,7 +180,7 @@ impl State {
             // What was typed before this waited for it.
             if d.changed.is_some() { ui.ctx().request_repaint(); }
         }
-        let folders = &mut self.folders;
+        let (folders, trust) = (&mut self.folders, &mut self.trust);
 
         // Dropping gives no place, so it goes to the pane that was used last.
         let mine = here.open == Some(chat);
@@ -191,7 +193,7 @@ impl State {
         let busy = line.state == ChatState::Working || !line.asks.is_empty() || line.state == ChatState::YourTurn && in_turn(here.known, chat);
         let mut act = None;
         column(ui, |ui| {
-            refusals(ui, here, line, folders);
+            refusals(ui, here, line, folders, trust);
             if !d.trouble.is_empty() && notice(ui, &d.trouble.join("\n"), &[(Kind::Normal, "OK")]).is_some() { d.trouble.clear(); }
 
             let over = mine && ui.input(|i| !i.raw.hovered_files.is_empty());
@@ -470,7 +472,7 @@ fn buttons(ui: &mut Ui, d: &Draft, on: bool, busy: bool, stopping: bool, can: Op
 }
 
 /// What the user set or stopped here and the engine refused. (Messages that were refused stand in the chat.)
-fn refusals(ui: &mut Ui, here: &Here, line: &ChatLine, changes: &mut BTreeMap<CommandId, Folders>) {
+fn refusals(ui: &mut Ui, here: &Here, line: &ChatLine, changes: &mut BTreeMap<CommandId, Folders>, trust: &mut BTreeMap<(ChatId, PathBuf), CommandId>) {
     let (chat, mut asked) = (line.id, vec![]);
     for (id, a) in here.known.asked.iter() {
         let what = match &a.command {
@@ -485,20 +487,20 @@ fn refusals(ui: &mut Ui, here: &Here, line: &ChatLine, changes: &mut BTreeMap<Co
                 asked.push(folder);
                 let these: Vec<_> = here.known.asked.iter().filter(|(_, a)| matches!(&a.command, Command::Set { chat: c, .. } if *c == chat) && matches!(&a.how, How::Refused(Problem::NotTrusted { folder: f }) if f == folder)).map(|(id, _)| *id).collect();
                 // The user does trust it, but that didn't work, as with a folder that is gone since.
-                let tried: Vec<_> = these.iter().filter_map(|id| changes.get(id)?.trust).collect();
-                let why = tried.iter().rev().find_map(|id| match here.known.asked.get(id)? { a if a.command != (Command::TrustFolder { folder: folder.clone() }) => None, a => match &a.how { How::Refused(p) => Some(p.to_string()), How::NoAnswer => Some("the engine didn't answer".into()), _ => None } });
+                let tried = (chat, folder.clone());
+                let why = trust.get(&tried).and_then(|id| match &here.known.asked.get(id)?.how { How::Refused(p) => Some(p.to_string()), How::NoAnswer => Some("the engine didn't answer".into()), _ => None });
                 let (words, yes) = match why {
                     Some(why) => (format!("{} can't be trusted: {why}.", folder.display()), "Try again"),
                     None => (format!("Do you trust {}? An agent can read and change everything in it, and run what is in it.", folder.display()), "I trust it"),
                 };
                 if let Some(n) = notice(ui, &words, &[(Kind::Normal, yes), (Kind::Main, "Leave it out")]) {
-                    for id in tried { here.forget(id); }
+                    if let Some(id) = trust.remove(&tried) { here.forget(id); }
                     let mut all = Folders::default();
                     for id in these {
                         all = all.and(changes.remove(&id).unwrap_or_default());
                         here.forget(id);
                     }
-                    if n == 0 { all.trust = Some(here.tell(Command::TrustFolder { folder: folder.clone() })); } else { all.add.retain(|f| f != folder); }
+                    if n == 0 { trust.insert(tried, here.tell(Command::TrustFolder { folder: folder.clone() })); } else { all.add.retain(|f| f != folder); }
                     all.tell(here, line, changes);
                 }
                 continue;
@@ -884,8 +886,13 @@ mod tests {
             asks(h.state_mut(), known.clone());
             h.run_steps(2);
             click(&mut h, "I trust it");
-            let tried = h.state().state.folders.values().find_map(|f| f.trust).unwrap();
-            asks(h.state_mut(), known.refused(tried, trust.clone(), Problem::NotThere { what: "folder".into() }));
+            let tried = *h.state().state.trust.values().next().unwrap();
+            let known = known.refused(tried, trust.clone(), Problem::NotThere { what: "folder".into() });
+            // Also when it is another change that is refused, one that was on its way already.
+            h.state_mut().known = known.clone().refused(CommandId::new(), Command::Set { chat: chat(0), setting: Setting::Folders(vec![]) }, Problem::NotTrusted { folder: "far".into() });
+            h.run_steps(2);
+            h.get_by_label_contains("far can't be trusted: there is no such folder.");
+            asks(h.state_mut(), known);
             h.run_steps(2);
             h.get_by_label_contains("far can't be trusted: there is no such folder.");
             assert!(h.query_by_label_contains("Do you trust").is_none(), "the same question again, without a word");
