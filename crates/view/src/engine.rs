@@ -57,7 +57,7 @@ fn start(program: &std::path::Path, more: &[(OsString, OsString)]) -> io::Result
     match create(CREATE_BREAKAWAY_FROM_JOB) { Err(e) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => create(0), r => r }
 }
 
-/// In a session of its own, so a terminal that closes doesn't end it.
+/// In a session of its own, so a terminal that closes doesn't end it; nor does the systemd service that this program may be in.
 #[cfg(unix)]
 fn start(program: &std::path::Path, more: &[(OsString, OsString)]) -> io::Result<()> {
     use std::{os::unix::process::CommandExt, process::{Command, Stdio}};
@@ -74,7 +74,11 @@ fn start(program: &std::path::Path, more: &[(OsString, OsString)]) -> io::Result
         if libc::setsid() < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
     }) };
     let mut child = c.spawn()?;
-    // Else it stays in the system's list after its end, for as long as this program runs.
-    std::thread::spawn(move || child.wait());
+    std::thread::spawn(move || {
+        // Not waited for: systemd can take seconds.
+        if !loaf_keeper::free_engine(child.id()) && matches!(child.try_wait(), Ok(None)) { tracing::warn!("systemd doesn't let the engine out of the service this program is in, so it ends with that"); }
+        // Else it stays in the system's list after its end, for as long as this program runs.
+        child.wait()
+    });
     Ok(())
 }

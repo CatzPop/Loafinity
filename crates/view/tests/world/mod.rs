@@ -62,6 +62,12 @@ impl World {
         if let Some(mut e) = self.started.lock().unwrap().pop() { let there = e.try_wait().unwrap().is_none(); e.kill().ok(); e.wait().unwrap(); return there; }
         system::end(&self.pipe, self.engine.to_str().unwrap())
     }
+    /// By itself: it answers a moment before its program is over.
+    #[track_caller]
+    pub fn engine_ends(&self) {
+        let began = std::time::Instant::now();
+        while system::runs(&self.pipe, self.engine.to_str().unwrap()) { assert!(began.elapsed() < Duration::from_secs(60), "the engine still runs\n{}", self.log()); std::thread::sleep(Duration::from_millis(20)); }
+    }
     #[cfg(target_os = "linux")]
     pub fn engine_pid(&self) -> i32 { system::first(self.engine.to_str().unwrap()).expect("no engine runs").0 }
     /// For a script with `wait_for`.

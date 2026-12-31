@@ -8,6 +8,8 @@ pub fn own_name(program: &Path, _: &Path) -> PathBuf { program.into() }
 
 pub fn hide(p: &mut Command) -> &mut Command { p.creation_flags(0x0800_0000) }
 
+pub fn runs(pipe: &str, _: &str) -> bool { !std::fs::File::options().read(true).write(true).open(format!(r"\\.\pipe\{pipe}")).is_err_and(|e| e.kind() == ErrorKind::NotFound) }
+
 /// Whoever listens on this pipe, until it is gone. `false`: nobody does.
 pub fn end(pipe: &str, _: &str) -> bool {
     let mut tries = 0;

@@ -37,6 +37,8 @@ mod spawn;
 
 pub use job::hold_all_for_a_test;
 #[cfg(unix)]
+pub use launch::free_engine;
+#[cfg(unix)]
 pub use login::{login_path, stop_login_path};
 pub use programs::left_running;
 pub use run::{find, run};

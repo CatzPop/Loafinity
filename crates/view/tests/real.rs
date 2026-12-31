@@ -47,7 +47,8 @@ fn starts_the_engine_streams_answers_and_quits() {
         eye.tell(Command::Quit { stop_chats: false });
         eye.until("it has quit", |k| k.link == Link::Ended);
         std::thread::sleep(Duration::from_millis(1500));
-        assert!(eye.known().link == Link::Ended && !w.kill_engine());
+        w.engine_ends();
+        assert!(eye.known().link == Link::Ended);
         let last = eye.known();
         assert!(last.asked.is_empty() && eye.done(&last, chat), "all of it is still shown");
         eye.again();
@@ -56,7 +57,7 @@ fn starts_the_engine_streams_answers_and_quits() {
         eye.until("it works again", |k| shows(k, chat, "here I stay"));
         eye.tell(Command::Quit { stop_chats: true });
         eye.until("all have stopped", |k| k.link == Link::Ended && k.asked.is_empty());
-        assert!(!w.kill_engine());
+        w.engine_ends();
         eye.again();
         let k = eye.until("the stopped chat", |k| matches!(k.link, Link::On { .. }) && state(k, chat) == Some(ChatState::Stopped));
         assert!(!k.chats[&chat].running);

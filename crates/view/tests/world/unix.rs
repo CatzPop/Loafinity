@@ -23,6 +23,8 @@ pub fn first(command: &str) -> Option<(i32, i32)> {
     there.iter().find(|(_, parent)| !there.iter().any(|(pid, _)| pid == parent)).copied()
 }
 
+pub fn runs(_: &str, command: &str) -> bool { !all(command).is_empty() }
+
 /// Whoever has this in its command, until it is gone. `false`: nobody has.
 pub fn end(_: &str, command: &str) -> bool {
     let Some((pid, _)) = first(command) else { return false };

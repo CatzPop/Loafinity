@@ -40,10 +40,19 @@ pub(crate) fn launch(program: &Path, spec: &Path, together: Option<&Together>) -
     let input = child.stdin.take();
     child.wait()?;
     // It takes its first step when its input ends, so nothing it starts is left behind in the service, or outside of the limit.
-    let free = !moves || service::take(pid, shared) || !held;
+    let free = !moves || service::take(pid, shared, KEEPER) || !held;
     drop(input);
     Ok(Started { pid: pid.cast_unsigned(), free })
 }
+
+/// What systemd calls a program we take out of a service: the begin of the name, and in words.
+type Called<'a> = (&'a str, &'a str);
+const KEEPER: Called = ("loaf-keeper", "A chat of Loafinity");
+
+/// For an engine that a window has started: takes it out of the systemd service that the window is in, or it would end with that. `false`: it still would.
+///
+/// It can take seconds. The engine may be at work already: what it has started by then stays behind, but a keeper is taken out by [`launch`] itself.
+pub fn free_engine(pid: u32) -> bool { !service::ends_us() || service::take(pid.cast_signed(), None, ("loaf-engine", "The engine of Loafinity")) }
 
 #[cfg(target_os = "linux")]
 mod service {
@@ -52,6 +61,7 @@ mod service {
     //! The scopes of an engine's keepers lie in one "slice", and all in there together get no more than so much memory. When that is used up, the system
     //! ends the biggest program in it. That is never a keeper as long as an agent is there, so they can be in it too.
 
+    use super::Called;
     use crate::together::Together;
     use std::{env, fs, path::Path, process::{Command, Stdio}, thread::sleep, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
 
@@ -78,17 +88,17 @@ mod service {
 
     /// Asks this user's systemd to take the program out, and in with those it shares its memory with. `false`: it is still in the service, so it ends with
     /// that. Without the limit it is free all the same.
-    pub fn take(pid: i32, shared: Option<&Together>) -> bool {
+    pub fn take(pid: i32, shared: Option<&Together>, called: Called) -> bool {
         // Where it is counts, not the answer: that can come too late.
         let is = |f: &dyn Fn(&str) -> bool| { let c = cgroup(&pid.to_string()); !c.is_empty() && f(&c) };
         // When there is no memory left, only the program that took it ends, and not all of the chat. Older ones don't know that word for a scope.
         let policy = ["OOMPolicy", "s", "continue"];
         if let Some(slice) = shared.and_then(limit) {
             let (place, there) = (["Slice", "s", slice.as_str()], || is(&|c| c.contains(&format!("/{slice}/"))));
-            if scope(pid, &[place, policy], &there) || scope(pid, &[place], &there) { return true; }
+            if scope(pid, called, &[place, policy], &there) || scope(pid, called, &[place], &there) { return true; }
         }
         let out = || is(&|c| !is_service(c));
-        out() || scope(pid, &[policy], &out) || scope(pid, &[], &out)
+        out() || scope(pid, called, &[policy], &out) || scope(pid, called, &[], &out)
     }
 
     /// Gives all of them so much memory, those that run already too. Its name for systemd; `None`: it doesn't do that.
@@ -100,10 +110,10 @@ mod service {
     }
 
     /// Until it is `there`.
-    fn scope(pid: i32, more: &[[&str; 3]], there: &dyn Fn() -> bool) -> bool {
-        let unit = format!("loaf-keeper-{pid}-{}.scope", SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos()));
+    fn scope(pid: i32, (name, words): Called, more: &[[&str; 3]], there: &dyn Fn() -> bool) -> bool {
+        let unit = format!("{name}-{pid}-{}.scope", SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos()));
         let (count, pid) = ((3 + more.len()).to_string(), pid.to_string());
-        let mut args = vec!["StartTransientUnit", "ssa(sv)a(sa(sv))", &unit, "fail", &count, "PIDs", "au", "1", &pid, "Description", "s", "A chat of Loafinity", "CollectMode", "s", "inactive-or-failed"];
+        let mut args = vec!["StartTransientUnit", "ssa(sv)a(sa(sv))", &unit, "fail", &count, "PIDs", "au", "1", &pid, "Description", "s", words, "CollectMode", "s", "inactive-or-failed"];
         args.extend(more.as_flattened());
         args.push("0");
         let until = Instant::now() + WITHIN;
@@ -162,5 +172,5 @@ mod service {
 mod service {
     pub fn ends_us() -> bool { false }
     pub fn is_users() -> bool { false }
-    pub fn take(_: i32, _: Option<&crate::together::Together>) -> bool { true }
+    pub fn take(_: i32, _: Option<&crate::together::Together>, _: super::Called) -> bool { true }
 }
