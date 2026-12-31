@@ -287,6 +287,74 @@ mod system {
         println!("{DONE}");
     }
 
+    /// The page for a new chat, over a real engine.
+    fn new_chat(w: &world::World) -> H {
+        let mut h = window(w);
+        until(&mut h, "the engine is there", |h| { let k = &h.state().known; (k.told && k.settings.is_some() && k.agents.iter().all(|a| a.found.is_some())).then_some(()) });
+        h.key_press_modifiers(Modifiers::COMMAND, Key::N); h.run_steps(3);
+        h
+    }
+
+    #[test]
+    fn a_new_chat_gets_the_folder_and_the_files_that_are_picked() {
+        if !alone("system::a_new_chat_gets_the_folder_and_the_files_that_are_picked", Own::Desktop) { return; }
+        let w = world::World::new(Talk::Claude, &serde_json::json!({}));
+        let garden = w.shop().join("garden");
+        std::fs::create_dir(&garden).unwrap();
+        std::fs::write(w.shop().join("note.txt"), "hello").unwrap();
+        let garden = PathBuf::from(garden.canonicalize().unwrap().to_str().unwrap().trim_start_matches(r"\\?\"));
+        let mut h = new_chat(&w);
+        // Cancel changes nothing, and the next one still opens.
+        for typed in [None, Some(garden.to_str().unwrap())] {
+            h.get_by_value("shop").click(); h.run_steps(3);
+            click(&mut h, "Another folder");
+            answer(&mut h, "Choose a folder to work in", typed);
+            if typed.is_none() { h.run_steps(3); h.get_by_value("shop"); }
+        }
+        until(&mut h, "it is chosen", |h| h.query_by_value("garden").map(|_| ()));
+        assert!(h.state().known.projects.values().any(|p| same(&p.folder, &garden)));
+        click(&mut h, "Add file");
+        answer(&mut h, "Add files", Some(w.shop().join("note.txt").to_str().unwrap()));
+        see(&mut h, "note.txt");
+        println!("{DONE}");
+    }
+
+    /// A window station of its own can't be seen, and only for one that can does Windows open its Terminal instead of the plain console (`_shouldAttemptHandoff`
+    /// in the source of the console). So this one never comes up in front of the user.
+    #[test]
+    fn a_sign_in_opens_a_terminal_and_looks_again_after_it() {
+        if !alone("system::a_sign_in_opens_a_terminal_and_looks_again_after_it", Own::Clipboard) { return; }
+        let mut flags = USEROBJECTFLAGS { fInherit: 0, fReserved: 0, dwFlags: 0 };
+        // SAFETY: it writes at most what fits.
+        assert!(unsafe { GetUserObjectInformationW(GetProcessWindowStation(), UOI_FLAGS, (&raw mut flags).cast(), size_of::<USEROBJECTFLAGS>() as u32, null_mut()) } != 0 && flags.dwFlags & WSF_VISIBLE as u32 == 0, "it could be seen");
+        let w = world::World::new(Talk::Claude, &serde_json::json!({}));
+        // It writes down with which words it was started, and is no agent.
+        let (program, said) = (w.shop().join("claude.cmd"), w.shop().join("said.txt"));
+        std::fs::write(&program, "@echo got %*>>\"%~dp0said.txt\"\r\n").unwrap();
+        // Not through the engine, which takes only one that answers.
+        let data = w.engine().env.into_iter().find(|e| e.0 == "LOAF_DATA").unwrap().1;
+        let mine = loaf_core::command::AgentSetup { id: "mine".into(), name: "Mine".into(), talk: Talk::Claude, program, args: vec![], env: Default::default() };
+        loaf_store::Store::open(Path::new(&data).join("history.db")).unwrap().write(|w| w.save_agent(&mine)).unwrap();
+        let mut h = new_chat(&w);
+        until(&mut h, "the agent is there", |h| h.state().known.agents.iter().any(|a| a.id.0 == "mine" && a.found == Some(true)).then_some(()));
+        h.run_steps(3);
+        h.get_by_value("Fake").click(); h.run_steps(3);
+        click(&mut h, "Mine");
+        see(&mut h, "Sign in");
+        click(&mut h, "Sign in");
+        let read = || std::fs::read_to_string(&said).unwrap_or_default();
+        until(&mut h, "it was started with its words", |_| read().contains("got auth login").then_some(()));
+        // It stays open, so that it can be read, and once it is closed the agent is asked again. (Where nobody can see it, a console makes no window to close.)
+        let before = read().lines().count();
+        h.run_steps(20);
+        assert!(h.query_by_label_contains("Looking what").is_none() && read().lines().count() == before);
+        let script = format!("$all = @(Get-CimInstance Win32_Process -Filter \"Name='cmd.exe'\" | ? {{ $_.CommandLine -like '*{}*auth login*' }}); $all | % {{ Stop-Process -Force -Id $_.ProcessId }}; $all.Count", w.shop().display());
+        let ended = process::Command::new("powershell.exe").args(["-NoProfile", "-Command", &script]).creation_flags(CREATE_NO_WINDOW).stdin(Stdio::null()).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&ended.stdout).trim(), "1", "{ended:?}");
+        until(&mut h, "it is asked again", |_| (read().lines().count() > before).then_some(()));
+        println!("{DONE}");
+    }
+
     fn paste(h: &mut H) {
         let id = Id::new(("message", *h.state().known.open.keys().next().unwrap()));
         h.ctx.memory_mut(|m| m.request_focus(id));

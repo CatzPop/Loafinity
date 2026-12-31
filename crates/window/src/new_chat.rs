@@ -12,7 +12,9 @@ use loaf_core::{command::*, event::{Attachment, Permissions}, ids::*, plugin::{A
 use loaf_look::*;
 use loaf_view::How;
 use serde::{Deserialize, Serialize};
-use std::{collections::{BTreeMap, BTreeSet}, path::PathBuf, pin::Pin, process, sync::{Arc, Mutex, PoisonError}, time::{Duration, Instant}};
+use std::{collections::{BTreeMap, BTreeSet}, path::PathBuf, pin::Pin, sync::{Arc, Mutex, PoisonError}};
+#[cfg(unix)]
+use std::{process, time::{Duration, Instant}};
 
 /// The setting that holds [`Wants`].
 const LAST: &str = "new_chat";
@@ -488,23 +490,37 @@ fn sign_in(a: &AgentLine) -> Option<&'static [&'static str]> {
 ///
 /// The next terminal is tried only when one isn't there or fails at once: one that the user closed in the middle also ends with an error. On a Mac there
 /// is only one, and that error is about opening it.
+#[cfg(unix)]
 fn in_a_terminal(program: &str, args: &[&str]) -> Result<(), String> {
     let mut last = "there is none".to_owned();
     for mut c in terminals(program, args) {
         let began = Instant::now();
-        match c.status() { Ok(s) if s.success() || cfg!(windows) || cfg!(target_os = "linux") && began.elapsed() > Duration::from_secs(1) => return Ok(()), Ok(s) => last = format!("it ended with {s}"), Err(e) => last = e.to_string() }
+        match c.status() { Ok(s) if s.success() || cfg!(target_os = "linux") && began.elapsed() > Duration::from_secs(1) => return Ok(()), Ok(s) => last = format!("it ended with {s}"), Err(e) => last = e.to_string() }
     }
-    Err(format!("{last}. Run this in one yourself: {program} {}", args.join(" ")))
+    Err(by_hand(&last, program, args))
 }
 #[cfg(windows)]
-fn terminals(program: &str, args: &[&str]) -> Vec<process::Command> {
-    use std::os::windows::process::CommandExt;
-    const NEW_CONSOLE: u32 = 0x10;
-    let mut c = process::Command::new("cmd.exe");
-    // It stays open, so what went wrong can be read. With /s only the outermost quotes are taken off.
-    c.raw_arg(format!("/d /s /k \"\"{program}\" {}\"", args.join(" "))).creation_flags(NEW_CONSOLE);
-    vec![c]
+fn in_a_terminal(program: &str, args: &[&str]) -> Result<(), String> {
+    use windows_sys::Win32::{Foundation::CloseHandle, System::Threading::*};
+    let mut line: Vec<u16> = format!("cmd.exe {}", in_cmd(program, args)).encode_utf16().chain([0]).collect();
+    // SAFETY: the line ends with a 0 and lives until the call is over; both handles are closed once. Not with `process::Command`: that hands on the input
+    // and output of this program where it has them, as when it was started from a terminal, and then the new window reads and shows nothing.
+    unsafe {
+        let start = STARTUPINFOW { cb: size_of::<STARTUPINFOW>() as u32, ..std::mem::zeroed() };
+        let mut p: PROCESS_INFORMATION = std::mem::zeroed();
+        if CreateProcessW(std::ptr::null(), line.as_mut_ptr(), std::ptr::null(), std::ptr::null(), 0, CREATE_NEW_CONSOLE, std::ptr::null(), std::ptr::null(), &start, &mut p) == 0 {
+            return Err(by_hand(&std::io::Error::last_os_error().to_string(), program, args));
+        }
+        CloseHandle(p.hThread);
+        WaitForSingleObject(p.hProcess, INFINITE);
+        CloseHandle(p.hProcess);
+    }
+    Ok(())
 }
+/// It stays open, so what went wrong can be read. With /s only the outermost quotes are taken off.
+#[cfg(windows)]
+fn in_cmd(program: &str, args: &[&str]) -> String { format!("/d /s /k \"\"{program}\" {}\"", args.join(" ")) }
+fn by_hand(why: &str, program: &str, args: &[&str]) -> String { format!("{why}. Run this in one yourself: {program} {}", args.join(" ")) }
 #[cfg(unix)]
 fn terminals(program: &str, args: &[&str]) -> Vec<process::Command> {
     let line = format!("'{}' {}", program.replace('\'', r"'\''"), args.join(" "));
@@ -525,7 +541,7 @@ pub(crate) mod tests {
     use crate::scene::{self, NOW, chat};
     use egui::Key;
     use egui_kittest::{Harness, kittest::Queryable};
-    use std::cell::RefCell;
+    use std::{cell::RefCell, process, time::{Duration, Instant}};
 
     thread_local! { pub static ANSWERS: RefCell<BTreeMap<CommandId, How>> = RefCell::default(); }
     pub fn answer(id: CommandId, how: How) { ANSWERS.with_borrow_mut(|a| a.insert(id, how)); }
@@ -855,6 +871,9 @@ pub(crate) mod tests {
         assert_eq!(known.agents.iter().map(sign_in).collect::<Vec<_>>(), [Some(&["auth", "login"][..]), Some(&["login"][..])]);
         assert_eq!(sign_in(&AgentLine { env_names: vec!["HOME".into()], ..known.agents[0].clone() }), None);
         assert_eq!(sign_in(&AgentLine { program: "npx".into(), ..known.agents[1].clone() }), None);
+        #[cfg(windows)]
+        let c = in_cmd("my tools/claude", &["auth", "login"]);
+        #[cfg(unix)]
         let c = format!("{:?}", terminals("my tools/claude", &["auth", "login"]));
         assert!(c.contains("my tools/claude") && c.contains("auth login"), "{c}");
     }
@@ -872,8 +891,8 @@ pub(crate) mod tests {
         #[cfg(windows)]
         let mut c = {
             use std::os::windows::process::CommandExt;
-            let mut c = terminals(program.to_str().unwrap(), &["auth", "login"]).remove(0);
-            c.creation_flags(0x0800_0000);
+            let mut c = process::Command::new("cmd.exe");
+            c.raw_arg(in_cmd(program.to_str().unwrap(), &["auth", "login"])).creation_flags(0x0800_0000);
             c
         };
         // The words after the terminal's own.
