@@ -268,22 +268,14 @@ fn git<T: Default + Send + 'static>(folder: &Path, args: &[&str], until: Instant
     // It asks nothing, fetches nothing, and never holds up the agent's own git with a lock.
     c.env("GIT_TERMINAL_PROMPT", "0").env("GIT_NO_LAZY_FETCH", "1").env("GIT_OPTIONAL_LOCKS", "0");
     c.args(args).current_dir(folder);
-    apart(&mut c);
-    run(c, until, each)
+    unseen(c, until, each)
 }
 
 /// Runs any program without a window and without an end: at `until` it is over, with all it started. Each line it prints goes to `each`. The `bool`: whether
 /// it ended well.
 pub fn unseen<T: Default + Send + 'static>(mut c: Command, until: Instant, each: fn(&mut T, &str)) -> io::Result<(bool, T)> {
-    // A group of its own, as for git, but also without the terminal this program was started from: a shell would want that, and stands still without it.
-    #[cfg(unix)]
-    unsafe { std::os::unix::process::CommandExt::pre_exec(&mut c, || if libc::setsid() < 0 { Err(io::Error::last_os_error()) } else { Ok(()) }); }
-    #[cfg(windows)]
-    apart(&mut c);
-    run(c, until, each)
-}
-fn run<T: Default + Send + 'static>(mut c: Command, until: Instant, each: fn(&mut T, &str)) -> io::Result<(bool, T)> {
     c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    apart(&mut c);
     let mut child = c.spawn()?;
     #[cfg(windows)]
     let _all = job(&child);

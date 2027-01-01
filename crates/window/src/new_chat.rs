@@ -168,7 +168,7 @@ impl State {
                 s.look |= says == Some(true) && s.says != says;
                 (s.says, s.asking, s.silent) = (says, false, if says.is_some() { 0 } else { s.silent + 1 });
             }
-            News::SignIn(agent, Err(why)) => { if let Some(s) = self.signed.get_mut(&agent) { s.goes_on = false; } self.looks.insert(agent, Look::Failed(format!("No terminal could be opened: {why}."))); }
+            News::SignIn(agent, Err(why)) => { if let Some(s) = self.signed.get_mut(&agent) { (s.goes_on, s.silent) = (false, 0); } self.looks.insert(agent, Look::Failed(format!("No terminal could be opened: {why}."))); }
         } }
         let dropped: Vec<_> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
         if here.page == Page::NewChat && !here.first && !dropped.is_empty() { self.attach(ctx, dropped); }
@@ -223,6 +223,7 @@ impl State {
 
     fn look(&mut self, here: &Here, agent: AgentId) {
         if let Some(Look::Asking(_)) = self.looks.get(&agent) { return; }
+        if let Some(s) = self.signed.get_mut(&agent) { s.silent = 0; }
         let id = here.ask(Command::AskAgent { agent: agent.clone() });
         self.looks.insert(agent, Look::Asking(id));
     }
@@ -238,7 +239,7 @@ impl State {
         if matches!(here.engine, Engine::Played(_)) || s.asking { return says; }
         if let Some(at) = s.at {
             if says == Some(true) || s.silent >= TRIES || !looks && !s.goes_on { return says; }
-            let left = at + if says.is_none() { LATER } else { AGAIN } - time;
+            let left = at + if says.is_none() && !s.goes_on { LATER } else { AGAIN } - time;
             if left > 0.0 { ctx.request_repaint_after(Duration::from_secs_f64(left)); return says; }
         }
         s.at = Some(time);
@@ -471,7 +472,8 @@ impl State {
         if matches!(here.engine, Engine::Played(_)) { return; }
         let (agent, program) = (a.id.clone(), a.program.to_string_lossy().into_owned());
         let goes_on = self.beside(ctx, move |tell| tell(News::SignIn(agent, in_a_terminal(&program, args))));
-        self.signed.entry(a.id.clone()).or_default().goes_on = goes_on;
+        let s = self.signed.entry(a.id.clone()).or_default();
+        (s.goes_on, s.silent) = (goes_on, 0);
     }
     fn beside(&mut self, ctx: &Context, does: impl FnOnce(&dyn Fn(News)) + Send + 'static) -> bool {
         let (news, ctx) = (self.news.clone(), ctx.clone());
@@ -525,7 +527,7 @@ fn signed_in(program: &str, sure: bool) -> Option<bool> {
     if !sure && !says(&["--help"])?.lines().any(|l| l.split_whitespace().next() == Some("auth")) { return None; }
     says_signed_in(&says(&["auth", "status"])?)
 }
-/// The user's shell may say something before it.
+/// Something else may stand before it.
 fn says_signed_in(said: &str) -> Option<bool> { serde_json::Deserializer::from_str(&said[said.find('{')?..]).into_iter::<serde_json::Value>().next()?.ok()?.get("loggedIn")?.as_bool() }
 /// The same program as in the terminal, found the same way, but without one.
 #[cfg(windows)]
@@ -535,16 +537,13 @@ fn unseen(program: &str, args: &[&str]) -> process::Command {
     if let Some(home) = dirs::home_dir().filter(|h| h.is_dir()) { c.current_dir(home); }
     c
 }
-/// With `-i`, as most installers write where their program is into a file that is read only then.
+/// Without the user's shell: that could say, start or wait for anything. So a program that only the shell finds gives no answer.
 #[cfg(unix)]
 fn unseen(program: &str, args: &[&str]) -> process::Command {
-    let mut c = process::Command::new(std::env::var("SHELL").unwrap_or_else(|_| "sh".into()));
-    c.args(["-ilc", &format!("{} {}", quoted(program), args.join(" "))]).current_dir(dirs::home_dir().filter(|h| h.is_dir()).unwrap_or_else(|| "/".into()));
+    let mut c = process::Command::new(program);
+    c.args(args).current_dir(dirs::home_dir().filter(|h| h.is_dir()).unwrap_or_else(|| "/".into()));
     c
 }
-/// Not with a backslash: between single quotes that means something else to fish than to the others.
-#[cfg(unix)]
-fn quoted(t: &str) -> String { format!("'{}'", t.replace('\'', r#"'"'"'"#)) }
 
 /// Runs it in a terminal the user sees. Comes back when that is closed, or at once where the system doesn't tell.
 ///
@@ -593,6 +592,8 @@ fn by_hand(why: &str, program: &str, args: &[&str]) -> String { format!("{why}. 
 /// Each begins in the user's folder: the one this program was started in may be a stranger's project.
 #[cfg(unix)]
 fn terminals(program: &str, args: &[&str]) -> Vec<process::Command> {
+    // Not with a backslash: between single quotes that means something else to fish than to the others.
+    let quoted = |t: &str| format!("'{}'", t.replace('\'', r#"'"'"'"#));
     let line = format!("{} {}", quoted(program), args.join(" "));
     // One that isn't there would keep every terminal from starting.
     let begins = dirs::home_dir().filter(|h| h.is_dir()).unwrap_or_else(|| "/".into());
