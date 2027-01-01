@@ -266,6 +266,7 @@ impl Worker {
         k.chats = Arc::new(p.chats.into_iter().map(|c| (c.id, Arc::new(c))).collect());
         k.projects = Arc::new(p.projects.into_iter().map(|p| (p.id, Arc::new(p))).collect());
         k.agents = Arc::new(p.agents);
+        k.removed = Arc::new(p.removed);
         (self.dirty, self.list_dirty) = (true, true);
         for gone in self.follow.keys().copied().filter(|c| !self.known.chats.contains_key(c)).collect::<Vec<_>>() { self.leave(gone); }
     }
@@ -462,8 +463,8 @@ impl Worker {
             FromEngine::Chat { chat } => { let id = chat.id; Arc::make_mut(&mut self.known.chats).insert(id, Arc::new(*chat)); self.list_dirty = true; self.complete(id); }
             FromEngine::ChatDeleted { chat } => { Arc::make_mut(&mut self.known.chats).remove(&chat); self.leave(chat); self.list_dirty = true; }
             FromEngine::Project { project } => { Arc::make_mut(&mut self.known.projects).insert(project.id, Arc::new(project)); self.list_dirty = true; }
-            FromEngine::Agent { agent } => { let all = Arc::make_mut(&mut self.known.agents); match all.iter_mut().find(|a| a.id == agent.id) { Some(a) => *a = *agent, None => all.push(*agent) } }
-            FromEngine::AgentRemoved { agent } => Arc::make_mut(&mut self.known.agents).retain(|a| a.id != agent),
+            FromEngine::Agent { agent } => { if self.known.removed.iter().any(|a| a.id == agent.id) { Arc::make_mut(&mut self.known.removed).retain(|a| a.id != agent.id); } let all = Arc::make_mut(&mut self.known.agents); match all.iter_mut().find(|a| a.id == agent.id) { Some(a) => *a = *agent, None => all.push(*agent) } }
+            FromEngine::AgentRemoved { agent, was } => { Arc::make_mut(&mut self.known.agents).retain(|a| a.id != agent); let all = Arc::make_mut(&mut self.known.removed); all.retain(|a| a.id != agent); all.extend(was.map(|a| *a)); }
             // No screen shows areas (`docs/look/README.md`), a second hello says nothing new, and a goodbye is seen where it is read.
             FromEngine::Area { .. } | FromEngine::AreaRemoved { .. } | FromEngine::Hello { .. } | FromEngine::Bye { .. } => return,
         }

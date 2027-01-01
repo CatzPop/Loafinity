@@ -7,8 +7,8 @@ mod world;
 
 use egui::vec2;
 use egui_kittest::{Harness, kittest::Queryable};
-use loaf_core::{command::{AgentSetup, Command, Talk}, event::{EventBody, Permissions}, ids::AgentId};
-use loaf_view::{Known, Options, View};
+use loaf_core::{command::{Command, Talk}, event::{EventBody, Permissions}, ids::AgentId};
+use loaf_view::{Known, Link, Options, View};
 use loaf_window::{App, Engine, Go, Page, SCREEN};
 use std::{sync::Arc, time::{Duration, Instant}};
 
@@ -50,7 +50,7 @@ fn a_removed_claude_is_put_back_with_one_click_and_its_old_chat_goes_on() {
     let fake = h.state().known.agents.iter().find(|a| a.id.0 == "fake").unwrap().program.clone();
     std::fs::copy(fake, at("bin").join(format!("claude{}", std::env::consts::EXE_SUFFIX))).unwrap();
 
-    let claude = AgentSetup::known()[0].id.clone();
+    let claude = AgentId::from("claude");
     h.state().app.engine.tell(Command::Start { agent: claude.clone(), folder: w.shop(), text: Some("before".into()), attachments: vec![], model: None, effort: None, permissions: Permissions::default(), folders: vec![] });
     until(&mut h, "the chat is there", |h| !h.state().known.chats.is_empty());
     let k = h.state().known.clone();
@@ -69,6 +69,10 @@ fn a_removed_claude_is_put_back_with_one_click_and_its_old_chat_goes_on() {
     click(&mut h, "Remove");
     click(&mut h, "Remove");
     until(&mut h, "it is removed", |h| !there(h, &claude));
+    // Also after a restart.
+    assert!(w.kill_engine());
+    until(&mut h, "the loss is seen", |h| !matches!(h.state().known.link, Link::On { .. }));
+    until(&mut h, "another engine", |h| matches!(h.state().known.link, Link::On { .. }));
     click(&mut h, "Put back");
     until(&mut h, "it is back", |h| there(h, &claude) && h.query_by_label("Put back").is_none());
 

@@ -535,7 +535,7 @@ mod tests {
     fn known(bodies: Vec<EventBody>, writing: Vec<Live>) -> Known {
         let k = scene::known(false);
         let line = (**k.chats.get(&chat(0)).unwrap()).clone();
-        Known::made_up(Picture { pos: 0, projects: k.projects.values().map(|p| (**p).clone()).collect(), areas: vec![], chats: vec![line], agents: vec![] }, [(chat(0), events(bodies), writing)])
+        Known::made_up(Picture { pos: 0, projects: k.projects.values().map(|p| (**p).clone()).collect(), areas: vec![], chats: vec![line], ..Default::default() }, [(chat(0), events(bodies), writing)])
     }
     fn harness(known: Known, tab: Tab) -> Harness { sized(known, tab, vec2(1280.0, 800.0), 1.0) }
     fn sized(known: Known, tab: Tab, size: egui::Vec2, scale: f32) -> Harness {

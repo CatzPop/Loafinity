@@ -34,8 +34,6 @@ pub struct State {
     checks: Vec<(AgentId, CommandId)>,
     /// The agent that is to be removed, when the user says so once more.
     remove: Option<AgentId>,
-    /// Those that were removed here, as they were.
-    gone: Vec<AgentLine>,
     /// Those that are being put back.
     back: Vec<(AgentId, CommandId)>,
     public: Option<CommandId>,
@@ -192,8 +190,8 @@ impl State {
         self.back.retain(|(agent, id)| {
             let Some(a) = answer(here, *id) else { return true };
             here.forget(*id);
-            let name = offered(&self.gone, agent).map_or_else(|| agent.0.clone(), |a| a.name);
-            if let Some(w) = match a { Ok(r) => saved(&name, r), Err(why) => Some(format!("{name}: {why}")) } { say(note, w); }
+            let name = here.known.agents.iter().chain(here.known.removed.iter()).find(|a| a.id == *agent).map_or(&agent.0, |a| &a.name);
+            if let Some(w) = match a { Ok(r) => saved(name, r), Err(why) => Some(format!("{name}: {why}")) } { say(note, w); }
             false
         });
         // Not known at all: the view has it only in its next picture.
@@ -236,7 +234,7 @@ impl State {
             if self.form.is_none() { continue; }
             if self.remove.as_ref() == Some(&a.id) {
                 match notice(ui, "Remove this agent? Its chats stay, but can't go on without it.", &[(Kind::Normal, "Remove"), (Kind::Main, "Keep")]) {
-                    Some(0) => { self.put(None); self.gone.retain(|g| g.id != a.id); self.gone.push(a.clone()); self.told.push((here.ask(Command::RemoveAgent { agent: a.id.clone() }), None)); }
+                    Some(0) => { self.put(None); self.told.push((here.ask(Command::RemoveAgent { agent: a.id.clone() }), None)); }
                     Some(_) => self.remove = None,
                     None => {}
                 }
@@ -266,13 +264,9 @@ impl State {
         self.public(ui, here);
     }
 
-    /// Those that were removed here, and those the app knows by itself, also when they were removed long ago. Under their old short name, so their chats go on.
+    /// Those that were removed. They come back under their old short name, so their chats go on.
     fn gone(&mut self, ui: &mut Ui, here: &Here) {
-        // Not known yet isn't removed.
-        if !here.known.told { return; }
-        let mut all = self.gone.clone();
-        all.extend(AgentSetup::known().into_iter().filter(|k| self.gone.iter().all(|g| g.id != k.id)).map(as_line));
-        for a in all.iter().filter(|g| here.known.agents.iter().all(|a| a.id != g.id)) {
+        for a in here.known.removed.iter() {
             // Its form is open below.
             if self.form.as_ref().is_some_and(|f| f.old.as_ref().is_some_and(|o| o.id == a.id)) { continue; }
             let asked = self.back.iter().any(|b| b.0 == a.id);
@@ -376,10 +370,6 @@ impl State {
         });
     }
 }
-
-fn as_line(a: AgentSetup) -> AgentLine { AgentLine { id: a.id, name: a.name, talk: a.talk, program: a.program, args: a.args, env_names: a.env.0.into_keys().collect(), found: None, signed_in: None, tested: false, abilities: Default::default(), limits: vec![] } }
-/// An agent that isn't in the list, as it would be put back.
-fn offered(gone: &[AgentLine], id: &AgentId) -> Option<AgentLine> { gone.iter().find(|g| g.id == *id).cloned().or_else(|| AgentSetup::known().into_iter().find(|k| k.id == *id).map(as_line)) }
 
 fn saved(name: &str, r: Reply) -> Option<String> { if let Reply::AgentAdded { note: Some(n), .. } = r { Some(format!("{} is saved. Before it can work: {}", name.trim(), sentence(&n))) } else { None } }
 /// Beside what is said already.
@@ -601,7 +591,8 @@ mod tests {
         assert!(says(&h, "No luck."));
     }
 
-    fn gone(h: &mut Harness, id: &str) { Arc::make_mut(&mut h.state_mut().known.agents).retain(|a| a.id.0 != id); h.run_steps(3); }
+    /// As the view tells it.
+    fn gone(h: &mut Harness, n: usize) { let k = &mut h.state_mut().known; let a = Arc::make_mut(&mut k.agents).remove(n); Arc::make_mut(&mut k.removed).push(a); h.run_steps(3); }
 
     #[test]
     fn a_removed_agent_is_put_back_as_it_was() {
@@ -610,33 +601,20 @@ mod tests {
         let was = h.state().known.agents[1].clone();
         change(&mut h, 1); click(&mut h, "Remove"); click(&mut h, "Remove");
         assert!(h.query_by_label("Put back").is_none(), "it is still there");
-        gone(&mut h, "grok");
+        gone(&mut h, 1);
         picture(&mut h, "gone", 900, 700, TextSize::Normal);
         picture(&mut h, "gone-narrow", 330, 700, TextSize::Normal);
         click(&mut h, "Put back");
-        // As it was here, and not as the app would begin with it.
         let agent = AgentSetup { id: was.id, name: was.name, talk: was.talk, program: was.program, args: was.args, env: Env::default() };
         assert_eq!(told(&h).last(), Some(&Command::AddAgent { agent, change: false, keep: vec![] }));
         assert!(h.query_by_label("Put back").is_none() && says(&h, "Starting it once"));
         let id = h.state().state.back[0].1;
         refuses(&mut h, id);
-        assert!(says(&h, "Grok: No luck.") && h.query_by_label("Put back").is_some());
-    }
-
-    #[test]
-    fn one_the_app_knows_is_offered_also_when_it_was_removed_long_ago() {
-        let mut known = scene::known(false);
-        Arc::make_mut(&mut known.agents).clear();
-        let mut h = harness(known.clone(), 1800.0);
-        assert_eq!(h.get_all_by_label("Put back").count(), 2);
-        h.get_all_by_label("Put back").next().unwrap().click(); h.run_steps(3);
-        assert!(matches!(told(&h).last(), Some(Command::AddAgent { agent, change: false, .. }) if *agent == AgentSetup::known()[0]), "{:?}", told(&h));
+        assert!(says(&h, "Grok: No luck."));
+        click(&mut h, "Put back");
         let id = h.state().state.back[0].1;
-        answers(&mut h, id, How::Done(Reply::AgentAdded { agent: "claude".into(), note: Some("there is no program claude".into()) }));
-        assert!(says(&h, "Claude Code is saved. Before it can work: There is no program claude."));
-        // No engine told anything yet.
-        known.told = false;
-        assert!(harness(known, 1800.0).query_by_label("Put back").is_none());
+        answers(&mut h, id, How::Done(Reply::AgentAdded { agent: "grok".into(), note: Some("there is no program grok".into()) }));
+        assert!(says(&h, "Grok is saved. Before it can work: There is no program grok."));
     }
 
     #[test]
@@ -645,7 +623,7 @@ mod tests {
         Arc::make_mut(&mut known.agents)[0].env_names = vec!["KEY".into()];
         let mut h = harness(known, 1800.0);
         change(&mut h, 0); click(&mut h, "Remove"); click(&mut h, "Remove");
-        gone(&mut h, "claude");
+        gone(&mut h, 0);
         click(&mut h, "Put back");
         assert!(told(&h).len() == 1 && h.query_by_label("Put back").is_none());
         click(&mut h, "Save");

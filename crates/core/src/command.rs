@@ -36,7 +36,8 @@ pub enum FromEngine {
     Area { area: Area },
     AreaRemoved { area: AreaId },
     Agent { agent: Box<AgentLine> },
-    AgentRemoved { agent: AgentId },
+    /// `was`: how it can be put back, see [`Picture::removed`].
+    AgentRemoved { agent: AgentId, #[serde(default)] was: Option<Box<AgentLine>> },
     /// This screen was too slow, or the engine is ending. Connect again and go on from the last position.
     Bye { reason: String },
 }
@@ -89,7 +90,8 @@ pub enum Command {
     /// Tokens and limits.
     Usage { #[serde(default)] chat: Option<ChatId> },
     Agents,
-    /// It is started once and asked what it can do; one that doesn't answer isn't saved, unless it is new and one of [`AgentSetup::known`]. `change`: one of this short name may be there, and is
+    /// It is started once and asked what it can do; one that doesn't answer isn't saved, unless it is put back as it stands in
+    /// [`Picture::removed`]. `change`: one of this short name may be there, and is
     /// started like this from now on. Else it is refused, so that nobody's agent is written over unseen.
     /// `keep`: variables that aren't in its `env` and keep the value they have, as a screen is never told one. Refused when one of them isn't there;
     /// one that is there and named in neither is taken away.
@@ -219,6 +221,8 @@ pub struct Picture {
     pub areas: Vec<Area>,
     pub chats: Vec<ChatLine>,
     pub agents: Vec<AgentLine>,
+    /// Agents the app knows by itself that the user removed, as they were. [`Command::AddAgent`] puts one back; the values of its variables are gone.
+    #[serde(default)] pub removed: Vec<AgentLine>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -274,13 +278,6 @@ pub struct ChatLine {
 pub struct AgentSetup { pub id: AgentId, pub name: String, pub talk: Talk, pub program: PathBuf, #[serde(default)] pub args: Vec<String>, #[serde(default)] pub env: Env }
 
 impl AgentSetup {
-    /// Those the app knows by itself, and how to start them once they are installed. Everybody signs in to them in their own program.
-    pub fn known() -> [Self; 2] {
-        let agent = |id: &str, name: &str, talk, args: &[&str]| Self { id: id.into(), name: name.into(), talk, program: id.into(), args: args.iter().map(|a| a.to_string()).collect(), env: Env::default() };
-        [agent("claude", "Claude Code", Talk::Claude, &[]), agent("grok", "Grok Build", Talk::Acp, &["--no-auto-update", "agent", "--no-leader", "stdio"])]
-    }
-    /// Whether it is one of those, maybe under another name.
-    pub fn is_known(&self) -> bool { Self::known().into_iter().any(|k| Self { name: self.name.clone(), ..k } == *self) }
     pub fn launch(&self, cwd: PathBuf) -> Launch { Launch { program: self.program.clone(), args: self.args.clone(), env: self.env.clone(), cwd } }
     /// Whether its start command is a program that downloads the agent when it isn't there.
     pub fn may_download(&self) -> bool { downloads(&self.program) }

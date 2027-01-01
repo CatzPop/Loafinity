@@ -28,6 +28,8 @@ pub struct Known {
     pub projects: Arc<BTreeMap<ProjectId, Arc<Project>>>,
     /// With what they can do and their limits.
     pub agents: Arc<Vec<AgentLine>>,
+    /// See [`Picture::removed`]. Also others that were removed since this screen is connected.
+    pub removed: Arc<Vec<AgentLine>>,
     /// Those of [`crate::View::show`] that are there. One that was deleted is gone from here and from `chats`.
     pub open: BTreeMap<ChatId, Arc<OpenChat>>,
     /// What this screen asked, oldest first: on its way, refused, or with an answer nobody took yet.
@@ -93,7 +95,7 @@ impl Known {
             for w in writing { o.write(w); }
             (chat, Arc::new(o))
         }).collect();
-        Self { link: Link::On { engine: "made up".into() }, told: true, list: Arc::new(List::of(&chats, &projects)), chats: Arc::new(chats), projects: Arc::new(projects), agents: Arc::new(picture.agents), open, settings: Some(Arc::default()), ..Self::default() }
+        Self { link: Link::On { engine: "made up".into() }, told: true, list: Arc::new(List::of(&chats, &projects)), chats: Arc::new(chats), projects: Arc::new(projects), agents: Arc::new(picture.agents), removed: Arc::new(picture.removed), open, settings: Some(Arc::default()), ..Self::default() }
     }
 
     /// The same with something the engine didn't do.

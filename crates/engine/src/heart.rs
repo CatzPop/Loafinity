@@ -71,7 +71,7 @@ pub(crate) struct Heart {
     pub signed: HashMap<AgentId, bool>,
     /// All that were there at the start were looked for.
     looked: bool,
-    looking: bool,
+    pub(crate) looking: bool,
     /// Agents that ran or were removed since that look began: it can't tell of them.
     pub news: HashSet<AgentId>,
     /// Who asked for the agents before that. A list that is wrong for a moment would be all that `loaf agents` ever sees.
@@ -377,7 +377,7 @@ impl Heart {
         for live in live { self.tell(screen, FromEngine::Live { chat, live }); }
     }
 
-    fn picture(&self) -> loaf_store::Result<Picture> { let s = &self.store; Ok(Picture { pos: s.last_pos()?, projects: s.projects()?, areas: s.areas()?, chats: s.chats()?, agents: self.agents()? }) }
+    fn picture(&self) -> loaf_store::Result<Picture> { let s = &self.store; Ok(Picture { pos: s.last_pos()?, projects: s.projects()?, areas: s.areas()?, chats: s.chats()?, agents: self.agents()?, removed: self.gone() }) }
 
     // Agents
 
@@ -411,10 +411,13 @@ impl Heart {
     /// What such a look found.
     pub(crate) fn programs_found(&mut self, mut found: HashMap<AgentId, bool>) {
         (self.looking, self.looked) = (false, true);
+        let any = !found.is_empty();
         found.retain(|a, _| !self.news.contains(a));
         let changed: Vec<_> = found.iter().filter(|(a, f)| self.found.get(*a) != Some(f)).map(|(a, _)| a.clone()).collect();
         self.found.extend(found);
         for a in changed { self.agent_changed(&a); }
+        // One that was saved meanwhile without having run.
+        if any && self.store.agents().is_ok_and(|all| all.iter().any(|a| !self.found.contains_key(&a.setup.id))) { self.look_for_agents(); }
         for (screen, id) in std::mem::take(&mut self.want_agents) {
             let result = self.agents().map(|agents| Reply::Agents { agents }).map_err(Problem::from);
             self.tell(screen, FromEngine::Answer { id, result });

@@ -57,7 +57,7 @@ pub fn known(first: bool) -> Known {
         .map(|(n, name)| Project { id: ProjectId(id(2, n)), name: name.into(), folder: format!("projects/{}", name.to_lowercase().replace(' ', "-")).into(), trusted: true, place: n as u32, removed: false }).collect();
     let all = chats();
     let lines = all.iter().enumerate().map(|(n, c)| line(n, c)).collect();
-    let mut known = Known::made_up(Picture { pos: 0, projects, areas: vec![], chats: lines, agents }, all.into_iter().enumerate().map(|(n, c)| { let writing = if n == 2 { vec![Live::Text { block: "writing".into(), piece: WRITING.into() }] } else { vec![] }; (chat(n), events(n, c), writing) }));
+    let mut known = Known::made_up(Picture { pos: 0, projects, areas: vec![], chats: lines, agents, removed: vec![] }, all.into_iter().enumerate().map(|(n, c)| { let writing = if n == 2 { vec![Live::Text { block: "writing".into(), piece: WRITING.into() }] } else { vec![] }; (chat(n), events(n, c), writing) }));
     known.git = std::sync::Arc::new([(ProjectId(id(2, 0)), loaf_view::GitLine { changed: 3, ..Default::default() }), (ProjectId(id(2, 2)), loaf_view::GitLine { to_push: 2, ..Default::default() })].into());
     known
 }

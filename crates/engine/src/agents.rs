@@ -14,6 +14,8 @@ const END_WITHIN_MS: u64 = 2000;
 const GIVEN: &str = "given_agents";
 /// How those that were removed talked. Their chats stay, and can go on only like that.
 const REMOVED: &str = "removed_agents";
+/// Those we know that were removed, as they were. Without the values of their variables, which may be keys.
+const GONE: &str = "gone_agents";
 /// So long after it read its `spec` a keeper may take until it listens.
 const LATE: Duration = Duration::from_secs(5);
 /// So long it is tried to end an agent that was asked. Shorter than all chats get to stop.
@@ -31,6 +33,12 @@ pub(crate) enum For { /** To be saved. `change`: one of this name may be there; 
 /// An agent that is asked. `left`: it couldn't be ended, and nobody tries any more.
 pub(crate) struct Asked { pub name: String, left: bool }
 
+/// How to start those we know, once they are installed. Everybody signs in to them in their own program.
+fn known() -> [AgentSetup; 2] {
+    let agent = |id: &str, name: &str, talk, args: &[&str]| AgentSetup { id: id.into(), name: name.into(), talk, program: id.into(), args: args.iter().map(|a| a.to_string()).collect(), env: Env::default() };
+    [agent("claude", "Claude Code", Talk::Claude, &[]), agent("grok", "Grok Build", Talk::Acp, &["--no-auto-update", "agent", "--no-leader", "stdio"])]
+}
+
 impl Heart {
     /// Where new agents are asked.
     pub(crate) fn asked_in(&self) -> PathBuf { self.folder.with_file_name("ask") }
@@ -38,7 +46,7 @@ impl Heart {
     /// They are not started for it: what they can do is known from their first chat on.
     pub(crate) fn give_known_agents(&mut self) -> loaf_store::Result<()> {
         let mut given: Vec<AgentId> = self.store.setting(GIVEN)?.unwrap_or_default();
-        let new: Vec<_> = AgentSetup::known().into_iter().filter(|a| !given.contains(&a.id)).collect();
+        let new: Vec<_> = known().into_iter().filter(|a| !given.contains(&a.id)).collect();
         if new.is_empty() { return Ok(()); }
         given.extend(new.iter().map(|a| a.id.clone()));
         self.store.write(|w| {
@@ -63,6 +71,19 @@ impl Heart {
             }
         }
         Ok(old.is_some())
+    }
+    /// See [`Picture::removed`]. One that is there and can't be read wasn't removed, and isn't in it.
+    pub(crate) fn gone(&self) -> Vec<AgentLine> {
+        let (mut saved, talks) = match (self.store.setting::<BTreeMap<AgentId, AgentLine>>(GONE), self.removed()) {
+            (Ok(saved), Ok(talks)) => (saved.unwrap_or_default(), talks),
+            (Err(e), _) | (_, Err(e)) => { tracing::error!("the agents that were removed can't be read: {e}"); return vec![]; }
+        };
+        known().into_iter().filter(|k| matches!(self.store.agent(&k.id), Ok(None))).filter_map(|k| match saved.remove(&k.id) {
+            Some(was) => Some(was),
+            // Removed by an engine that didn't keep more, and with a way of talking it can't come back with.
+            None if talks.get(&k.id).is_some_and(|t| *t != k.talk) => None,
+            None => Some(AgentLine { id: k.id, name: k.name, talk: k.talk, program: k.program, args: k.args, env_names: vec![], found: None, signed_in: None, tested: false, abilities: Abilities::default(), limits: vec![] }),
+        }).collect()
     }
     fn removed(&self) -> loaf_store::Result<BTreeMap<AgentId, Talk>> { Ok(self.store.setting(REMOVED)?.unwrap_or_default()) }
 
@@ -178,9 +199,10 @@ impl Heart {
     }
 
     pub(crate) fn agent_asked(&mut self, id: CommandId, setup: AgentSetup, (change, was): (bool, Option<Vec<String>>), told: Result<Told, String>) {
-        // One we know was in the list without being asked, so it can come back like that too: its program may not be installed yet.
+        // One that is put back as it was comes back also when it doesn't answer: it may have been in the list without its program, too.
+        let back = if change { None } else { self.gone().into_iter().find(|g| is_as_it_was(g, &setup)) };
         let runs = told.is_ok();
-        let told = match told { Err(why) if !change && why != STOPPING && setup.is_known() => Ok(Told { abilities: Abilities::default(), note: Some(why) }), t => t };
+        let told = match told { Err(why) if back.is_some() && why != STOPPING => Ok(Told { abilities: Abilities::default(), note: Some(why) }), t => t };
         // Things may have changed meanwhile.
         let told = told.map_err(|why| Problem::Failed { text: format!("the agent wasn't saved: {why}") }).and_then(|t| {
             let there = self.may_save(&setup, change)?;
@@ -197,10 +219,10 @@ impl Heart {
         let abilities = match old {
             Ok(Some(a)) if note.is_some() && same_program(&a.setup, &setup) => without_sign_in(abilities, a.abilities),
             Ok(Some(a)) if a.setup == setup => abilities.after(&a.abilities),
-            _ => abilities,
+            _ => match &back { Some(b) if note.is_some() => without_sign_in(abilities, b.abilities.clone()), Some(b) => abilities.after(&b.abilities), None => abilities },
         };
         let reply = Reply::AgentAdded { agent: setup.id.clone(), note };
-        let saved = self.store.write(|w| { w.save_agent(&setup)?; w.set_abilities(&setup.id, &abilities)?; w.command_done(id, now(), &Ok(reply.clone()))?; mark_chats(w, &setup.id) });
+        let saved = self.store.write(|w| { w.save_agent(&setup)?; w.set_abilities(&setup.id, &abilities)?; if back.is_some_and(|b| b.tested) { w.set_tested(&setup.id, true)?; } w.command_done(id, now(), &Ok(reply.clone()))?; mark_chats(w, &setup.id) });
         match saved { Ok(marked) => for c in marked { self.line_changed(c); }, Err(e) => return self.finish(id, Err(e.into())) }
         if !same { self.signed.remove(&setup.id); }
         if runs { self.is_found(&setup.id); } else { self.look_for_agents(); }
@@ -242,11 +264,18 @@ impl Heart {
         if self.runs_a_chat(agent)? { return Err(failed("a chat with this agent is running; close the chat first")); }
         let mut removed = self.removed()?;
         if let Ok(Some(a)) = self.store.agent(agent) { removed.insert(agent.clone(), a.setup.talk); }
-        self.done(id, |w| { w.remove_agent(agent)?; w.set_setting(REMOVED, &removed) })?;
+        let was = self.agents()?.into_iter().find(|a| a.id == *agent).map(|a| AgentLine { found: None, signed_in: None, limits: vec![], ..a });
+        // What can't be read isn't written over.
+        let gone = match (&was, self.store.setting::<BTreeMap<AgentId, AgentLine>>(GONE)) {
+            (Some(a), Ok(gone)) if known().iter().any(|k| k.id == *agent) => { let mut gone = gone.unwrap_or_default(); gone.insert(agent.clone(), a.clone()); Some(gone) }
+            _ => None,
+        };
+        self.done(id, |w| { w.remove_agent(agent)?; if let Some(g) = &gone { w.set_setting(GONE, g)?; } w.set_setting(REMOVED, &removed) })?;
         self.found.remove(agent);
         self.signed.remove(agent);
         self.news.insert(agent.clone());
-        self.tell_all(&FromEngine::AgentRemoved { agent: agent.clone() });
+        let was = was.or_else(|| self.gone().into_iter().find(|g| g.id == *agent)).map(Box::new);
+        self.tell_all(&FromEngine::AgentRemoved { agent: agent.clone(), was });
         Ok(Reply::Ok)
     }
 }
@@ -259,6 +288,9 @@ fn same_program(a: &AgentSetup, b: &AgentSetup) -> bool { a.talk == b.talk && a.
 
 /// Whether what its program said of the sign-in holds for both.
 fn same_account(a: &AgentSetup, b: &AgentSetup) -> bool { a.talk == b.talk && a.program == b.program && a.env == b.env }
+
+/// Maybe under another name, and with other values.
+fn is_as_it_was(was: &AgentLine, a: &AgentSetup) -> bool { was.id == a.id && was.talk == a.talk && was.program == a.program && was.args == a.args && was.env_names.iter().eq(a.env.0.keys()) }
 
 /// What an agent tells before the user has signed in, with what only an open chat shows as it was known before.
 fn without_sign_in(new: Abilities, old: Abilities) -> Abilities {
@@ -514,19 +546,54 @@ mod tests {
         assert!(!there(&h));
     }
 
-    /// As they were put in the list at first: nobody asked them then either.
     #[tokio::test]
     async fn one_we_know_comes_back_also_when_it_does_not_answer() {
         let dir = tempfile::tempdir().unwrap();
         let options = Options { data: dir.path().into(), pipe: String::new(), keeper: PathBuf::new(), idle: Duration::ZERO, keep_logs: Duration::ZERO, stop_within: Duration::ZERO, memory: 0, version: "1".into() };
         let mut h = Heart::new(Store::open(dir.path().join("history.db")).unwrap(), channel(1).0, &options, Err("none".into()));
-        let [claude, grok] = AgentSetup::known();
+        let [claude, grok] = known();
         let add = |h: &mut Heart, s: &AgentSetup, change, why: &str| { h.agent_asked(CommandId::new(), s.clone(), (change, None), Err(why.into())); h.store.agent(&s.id).unwrap().map(|a| a.setup) };
+        let gone = |h: &Heart| h.gone().into_iter().map(|a| (a.id.0, a.name, a.env_names)).collect::<Vec<_>>();
         assert_eq!(add(&mut h, &claude, false, STOPPING), None);
         assert_eq!(add(&mut h, &claude, true, "no program"), None);
         assert_eq!(add(&mut h, &AgentSetup { args: vec!["more".into()], ..claude.clone() }, false, "no program"), None, "not as we know it");
         let named = AgentSetup { name: "Mine".into(), ..claude };
         for a in [named, grok] { assert_eq!(add(&mut h, &a, false, "no program").as_ref(), Some(&a)); assert_eq!(h.found.get(&a.id), None, "nobody knows yet whether it is there"); }
+        assert_eq!(gone(&h), []);
+
+        // Set up in the user's own way, and tried. All of it is known again but the key.
+        let own = AgentSetup { program: "tools/claude".into(), env: Env([("KEY".to_string(), "very secret".to_string())].into()), ..known()[0].clone() };
+        let abilities = Abilities { models: vec![Model { id: "m".into(), ..Model::default() }], ..Abilities::default() };
+        h.agent_asked(CommandId::new(), own.clone(), (true, None), Ok(Told { abilities: abilities.clone(), note: None }));
+        h.set_tested(CommandId::new(), &own.id, true).unwrap();
+        h.remove_agent(CommandId::new(), &own.id).unwrap();
+        assert_eq!(gone(&h), [("claude".to_string(), "Claude Code".to_string(), vec!["KEY".to_string()])]);
+        assert!(!h.store.setting::<serde_json::Value>(GONE).unwrap().unwrap().to_string().contains("very secret"));
+        assert_eq!(add(&mut h, &own, false, "no program").as_ref(), Some(&own));
+        let a = h.store.agent(&own.id).unwrap().unwrap();
+        assert_eq!((a.tested, a.abilities), (true, abilities));
+
+        // Removed by an engine before this one, which kept only how it talked.
+        h.remove_agent(CommandId::new(), &own.id).unwrap();
+        for (talk, offered) in [(Talk::Claude, 1), (Talk::Acp, 0)] {
+            h.store.write(|w| { w.set_setting(GONE, &BTreeMap::<AgentId, AgentLine>::new())?; w.set_setting(REMOVED, &BTreeMap::from([(own.id.clone(), talk)])) }).unwrap();
+            assert_eq!(gone(&h).len(), offered, "{talk:?}");
+        }
+    }
+
+    /// The look that runs began before it was there.
+    #[tokio::test]
+    async fn one_that_was_saved_without_an_answer_is_looked_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let options = Options { data: dir.path().into(), pipe: String::new(), keeper: PathBuf::new(), idle: Duration::ZERO, keep_logs: Duration::ZERO, stop_within: Duration::ZERO, memory: 0, version: "1".into() };
+        let mut h = Heart::new(Store::open(dir.path().join("history.db")).unwrap(), channel(1).0, &options, Err("none".into()));
+        h.agent_asked(CommandId::new(), setup("x"), (false, None), Ok(Told { abilities: Abilities::default(), note: None }));
+        h.look_for_agents();
+        h.agent_asked(CommandId::new(), known()[1].clone(), (false, None), Err("no program".into()));
+        h.programs_found([("x".into(), true)].into());
+        assert!(h.looking, "nobody looks for it");
+        h.programs_found([("x".into(), true), ("grok".into(), false)].into());
+        assert_eq!((h.looking, h.found.get(&"grok".into())), (false, Some(&false)));
     }
 
     #[tokio::test]

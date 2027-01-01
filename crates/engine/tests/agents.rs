@@ -203,7 +203,7 @@ async fn claude_and_grok_are_there_and_one_that_was_removed_stays_away() {
     let mut s = Screen::new(&w, vec![]).await;
     let (id, remove) = (CommandId::new(), Command::RemoveAgent { agent: "grok".into() });
     for _ in 0..2 { assert_eq!(s.ask_as(id, remove.clone()).await, Ok(Reply::Ok)); }
-    assert_eq!(s.told.iter().filter(|m| matches!(m, FromEngine::AgentRemoved { agent } if agent.0 == "grok")).count(), 1);
+    assert_eq!(s.told.iter().filter(|m| matches!(m, FromEngine::AgentRemoved { agent, was: Some(_) } if agent.0 == "grok")).count(), 1);
     assert!(matches!(s.ask(remove).await, Err(Problem::NotThere { .. })));
     let bad = AgentSetup { id: "a b".into(), name: "x".into(), talk: Talk::Acp, program: "x".into(), args: vec![], env: Env::default() };
     assert!(s.ask(Command::AddAgent { agent: bad, change: false, keep: vec![] }).await.is_err());
