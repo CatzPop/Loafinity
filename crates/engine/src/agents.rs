@@ -74,11 +74,11 @@ impl Heart {
     }
     /// See [`Picture::removed`]. One that is there and can't be read wasn't removed, and isn't in it.
     pub(crate) fn gone(&self) -> Vec<AgentLine> {
-        let (mut saved, talks) = match (self.store.setting::<BTreeMap<AgentId, AgentLine>>(GONE), self.removed()) {
+        let (mut saved, talks) = match (self.store.setting::<BTreeMap<AgentId, serde_json::Value>>(GONE), self.removed()) {
             (Ok(saved), Ok(talks)) => (saved.unwrap_or_default(), talks),
             (Err(e), _) | (_, Err(e)) => { tracing::error!("the agents that were removed can't be read: {e}"); return vec![]; }
         };
-        known().into_iter().filter(|k| matches!(self.store.agent(&k.id), Ok(None))).filter_map(|k| match saved.remove(&k.id) {
+        known().into_iter().filter(|k| matches!(self.store.agent(&k.id), Ok(None))).filter_map(|k| match saved.remove(&k.id).and_then(|v| serde_json::from_value::<AgentLine>(v).inspect_err(|e| tracing::error!("how {} was set up can't be read: {e}", k.id)).ok()) {
             Some(was) => Some(was),
             // Removed by an engine that didn't keep more, and with a way of talking it can't come back with.
             None if talks.get(&k.id).is_some_and(|t| *t != k.talk) => None,
@@ -265,9 +265,12 @@ impl Heart {
         let mut removed = self.removed()?;
         if let Ok(Some(a)) = self.store.agent(agent) { removed.insert(agent.clone(), a.setup.talk); }
         let was = self.agents()?.into_iter().find(|a| a.id == *agent).map(|a| AgentLine { found: None, signed_in: None, limits: vec![], ..a });
-        // What can't be read isn't written over.
-        let gone = match (&was, self.store.setting::<BTreeMap<AgentId, AgentLine>>(GONE)) {
-            (Some(a), Ok(gone)) if known().iter().any(|k| k.id == *agent) => { let mut gone = gone.unwrap_or_default(); gone.insert(agent.clone(), a.clone()); Some(gone) }
+        let gone = match &was {
+            // What can't be read isn't written over. The others stay as they are, also when only another engine understands them.
+            Some(a) if known().iter().any(|k| k.id == *agent) => match (self.store.setting::<BTreeMap<AgentId, serde_json::Value>>(GONE), serde_json::to_value(a)) {
+                (Ok(gone), Ok(a)) => { let mut gone = gone.unwrap_or_default(); gone.insert(agent.clone(), a); Some(gone) }
+                (gone, _) => { tracing::error!("how {agent} was set up isn't kept: {:?}", gone.err()); None }
+            },
             _ => None,
         };
         self.done(id, |w| { w.remove_agent(agent)?; if let Some(g) = &gone { w.set_setting(GONE, g)?; } w.set_setting(REMOVED, &removed) })?;
@@ -579,6 +582,12 @@ mod tests {
             h.store.write(|w| { w.set_setting(GONE, &BTreeMap::<AgentId, AgentLine>::new())?; w.set_setting(REMOVED, &BTreeMap::from([(own.id.clone(), talk)])) }).unwrap();
             assert_eq!(gone(&h).len(), offered, "{talk:?}");
         }
+        // One that only another engine understands hides no other one, and stays as it is.
+        let strange = serde_json::json!({ "talk": "new" });
+        h.store.write(|w| { w.set_setting(GONE, &BTreeMap::from([("claude", &strange)]))?; w.set_setting(REMOVED, &BTreeMap::<AgentId, Talk>::new()) }).unwrap();
+        h.remove_agent(CommandId::new(), &"grok".into()).unwrap();
+        assert_eq!(gone(&h).into_iter().map(|g| g.0).collect::<Vec<_>>(), ["claude", "grok"]);
+        assert_eq!(h.store.setting::<BTreeMap<String, serde_json::Value>>(GONE).unwrap().unwrap()["claude"], strange);
     }
 
     /// The look that runs began before it was there.
