@@ -34,6 +34,10 @@ pub struct State {
     checks: Vec<(AgentId, CommandId)>,
     /// The agent that is to be removed, when the user says so once more.
     remove: Option<AgentId>,
+    /// Those that were removed here, as they were.
+    gone: Vec<AgentLine>,
+    /// Those that are being put back.
+    back: Vec<(AgentId, CommandId)>,
     public: Option<CommandId>,
     look_for: String,
     /// Something to say about an agent, until the next click there.
@@ -185,6 +189,13 @@ impl State {
             say(note, match a { Ok(_) => format!("{name} answers."), Err(why) => format!("{name}: {why}") });
             false
         });
+        self.back.retain(|(agent, id)| {
+            let Some(a) = answer(here, *id) else { return true };
+            here.forget(*id);
+            let name = offered(&self.gone, agent).map_or_else(|| agent.0.clone(), |a| a.name);
+            if let Some(w) = match a { Ok(r) => saved(&name, r), Err(why) => Some(format!("{name}: {why}")) } { say(note, w); }
+            false
+        });
         // Not known at all: the view has it only in its next picture.
         self.told.retain(|(id, name)| {
             let Some(a) = answer(here, *id) else { return true };
@@ -225,7 +236,7 @@ impl State {
             if self.form.is_none() { continue; }
             if self.remove.as_ref() == Some(&a.id) {
                 match notice(ui, "Remove this agent? Its chats stay, but can't go on without it.", &[(Kind::Normal, "Remove"), (Kind::Main, "Keep")]) {
-                    Some(0) => { self.put(None); self.told.push((here.ask(Command::RemoveAgent { agent: a.id.clone() }), None)); }
+                    Some(0) => { self.put(None); self.gone.retain(|g| g.id != a.id); self.gone.push(a.clone()); self.told.push((here.ask(Command::RemoveAgent { agent: a.id.clone() }), None)); }
                     Some(_) => self.remove = None,
                     None => {}
                 }
@@ -239,6 +250,7 @@ impl State {
             }
             ui.add_space(12.0);
         }
+        self.gone(ui, here);
         // One that lost its agent has no line to stand under. What was typed stays.
         if self.form.as_ref().is_some_and(|f| f.old.is_none() || f.lost(&here.known.agents)) { rule(ui); self.form(ui, here); return; }
         let add = line(ui, "add", |ui| { ui.label(side("Any agent that speaks ACP can be added with its name and start command.")); }, |ui| {
@@ -252,6 +264,29 @@ impl State {
             match self.public.take() { Some(id) => here.forget(id), None => self.public = Some(here.ask(Command::PublicAgents)) }
         }
         self.public(ui, here);
+    }
+
+    /// Those that were removed here, and those the app knows by itself, also when they were removed long ago. Under their old short name, so their chats go on.
+    fn gone(&mut self, ui: &mut Ui, here: &Here) {
+        // Not known yet isn't removed.
+        if !here.known.told { return; }
+        let mut all = self.gone.clone();
+        all.extend(AgentSetup::known().into_iter().filter(|k| self.gone.iter().all(|g| g.id != k.id)).map(as_line));
+        for a in all.iter().filter(|g| here.known.agents.iter().all(|a| a.id != g.id)) {
+            // Its form is open below.
+            if self.form.as_ref().is_some_and(|f| f.old.as_ref().is_some_and(|o| o.id == a.id)) { continue; }
+            let asked = self.back.iter().any(|b| b.0 == a.id);
+            let clicked = line(ui, ("gone", &a.id.0), |ui| {
+                ui.label(text(&a.name));
+                ui.label(side(if asked { "Starting it once to ask what it can do" } else { "Removed. Its chats can go on when it is back." }));
+            }, |ui| !asked && button(ui, Kind::Small, "Put back").clicked());
+            if !clicked { continue; }
+            // The values of its variables went with it, so they have to be typed again.
+            if !a.env_names.is_empty() { self.put(Some(Form::of(a))); continue; }
+            self.note = None;
+            let agent = AgentSetup { id: a.id.clone(), name: a.name.clone(), talk: a.talk, program: a.program.clone(), args: a.args.clone(), env: Env::default() };
+            self.back.push((a.id.clone(), here.ask(Command::AddAgent { agent, change: false, keep: vec![] })));
+        }
     }
 
     fn public(&mut self, ui: &mut Ui, here: &Here) {
@@ -286,7 +321,7 @@ impl State {
             ui.spacing_mut().item_spacing.y = 10.0;
             for a in &f.about { ui.label(side(a)); }
             let lost = f.lost(&here.known.agents);
-            if lost { ui.label(side("This agent was removed meanwhile. When you save it, it is added again.")); }
+            if lost { ui.label(side("This agent was removed. When you save it, it is added again.")); }
             let saving = f.saving.is_some();
             ui.add_enabled_ui(!saving, |ui| {
                 let name = Input { id: Id::new("agent name"), hint: "Name", lines: 0, enter_ends: true }.show(ui, &mut f.name);
@@ -341,6 +376,10 @@ impl State {
         });
     }
 }
+
+fn as_line(a: AgentSetup) -> AgentLine { AgentLine { id: a.id, name: a.name, talk: a.talk, program: a.program, args: a.args, env_names: a.env.0.into_keys().collect(), found: None, signed_in: None, tested: false, abilities: Default::default(), limits: vec![] } }
+/// An agent that isn't in the list, as it would be put back.
+fn offered(gone: &[AgentLine], id: &AgentId) -> Option<AgentLine> { gone.iter().find(|g| g.id == *id).cloned().or_else(|| AgentSetup::known().into_iter().find(|k| k.id == *id).map(as_line)) }
 
 fn saved(name: &str, r: Reply) -> Option<String> { if let Reply::AgentAdded { note: Some(n), .. } = r { Some(format!("{} is saved. Before it can work: {}", name.trim(), sentence(&n))) } else { None } }
 /// Beside what is said already.
@@ -534,7 +573,7 @@ mod tests {
         write(&mut h, "agent name", "Grok 2");
         Arc::make_mut(&mut h.state_mut().known.agents).retain(|a| a.id.0 != "grok");
         h.run_steps(3);
-        assert!(says(&h, "removed meanwhile"));
+        assert!(says(&h, "This agent was removed."));
         change(&mut h, 0);
         assert!(says(&h, "Save this first, or cancel it."));
         click(&mut h, "Save");
@@ -560,6 +599,60 @@ mod tests {
         let id = h.state().state.told[0].0;
         refuses(&mut h, id);
         assert!(says(&h, "No luck."));
+    }
+
+    fn gone(h: &mut Harness, id: &str) { Arc::make_mut(&mut h.state_mut().known.agents).retain(|a| a.id.0 != id); h.run_steps(3); }
+
+    #[test]
+    fn a_removed_agent_is_put_back_as_it_was() {
+        let mut h = page();
+        assert!(h.query_by_label("Put back").is_none());
+        let was = h.state().known.agents[1].clone();
+        change(&mut h, 1); click(&mut h, "Remove"); click(&mut h, "Remove");
+        assert!(h.query_by_label("Put back").is_none(), "it is still there");
+        gone(&mut h, "grok");
+        picture(&mut h, "gone", 900, 700, TextSize::Normal);
+        picture(&mut h, "gone-narrow", 330, 700, TextSize::Normal);
+        click(&mut h, "Put back");
+        // As it was here, and not as the app would begin with it.
+        let agent = AgentSetup { id: was.id, name: was.name, talk: was.talk, program: was.program, args: was.args, env: Env::default() };
+        assert_eq!(told(&h).last(), Some(&Command::AddAgent { agent, change: false, keep: vec![] }));
+        assert!(h.query_by_label("Put back").is_none() && says(&h, "Starting it once"));
+        let id = h.state().state.back[0].1;
+        refuses(&mut h, id);
+        assert!(says(&h, "Grok: No luck.") && h.query_by_label("Put back").is_some());
+    }
+
+    #[test]
+    fn one_the_app_knows_is_offered_also_when_it_was_removed_long_ago() {
+        let mut known = scene::known(false);
+        Arc::make_mut(&mut known.agents).clear();
+        let mut h = harness(known.clone(), 1800.0);
+        assert_eq!(h.get_all_by_label("Put back").count(), 2);
+        h.get_all_by_label("Put back").next().unwrap().click(); h.run_steps(3);
+        assert!(matches!(told(&h).last(), Some(Command::AddAgent { agent, change: false, .. }) if *agent == AgentSetup::known()[0]), "{:?}", told(&h));
+        let id = h.state().state.back[0].1;
+        answers(&mut h, id, How::Done(Reply::AgentAdded { agent: "claude".into(), note: Some("there is no program claude".into()) }));
+        assert!(says(&h, "Claude Code is saved. Before it can work: There is no program claude."));
+        // No engine told anything yet.
+        known.told = false;
+        assert!(harness(known, 1800.0).query_by_label("Put back").is_none());
+    }
+
+    #[test]
+    fn the_values_of_a_removed_agent_are_typed_again() {
+        let mut known = scene::known(false);
+        Arc::make_mut(&mut known.agents)[0].env_names = vec!["KEY".into()];
+        let mut h = harness(known, 1800.0);
+        change(&mut h, 0); click(&mut h, "Remove"); click(&mut h, "Remove");
+        gone(&mut h, "claude");
+        click(&mut h, "Put back");
+        assert!(told(&h).len() == 1 && h.query_by_label("Put back").is_none());
+        click(&mut h, "Save");
+        assert!(says(&h, "Type the value of KEY again"));
+        write(&mut h, "agent env", "KEY=1");
+        click(&mut h, "Save");
+        assert!(matches!(told(&h).last(), Some(Command::AddAgent { agent, change: false, .. }) if agent.id.0 == "claude" && agent.env.0["KEY"] == "1"), "{:?}", told(&h));
     }
 
     #[test]

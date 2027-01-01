@@ -31,12 +31,6 @@ pub(crate) enum For { /** To be saved. `change`: one of this name may be there; 
 /// An agent that is asked. `left`: it couldn't be ended, and nobody tries any more.
 pub(crate) struct Asked { pub name: String, left: bool }
 
-/// How to start those we know, once they are installed. Everybody signs in to them in their own program.
-fn known() -> [AgentSetup; 2] {
-    let agent = |id: &str, name: &str, talk, args: &[&str]| AgentSetup { id: id.into(), name: name.into(), talk, program: id.into(), args: args.iter().map(|a| a.to_string()).collect(), env: Env::default() };
-    [agent("claude", "Claude Code", Talk::Claude, &[]), agent("grok", "Grok Build", Talk::Acp, &["--no-auto-update", "agent", "--no-leader", "stdio"])]
-}
-
 impl Heart {
     /// Where new agents are asked.
     pub(crate) fn asked_in(&self) -> PathBuf { self.folder.with_file_name("ask") }
@@ -44,7 +38,7 @@ impl Heart {
     /// They are not started for it: what they can do is known from their first chat on.
     pub(crate) fn give_known_agents(&mut self) -> loaf_store::Result<()> {
         let mut given: Vec<AgentId> = self.store.setting(GIVEN)?.unwrap_or_default();
-        let new: Vec<_> = known().into_iter().filter(|a| !given.contains(&a.id)).collect();
+        let new: Vec<_> = AgentSetup::known().into_iter().filter(|a| !given.contains(&a.id)).collect();
         if new.is_empty() { return Ok(()); }
         given.extend(new.iter().map(|a| a.id.clone()));
         self.store.write(|w| {
@@ -184,6 +178,9 @@ impl Heart {
     }
 
     pub(crate) fn agent_asked(&mut self, id: CommandId, setup: AgentSetup, (change, was): (bool, Option<Vec<String>>), told: Result<Told, String>) {
+        // One we know was in the list without being asked, so it can come back like that too: its program may not be installed yet.
+        let runs = told.is_ok();
+        let told = match told { Err(why) if !change && why != STOPPING && setup.is_known() => Ok(Told { abilities: Abilities::default(), note: Some(why) }), t => t };
         // Things may have changed meanwhile.
         let told = told.map_err(|why| Problem::Failed { text: format!("the agent wasn't saved: {why}") }).and_then(|t| {
             let there = self.may_save(&setup, change)?;
@@ -206,7 +203,7 @@ impl Heart {
         let saved = self.store.write(|w| { w.save_agent(&setup)?; w.set_abilities(&setup.id, &abilities)?; w.command_done(id, now(), &Ok(reply.clone()))?; mark_chats(w, &setup.id) });
         match saved { Ok(marked) => for c in marked { self.line_changed(c); }, Err(e) => return self.finish(id, Err(e.into())) }
         if !same { self.signed.remove(&setup.id); }
-        self.is_found(&setup.id);
+        if runs { self.is_found(&setup.id); } else { self.look_for_agents(); }
         self.agent_changed(&setup.id);
         self.answer(id, Ok(reply));
     }
@@ -515,6 +512,21 @@ mod tests {
         h.remove_agent(CommandId::new(), &"x".into()).unwrap();
         h.agent_asked(CommandId::new(), setup("x"), (true, Some(vec![])), told());
         assert!(!there(&h));
+    }
+
+    /// As they were put in the list at first: nobody asked them then either.
+    #[tokio::test]
+    async fn one_we_know_comes_back_also_when_it_does_not_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let options = Options { data: dir.path().into(), pipe: String::new(), keeper: PathBuf::new(), idle: Duration::ZERO, keep_logs: Duration::ZERO, stop_within: Duration::ZERO, memory: 0, version: "1".into() };
+        let mut h = Heart::new(Store::open(dir.path().join("history.db")).unwrap(), channel(1).0, &options, Err("none".into()));
+        let [claude, grok] = AgentSetup::known();
+        let add = |h: &mut Heart, s: &AgentSetup, change, why: &str| { h.agent_asked(CommandId::new(), s.clone(), (change, None), Err(why.into())); h.store.agent(&s.id).unwrap().map(|a| a.setup) };
+        assert_eq!(add(&mut h, &claude, false, STOPPING), None);
+        assert_eq!(add(&mut h, &claude, true, "no program"), None);
+        assert_eq!(add(&mut h, &AgentSetup { args: vec!["more".into()], ..claude.clone() }, false, "no program"), None, "not as we know it");
+        let named = AgentSetup { name: "Mine".into(), ..claude };
+        for a in [named, grok] { assert_eq!(add(&mut h, &a, false, "no program").as_ref(), Some(&a)); assert_eq!(h.found.get(&a.id), None, "nobody knows yet whether it is there"); }
     }
 
     #[tokio::test]
