@@ -144,6 +144,7 @@ pub fn question<R>(ui: &mut Ui, asks: &str, command: Option<&str>, add: impl FnO
 fn boxed(edge: Color32, high: i8) -> Frame { Frame::new().stroke(thin(edge)).corner_radius(8).inner_margin(Margin::symmetric(16, high)) }
 
 /// Something the user should know, with at most a few buttons on the right: "Stopped when the PC restarted." and "Continue". Gives the one that is clicked.
+/// It often comes where the user just clicked, so the second half of a double click is no answer: for a moment a click on that same spot counts for nothing.
 pub fn notice(ui: &mut Ui, words: &str, buttons: &[(Kind, &str)]) -> Option<usize> {
     boxed(EDGE, 12).show(ui, |ui| {
         let sizes: Vec<_> = buttons.iter().map(|(kind, b)| controls::button_size(ui, *kind, b)).collect();
@@ -152,13 +153,23 @@ pub fn notice(ui: &mut Ui, words: &str, buttons: &[(Kind, &str)]) -> Option<usiz
         let high = sizes.iter().map(|s| s.y).fold(words.size().y, f32::max);
         let (rect, all) = ui.allocate_exact_size(vec2(ui.available_width(), high), Sense::hover());
         set(ui, pos2(rect.left(), rect.center().y - words.size().y / 2.0), words);
+        let (id, frame, at) = (all.id.with("came"), ui.ctx().cumulative_frame_nr(), ui.input(|i| i.pointer.interact_pos()));
+        let mut came = ui.data(|d| d.get_temp::<Came>(id)).filter(|c| c.frame + 1 >= frame).unwrap_or(Came { time: now(ui), frame, at });
+        came.frame = frame;
+        ui.data_mut(|d| d.insert_temp(id, came));
+        let too_soon = now(ui) - came.time < UNREAD && came.at.zip(at).is_some_and(|(a, b)| a.distance(b) < 8.0);
         let mut x = rect.right() - taken + GAP;
         let mut clicked = None;
         for (n, ((kind, b), size)) in buttons.iter().zip(sizes).enumerate() {
             let place = Rect::from_min_size(pos2(x, rect.center().y - size.y / 2.0), size);
-            if controls::button_at(ui, all.id.with(n), place, *kind, b).clicked() { clicked = Some(n); }
+            if controls::button_at(ui, all.id.with(n), place, *kind, b).clicked() && !too_soon { clicked = Some(n); }
             x += size.x + GAP;
         }
         clicked
     }).inner
 }
+/// Longer than the slowest double click Windows lets one set, 0.9 seconds.
+const UNREAD: f64 = 1.0;
+/// When a [`notice`] came, the last frame it was there, and where the mouse was when it came.
+#[derive(Clone, Copy)]
+struct Came { time: f64, frame: u64, at: Option<egui::Pos2> }

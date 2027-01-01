@@ -1,6 +1,6 @@
 //! The frame with made-up chats: what the keyboard and the mouse do, what is told to the engine, and what comes back. No window, no engine.
 
-use egui::{Event, Key, Modifiers, Pos2, RawInput, Rect, accesskit::Role, vec2};
+use egui::{Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, accesskit::Role, vec2};
 use egui_kittest::kittest::Queryable;
 use loaf_core::command::Command;
 use loaf_core::{command::Problem, ids::CommandId, status::ChatState};
@@ -128,6 +128,27 @@ fn the_bar_renames_puts_away_and_deletes() {
     more(&mut h, "Close chat");
     assert!(told(&h).contains(&Command::Close { chat: chat(0) }));
     assert_eq!(open(&mut h), [chat(1).0], "on to the next");
+}
+
+/// "Delete" of the question comes to stand under "Delete" of the list.
+#[test]
+fn a_double_click_on_delete_only_asks() {
+    fn click_at(h: &mut Harness, at: Pos2) {
+        for pressed in [true, false] { h.event(Event::PointerMoved(at)); h.event(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }); h.run_steps(1); }
+    }
+    let deletes = |h: &Harness| told(h).iter().any(|c| matches!(c, Command::Delete { .. }));
+    let mut h = scene("wants-to-run");
+    click(&mut h, "More");
+    let word = h.get_by_label("Delete").rect().left_center() + vec2(22.0, -3.0);
+    click_at(&mut h, word);
+    h.run_steps(1);
+    assert!(h.get_by_role_and_label(Role::Button, "Delete").rect().contains(word), "else this tests nothing");
+    click_at(&mut h, word);
+    assert!(!deletes(&h));
+    h.get_by_role_and_label(Role::Button, "Keep");
+    h.run_steps(10);
+    click_at(&mut h, word);
+    assert!(deletes(&h), "who has had time to read it may click there");
 }
 
 #[test]
