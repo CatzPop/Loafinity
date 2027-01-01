@@ -172,7 +172,11 @@ impl State {
                 f.picture = image.map(|image| { let kind = image.mime.clone(); Picture::Adding(here.ask(Command::AddImage { image }), kind) });
             }
             News::SignIn(agent, Ok(())) => { self.signed_over(&agent); self.look(here, agent); }
-            News::SignIn(agent, Err(why)) => { if let Some(s) = self.signed.get_mut(&agent) { (s.goes_on, s.silent) = (false, 0); } self.looks.insert(agent, Look::Failed(format!("No terminal could be opened: {why}."))); }
+            News::SignIn(agent, Err(why)) => {
+                // There is no sign-in, and what stands there now may say how to do it by hand: no answer may take that away.
+                if let Some(s) = self.signed.get_mut(&agent) { (s.goes_on, s.silent, s.began) = (false, 0, None); if let Some(id) = s.quiet.take() { here.forget(id); } }
+                self.looks.insert(agent, Look::Failed(format!("No terminal could be opened: {why}.")));
+            }
         } }
         let dropped: Vec<_> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
         if here.page == Page::NewChat && !here.first && !dropped.is_empty() { self.attach(ctx, dropped); }
@@ -982,6 +986,19 @@ pub(crate) mod tests {
         h.get_by_label("Signed in");
         wait(&mut h, LATER);
         assert_eq!(asks(&h), before + usize::from(TRIES) + 2, "a yes is enough");
+    }
+
+    #[test]
+    fn how_to_sign_in_by_hand_stays() {
+        let mut h = world(State::default(), true, State::show);
+        h.state_mut().state.looks.insert("claude".into(), Look::Failed("Refused.".into()));
+        *signed(&mut h) = Signed { says: Some(true), goes_on: true, began: Some(0.0), quiet_at: -REFUSED, ..Signed::default() };
+        says(&mut h, Some(true));
+        let out = signed(&mut h).quiet.expect("it is asked at once");
+        news(&mut h, News::SignIn("claude".into(), Err("there is none. Run this".into())));
+        answer(out, failed("Refused. Still.")); wait(&mut h, LATER);
+        h.get_by_label_contains("Run this");
+        assert_eq!(looks(&h).len(), 1);
     }
 
     /// Its program says yes, and its server refuses: so what it says doesn't change with a new sign-in.
