@@ -14,9 +14,7 @@ use loaf_look::*;
 use loaf_view::How;
 use serde::{Deserialize, Serialize};
 use std::{collections::{BTreeMap, BTreeSet}, path::PathBuf, pin::Pin, sync::{Arc, Mutex, PoisonError}};
-use std::{process, time::Duration};
-#[cfg(unix)]
-use std::time::Instant;
+use std::{process, time::{Duration, Instant}};
 
 /// The setting that holds [`Wants`].
 const LAST: &str = "new_chat";
@@ -24,6 +22,8 @@ const LAST: &str = "new_chat";
 const FIRST: f32 = 620.0;
 /// Who isn't signed in is asked about again after so many seconds, as long as the page is looked at or a sign-in goes on.
 const AGAIN: f64 = 2.0;
+/// The same after no answer, as on a busy PC or from an old program.
+const LATER: f64 = 30.0;
 
 /// What was chosen for the last chat; the next one begins with it.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -63,9 +63,10 @@ enum Look { Asking(CommandId), Fine, Failed(String) }
 /// What comes from outside the window, on a thread of its own.
 enum News { Folder(Option<PathBuf>), Files(Vec<PathBuf>), /** `None`: it is no picture. */ Picture(PathBuf, Option<ImageData>), SignIn(AgentId, Result<(), String>), Signed(AgentId, Option<bool>) }
 
-/// Whether the user is signed in, as the agent's own program says. `says`: `None` when it doesn't say, as an old one. `goes_on`: the sign-in is open.
+/// Whether the user is signed in, as the agent's own program says. `says`: `None` when it doesn't say, as an old one. `at`: when it was asked. `goes_on`: the sign-in is open.
+/// `look`: it became a yes, so an agent that refused or still does is to be asked again what it can do.
 #[derive(Default)]
-struct Signed { says: Option<bool>, asking: bool, at: Option<f64>, goes_on: bool }
+struct Signed { says: Option<bool>, asking: bool, at: Option<f64>, goes_on: bool, look: bool }
 
 /// What it keeps between two frames.
 #[derive(Default)]
@@ -160,14 +161,13 @@ impl State {
                 let Some(f) = self.files.iter_mut().find(|f| f.path == path && matches!(f.picture, Some(Picture::Reading))) else { continue };
                 f.picture = image.map(|image| { let kind = image.mime.clone(); Picture::Adding(here.ask(Command::AddImage { image }), kind) });
             }
-            News::SignIn(agent, Ok(())) => { self.signed.remove(&agent); self.look(here, agent); }
+            News::SignIn(agent, Ok(())) => { self.signed_over(&agent); self.look(here, agent); }
             News::Signed(agent, says) => {
-                let s = self.signed.entry(agent.clone()).or_default();
+                let s = self.signed.entry(agent).or_default();
+                s.look |= says == Some(true) && s.says != says;
                 (s.says, s.asking) = (says, false);
-                // It may have said no because of that.
-                if says == Some(true) && matches!(self.looks.get(&agent), Some(Look::Failed(_))) { self.look(here, agent); }
             }
-            News::SignIn(agent, Err(why)) => { self.signed.remove(&agent); self.looks.insert(agent, Look::Failed(format!("No terminal could be opened: {why}."))); }
+            News::SignIn(agent, Err(why)) => { self.signed_over(&agent); self.looks.insert(agent, Look::Failed(format!("No terminal could be opened: {why}."))); }
         } }
         let dropped: Vec<_> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
         if here.page == Page::NewChat && !here.first && !dropped.is_empty() { self.attach(ctx, dropped); }
@@ -177,6 +177,8 @@ impl State {
         } }
 
         for l in self.looks.values_mut() { if let Look::Asking(id) = l && let Some(r) = taken(here, *id) { *l = match r { Ok(_) => Look::Fine, Err(p) => Look::Failed(p.to_string()) }; } }
+        let again: Vec<_> = self.signed.iter_mut().filter(|(a, s)| s.look && !matches!(self.looks.get(*a), Some(Look::Asking(_)))).map(|(a, s)| { s.look = false; a.clone() }).collect();
+        for a in again { if matches!(self.looks.get(&a), Some(Look::Failed(_))) { self.look(here, a); } }
         if let Some(r) = self.adding.and_then(|id| taken(here, id)) {
             self.adding = None;
             match r {
@@ -232,14 +234,21 @@ impl State {
         let (time, looks) = ctx.input(|i| (i.time, i.focused));
         let s = self.signed.entry(a.id.clone()).or_default();
         let says = s.says;
-        let left = s.at.map_or(0.0, |at| at + AGAIN - time);
-        if matches!(here.engine, Engine::Played(_)) || s.asking || s.at.is_some() && (says != Some(false) || !looks && !s.goes_on) { return says; }
-        if left > 0.0 { ctx.request_repaint_after(Duration::from_secs_f64(left)); return says; }
-        (s.asking, s.at) = (true, Some(time));
+        if matches!(here.engine, Engine::Played(_)) || s.asking { return says; }
+        if let Some(at) = s.at {
+            if says == Some(true) || !looks && !s.goes_on { return says; }
+            let left = at + if says.is_none() && !s.goes_on { LATER } else { AGAIN } - time;
+            if left > 0.0 { ctx.request_repaint_after(Duration::from_secs_f64(left)); return says; }
+        }
+        s.at = Some(time);
         let (agent, program) = (a.id.clone(), a.program.to_string_lossy().into_owned());
-        self.beside(ctx, move |tell| tell(News::Signed(agent, signed_in(&program))));
+        let asks = self.beside(ctx, move |tell| tell(News::Signed(agent, signed_in(&program))));
+        if let Some(s) = self.signed.get_mut(&a.id) { s.asking = asks; }
         says
     }
+
+    /// The sign-in is closed. It is asked about anew, but not while an older question is still out: its answer would come last.
+    fn signed_over(&mut self, agent: &AgentId) { if let Some(s) = self.signed.get_mut(agent) { (s.goes_on, s.at, s.says) = (false, None, None); } }
 
     fn first(&mut self, ui: &mut Ui, here: &mut Here) {
         let known = here.known;
@@ -253,7 +262,7 @@ impl State {
             let signed = self.ask_signed(ui.ctx(), here, a);
             let (words, sign, again) = match (self.looks.get(&a.id), a.found) {
                 (Some(Look::Asking(_)), _) => ("Looking what it can do".into(), false, false),
-                (Some(Look::Failed(why)), _) => (why.clone(), signed != Some(true), true),
+                (Some(Look::Failed(why)), _) => (why.clone(), true, true),
                 (_, Some(false)) => ("Not found on this PC".into(), false, true),
                 (_, None) => ("Looking for it".into(), false, false),
                 _ if signed == Some(true) => ("Signed in".into(), false, false),
@@ -459,9 +468,9 @@ impl State {
     fn sign_in(&mut self, ctx: &Context, here: &Here, a: &AgentLine) {
         let Some(args) = sign_in(a) else { return };
         if matches!(here.engine, Engine::Played(_)) { return; }
-        self.signed.entry(a.id.clone()).or_default().goes_on = true;
         let (agent, program) = (a.id.clone(), a.program.to_string_lossy().into_owned());
-        self.beside(ctx, move |tell| tell(News::SignIn(agent, in_a_terminal(&program, args))));
+        let goes_on = self.beside(ctx, move |tell| tell(News::SignIn(agent, in_a_terminal(&program, args))));
+        self.signed.entry(a.id.clone()).or_default().goes_on = goes_on;
     }
     fn beside(&mut self, ctx: &Context, does: impl FnOnce(&dyn Fn(News)) + Send + 'static) -> bool {
         let (news, ctx) = (self.news.clone(), ctx.clone());
@@ -510,35 +519,30 @@ fn sign_in(a: &AgentLine) -> Option<&'static [&'static str]> {
 
 /// Asks Claude's program. What else it says, such as the user's address, is let go of here. `None`: it doesn't say, or takes too long.
 fn signed_in(program: &str) -> Option<bool> {
-    let mut c = unseen(program, &["auth", "status"]);
-    let mut child = c.stdin(process::Stdio::null()).stdout(process::Stdio::piped()).stderr(process::Stdio::null()).spawn().ok()?;
-    let mut out = child.stdout.take()?;
-    let (tell, said) = std::sync::mpsc::channel();
-    std::thread::spawn(move || { let mut all = String::new(); if std::io::Read::read_to_string(&mut out, &mut all).is_ok() { tell.send(all).ok(); } });
-    let said = said.recv_timeout(Duration::from_secs(20));
-    if said.is_err() { child.kill().ok(); }
-    child.wait().ok();
-    says_signed_in(&said.ok()?)
+    let (_, said) = loaf_view::unseen(unseen(program, &["auth", "status"]), Instant::now() + Duration::from_secs(20), |all: &mut String, l| { all.push_str(l); all.push('\n'); }).ok()?;
+    says_signed_in(&said)
 }
 /// The user's shell may say something before it.
 fn says_signed_in(said: &str) -> Option<bool> { serde_json::Deserializer::from_str(&said[said.find('{')?..]).into_iter::<serde_json::Value>().next()?.ok()?.get("loggedIn")?.as_bool() }
-/// The same program as in the terminal, found the same way, but without a window.
+/// The same program as in the terminal, found the same way, but without one.
 #[cfg(windows)]
 fn unseen(program: &str, args: &[&str]) -> process::Command {
-    use std::os::windows::process::CommandExt;
     let mut c = process::Command::new("cmd.exe");
-    c.raw_arg(in_cmd(program, args).replacen("/k", "/c", 1)).creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+    std::os::windows::process::CommandExt::raw_arg(&mut c, in_cmd(program, args).replacen("/k", "/c", 1));
     if let Some(home) = dirs::home_dir().filter(|h| h.is_dir()) { c.current_dir(home); }
     c
 }
+/// Not with `-i`, as in the terminal: such a shell wants the terminal this program was started from, and stands still without it. One that finds no program
+/// this way gives no answer.
 #[cfg(unix)]
 fn unseen(program: &str, args: &[&str]) -> process::Command {
     let mut c = process::Command::new(std::env::var("SHELL").unwrap_or_else(|_| "sh".into()));
-    c.args(["-ilc", &format!("'{}' {}", program.replace('\'', r#"'"'"'"#), args.join(" "))]).current_dir(dirs::home_dir().filter(|h| h.is_dir()).unwrap_or_else(|| "/".into()));
-    // A shell that thinks it is used would want the terminal this program was started from.
-    std::os::unix::process::CommandExt::process_group(&mut c, 0);
+    c.args(["-lc", &format!("{} {}", quoted(program), args.join(" "))]).current_dir(dirs::home_dir().filter(|h| h.is_dir()).unwrap_or_else(|| "/".into()));
     c
 }
+/// Not with a backslash: between single quotes that means something else to fish than to the others.
+#[cfg(unix)]
+fn quoted(t: &str) -> String { format!("'{}'", t.replace('\'', r#"'"'"'"#)) }
 
 /// Runs it in a terminal the user sees. Comes back when that is closed, or at once where the system doesn't tell.
 ///
@@ -587,8 +591,6 @@ fn by_hand(why: &str, program: &str, args: &[&str]) -> String { format!("{why}. 
 /// Each begins in the user's folder: the one this program was started in may be a stranger's project.
 #[cfg(unix)]
 fn terminals(program: &str, args: &[&str]) -> Vec<process::Command> {
-    // Not with a backslash: between single quotes that means something else to fish than to the others.
-    let quoted = |t: &str| format!("'{}'", t.replace('\'', r#"'"'"'"#));
     let line = format!("{} {}", quoted(program), args.join(" "));
     // One that isn't there would keep every terminal from starting.
     let begins = dirs::home_dir().filter(|h| h.is_dir()).unwrap_or_else(|| "/".into());
@@ -609,7 +611,7 @@ pub(crate) mod tests {
     use crate::scene::{self, NOW, chat};
     use egui::Key;
     use egui_kittest::{Harness, kittest::Queryable};
-    use std::{cell::RefCell, time::Instant};
+    use std::cell::RefCell;
 
     thread_local! { pub static ANSWERS: RefCell<BTreeMap<CommandId, How>> = RefCell::default(); }
     pub fn answer(id: CommandId, how: How) { ANSWERS.with_borrow_mut(|a| a.insert(id, how)); }
@@ -928,6 +930,16 @@ pub(crate) mod tests {
         h.state_mut().state.looks.insert("claude".into(), Look::Failed("It can't start.".into()));
         news(&mut h, News::Signed("claude".into(), Some(true)));
         assert_eq!(told(&h), [Command::AskAgent { agent: "claude".into() }], "it may work now");
+        // One that was asked before the sign-in and refuses only after it.
+        h.state_mut().state.signed.clear();
+        news(&mut h, News::Signed("claude".into(), Some(true)));
+        let Some(Look::Asking(id)) = h.state().state.looks.get(&"claude".into()) else { panic!() };
+        answer(*id, failed("Not signed in.")); h.run_steps(3);
+        assert_eq!(told(&h).len(), 2);
+        let Some(Look::Asking(id)) = h.state().state.looks.get(&"claude".into()) else { panic!() };
+        answer(*id, failed("Not signed in.")); h.run_steps(3);
+        assert_eq!(told(&h).len(), 2, "only once");
+        h.get_by_label("Sign in"); h.get_by_label("Look again");
         h.state_mut().state.looks.clear(); h.run_steps(3);
         h.get_by_label("Signed in");
         assert!(h.query_by_label("Sign in").is_none());

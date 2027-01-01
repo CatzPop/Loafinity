@@ -267,15 +267,22 @@ fn git<T: Default + Send + 'static>(folder: &Path, args: &[&str], until: Instant
     for k in ELSEWHERE { c.env_remove(k); }
     // It asks nothing, fetches nothing, and never holds up the agent's own git with a lock.
     c.env("GIT_TERMINAL_PROMPT", "0").env("GIT_NO_LAZY_FETCH", "1").env("GIT_OPTIONAL_LOCKS", "0");
-    c.args(args).current_dir(folder).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    c.args(args).current_dir(folder);
+    unseen(c, until, each)
+}
+
+/// Runs any program without a window and without an end: at `until` it is over, with all it started. Each line it prints goes to `each`. The `bool`: whether
+/// it ended well.
+pub fn unseen<T: Default + Send + 'static>(mut c: Command, until: Instant, each: fn(&mut T, &str)) -> io::Result<(bool, T)> {
+    c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
     apart(&mut c);
     let mut child = c.spawn()?;
     #[cfg(windows)]
     let _all = job(&child);
     let Some(out) = child.stdout.take() else { return Err(io::Error::other("no output")) };
     let (done, all) = channel();
-    // Not waited for: a program that git started may hold its output open longer than git lives.
-    let reading = std::thread::Builder::new().name("git output".into()).spawn(move || {
+    // Not waited for: a program that it started may hold its output open longer than it lives.
+    let reading = std::thread::Builder::new().name("output".into()).spawn(move || {
         let mut t = T::default();
         for l in BufReader::new(out).split(b'\n') {
             let Ok(mut l) = l else { return };
@@ -284,10 +291,10 @@ fn git<T: Default + Send + 'static>(folder: &Path, args: &[&str], until: Instant
         }
         done.send(t).ok();
     });
-    let got = reading.and_then(|_| all.recv_timeout(until.saturating_duration_since(Instant::now())).map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "git takes too long")));
+    let got = reading.and_then(|_| all.recv_timeout(until.saturating_duration_since(Instant::now())).map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "it takes too long")));
     let ended = got.and_then(|t| loop {
         if let Some(s) = child.try_wait()? { return Ok((s.success(), t)); }
-        if Instant::now() >= until { return Err(io::Error::new(io::ErrorKind::TimedOut, "git doesn't end")); }
+        if Instant::now() >= until { return Err(io::Error::new(io::ErrorKind::TimedOut, "it doesn't end")); }
         std::thread::sleep(Duration::from_millis(2));
     });
     if ended.is_err() { kill(child); }
@@ -313,9 +320,9 @@ fn program() -> io::Result<OsString> {
 /// Without a window.
 #[cfg(windows)]
 fn apart(c: &mut Command) { std::os::windows::process::CommandExt::creation_flags(c, 0x0800_0000); }
-/// Ends git and all it started when this is dropped. `None` (it was over already, or Windows refuses): then only git itself is ended.
+/// Ends it and all it started when this is dropped. `None` (it was over already, or Windows refuses): then only the program itself is ended.
 #[cfg(windows)]
-fn job(git: &Child) -> Option<std::os::windows::io::OwnedHandle> {
+fn job(child: &Child) -> Option<std::os::windows::io::OwnedHandle> {
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation, SetInformationJobObject};
     // SAFETY: the handle is new and only ours, and `limits` lives until the call is over.
@@ -326,7 +333,7 @@ fn job(git: &Child) -> Option<std::os::windows::io::OwnedHandle> {
         let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
         limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
         let set = SetInformationJobObject(job.as_raw_handle(), JobObjectExtendedLimitInformation, (&raw const limits).cast(), size_of_val(&limits) as u32);
-        (set != 0 && AssignProcessToJobObject(job.as_raw_handle(), git.as_raw_handle()) != 0).then_some(job)
+        (set != 0 && AssignProcessToJobObject(job.as_raw_handle(), child.as_raw_handle()) != 0).then_some(job)
     }
 }
 /// In a group of its own, so that all of it can be ended.
@@ -335,7 +342,7 @@ fn apart(c: &mut Command) { std::os::unix::process::CommandExt::process_group(c,
 
 /// It isn't waited for here: a program that hangs on a disk ends only when the disk answers.
 fn kill(mut child: Child) {
-    // SAFETY: only a number goes in. The group is ours: git wasn't waited for with success, so its number isn't given to another.
+    // SAFETY: only a number goes in. The group is ours: it wasn't waited for with success, so its number isn't given to another.
     #[cfg(unix)]
     unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL); }
     child.kill().ok();
