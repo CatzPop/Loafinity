@@ -336,6 +336,21 @@ async fn claude_is_asked_whether_the_user_is_signed_in() {
     wait_for("nothing is left of them", || left() == 0);
 }
 
+/// By hand, on a PC with Claude Code. Costs no tokens.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "it needs the real one"]
+async fn the_real_claude_says_whether_the_user_is_signed_in() {
+    let w = World::new(Talk::Acp, json!({}));
+    let mut s = Screen::new(&w, vec![]).await;
+    for _ in 0..2 {
+        let began = std::time::Instant::now();
+        assert_eq!(s.ask(Command::AskSignIn { agent: "claude".into() }).await, Ok(Reply::Ok));
+        let says = w.loaf(&["agents"])["agents"].as_array().unwrap().iter().find(|a| a["id"] == "claude").unwrap()["signed_in"].clone();
+        println!("{says}, after {:?}", began.elapsed());
+        assert!(says.is_boolean(), "{}", w.log());
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn a_shell_that_hangs_ends_with_the_engine() {
