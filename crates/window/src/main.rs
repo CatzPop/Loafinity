@@ -189,7 +189,7 @@ impl ApplicationHandler<UserEvent> for Guarded<'_> {
 /// Until it is closed, or can't go on. `again`: there was one before it.
 fn one_window(events: &mut EventLoop<UserEvent>, goes: &Goes, folder: &Path, pipe: &str, by: Draws, quiet: bool, again: bool) -> Result<(), Over> {
     let lost = Arc::new(AtomicBool::new(false));
-    let viewport = egui::ViewportBuilder::default().with_title("Loafinity").with_app_id("loafinity").with_inner_size([1280.0, 800.0]).with_min_inner_size([640.0, 400.0]).with_active(!quiet);
+    let viewport = egui::ViewportBuilder::default().with_title("Loafinity").with_app_id("loafinity").with_inner_size([1280.0, 800.0]).with_min_inner_size([640.0, 400.0]).with_active(!quiet).with_icon(eframe::icon_data::from_png_bytes(include_bytes!("../assets/window.png")).expect("the logo is a picture"));
     let options = eframe::NativeOptions { persistence_path: Some(folder.join("window.ron")), window_builder: (quiet || cfg!(windows)).then_some(Box::new(small) as _), viewport, wgpu_options: graphics(by, &lost), ..Default::default() };
     let window = eframe::create_native("Loafinity", options, Box::new(|c| goes.ours(|| {
         let ctx = c.egui_ctx.clone();

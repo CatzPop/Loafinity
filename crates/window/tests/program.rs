@@ -371,9 +371,9 @@ fn a_card_lost_in_the_tray_leaves_the_window_there() {
 
 // The tray
 
-/// What an icon is in it: how it was told, whose it is, its words and its colour.
+/// What an icon is in it: how it was told, whose it is, its words and its colours.
 #[derive(Clone, Debug)]
-struct Icon { window: usize, id: u32, words: String, colour: Option<[u8; 3]> }
+struct Icon { window: usize, id: u32, words: String, colours: Vec<[u8; 3]> }
 #[derive(Default)]
 struct Shown { /** Else it answers as while it only starts. */ takes: bool, icon: Option<Icon>, asked: usize }
 
@@ -395,10 +395,10 @@ unsafe extern "system" fn taskbar(window: HWND, message: u32, w: WPARAM, l: LPAR
                 let (does, window, id, flags) = (at(4), at(12) as usize, at(16), at(20));
                 if !s.takes { return 0; }
                 if does == NIM_DELETE { return LRESULT::from(s.icon.take_if(|i| (i.window, i.id) == (window, id)).is_some()); }
-                if does == NIM_ADD { s.icon = Some(Icon { window, id, words: String::new(), colour: None }); }
+                if does == NIM_ADD { s.icon = Some(Icon { window, id, words: String::new(), colours: Vec::new() }); }
                 let Some(i) = s.icon.as_mut().filter(|i| (i.window, i.id) == (window, id)) else { return 0 };
                 if flags & NIF_TIP != 0 { let t: Vec<u16> = data[32..].as_chunks::<2>().0.iter().take(128).map(|b| u16::from_le_bytes(*b)).take_while(|c| *c != 0).collect(); i.words = String::from_utf16_lossy(&t); }
-                if flags & NIF_ICON != 0 { i.colour = colour(at(28) as usize as HICON); }
+                if flags & NIF_ICON != 0 { i.colours = colours(at(28) as usize as HICON); }
                 1
             }
             // Where it stands: first its left top, then its right bottom.
@@ -407,16 +407,16 @@ unsafe extern "system" fn taskbar(window: HWND, message: u32, w: WPARAM, l: LPAR
         }
     })
 }
-/// Of what is most to be seen in it.
-fn colour(icon: HICON) -> Option<[u8; 3]> {
+/// Of all that isn't see-through in it; none when it can't be read.
+fn colours(icon: HICON) -> Vec<[u8; 3]> {
     unsafe {
         let mut i: ICONINFO = std::mem::zeroed();
-        if GetIconInfo(icon, &mut i) == 0 { return None; }
+        if GetIconInfo(icon, &mut i) == 0 { return Vec::new(); }
         let mut b = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: 32, biHeight: -32, biPlanes: 1, biBitCount: 32, ..std::mem::zeroed() }, ..std::mem::zeroed() };
         let (screen, mut all) = (GetDC(null_mut()), vec![[0_u8; 4]; 32 * 32]);
         let lines = GetDIBits(screen, i.hbmColor, 0, 32, all.as_mut_ptr().cast(), &mut b, DIB_RGB_COLORS);
         ReleaseDC(null_mut(), screen); DeleteObject(i.hbmColor); DeleteObject(i.hbmMask);
-        all.iter().max_by_key(|p| p[3]).filter(|_| lines == 32).map(|p| [p[2], p[1], p[0]])
+        all.iter().filter(|p| lines == 32 && p[3] == 255).map(|p| [p[2], p[1], p[0]]).collect()
     }
 }
 
@@ -603,7 +603,7 @@ fn the_icon_opens_the_window_counts_the_questions_and_quits() {
     assert!(bar.icon().is_none());
     bar.comes(&p);
     let amber = loaf_look::AMBER.to_array();
-    until("the icon is amber and counts", || bar.icon().filter(|i| i.words == "Loafinity: 1 chat waits for you" && i.colour == Some([amber[0], amber[1], amber[2]])));
+    until("the icon is amber and counts", || bar.icon().filter(|i| i.words == "Loafinity: 1 chat waits for you" && i.colours.contains(&[amber[0], amber[1], amber[2]])));
 
     bar.pick(OPEN);
     let window = p.window();

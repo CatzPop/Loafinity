@@ -69,6 +69,10 @@ x11rb.workspace = true
 windows = { workspace = true, features = ["Win32_Graphics_Direct3D12"] }
 windows-sys = { workspace = true, features = ["Win32_Graphics_Dwm", "Win32_Graphics_Gdi", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_Accessibility", "Win32_UI_WindowsAndMessaging"] }
 
+# The logo and the name in the program file.
+[target.'cfg(windows)'.build-dependencies]
+winresource.workspace = true
+
 [dev-dependencies]
 egui_kittest.workspace = true
 loaf-engine.workspace = true

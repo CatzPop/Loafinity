@@ -1,3 +1,5 @@
+<img src="docs/look/logo.png" width="128" alt="">
+
 # Loafinity
 
 One app for any AI coding agent, written in Rust.

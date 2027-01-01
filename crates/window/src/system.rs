@@ -404,16 +404,19 @@ const QUIT_ALL: &str = "Quit and stop all chats";
 fn says(your_turn: usize) -> String { match your_turn { 0 => NAME.into(), 1 => format!("{NAME}: 1 chat waits for you"), n => format!("{NAME}: {n} chats wait for you") } }
 
 const ICON: u32 = 32;
-/// A ring with a dot in it, as RGBA; amber when a chat waits for the user, as in the list.
+/// The logo, as RGBA; with an amber dot in its corner when a chat waits for the user, as in the list.
 fn icon(your_turn: bool) -> Vec<u8> {
-    let c = if your_turn { loaf_look::AMBER } else { loaf_look::BUTTON };
-    let middle = (ICON as f32 - 1.0) / 2.0;
-    (0..ICON * ICON).flat_map(|n| {
-        let far = ((n % ICON) as f32 - middle).hypot((n / ICON) as f32 - middle);
-        let ring = 2.2 - (far - 12.3).abs();
-        let part = ring.max(6.3 - far).clamp(0.0, 1.0);
-        [c.r(), c.g(), c.b(), (part * 255.0) as u8]
-    }).collect()
+    const DOT: (f32, f32) = (23.5, 7.0);
+    let mut all = eframe::icon_data::from_png_bytes(include_bytes!("../assets/tray.png")).expect("the logo is a picture").rgba;
+    if !your_turn { return all; }
+    let c = loaf_look::AMBER;
+    for (n, p) in (0..).zip(all.as_chunks_mut::<4>().0) {
+        let far = ((n % ICON) as f32 - DOT.0).hypot((n / ICON) as f32 - DOT.1);
+        // Cut free of the logo, which has nearly the same colour.
+        let (dot, rest) = ((7.5 - far).clamp(0.0, 1.0), (far - 8.5).clamp(0.0, 1.0));
+        *p = if dot > 0.0 { [c.r(), c.g(), c.b(), (dot * 255.0) as u8] } else { [p[0], p[1], p[2], (f32::from(p[3]) * rest) as u8] };
+    }
+    all
 }
 
 #[cfg(any(windows, target_os = "macos"))]
@@ -790,9 +793,9 @@ mod tests {
 
     #[test]
     fn the_icon_is_amber_only_for_your_turn() {
-        let colour = |on| icon(on).as_chunks::<4>().0.iter().max_by_key(|p| p[3]).map(|p| [p[0], p[1], p[2]]).unwrap();
-        assert_eq!(colour(true), loaf_look::AMBER.to_array()[..3]);
-        assert_eq!(colour(false), loaf_look::BUTTON.to_array()[..3]);
+        let amber = |on| icon(on).as_chunks::<4>().0.iter().filter(|p| **p == loaf_look::AMBER.to_array()).count();
+        assert!(amber(true) > 100);
+        assert_eq!(amber(false), 0);
         assert_eq!(icon(true).len(), (ICON * ICON * 4) as usize);
     }
 }
