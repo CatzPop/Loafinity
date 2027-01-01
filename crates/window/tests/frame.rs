@@ -147,7 +147,8 @@ fn a_double_click_on_delete_only_asks() {
     click_at(&mut h, word);
     assert!(!deletes(&h));
     h.get_by_role_and_label(Role::Button, "Keep");
-    h.run_steps(10);
+    // A second after the first click, not after the one that didn't count: else who goes on clicking is never heard.
+    h.run_steps(7);
     click_at(&mut h, word);
     assert!(deletes(&h), "who has had time to read it may click there");
 }
