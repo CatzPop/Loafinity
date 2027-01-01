@@ -22,8 +22,9 @@ const LAST: &str = "new_chat";
 const FIRST: f32 = 620.0;
 /// Who isn't signed in is asked about again after so many seconds, as long as the page is looked at or a sign-in goes on.
 const AGAIN: f64 = 2.0;
-/// The same after no answer, as on a busy PC or from an old program.
+/// The same after no answer, as on a busy PC or from an old program, and how often in a row.
 const LATER: f64 = 30.0;
+const TRIES: u8 = 3;
 
 /// What was chosen for the last chat; the next one begins with it.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -66,7 +67,7 @@ enum News { Folder(Option<PathBuf>), Files(Vec<PathBuf>), /** `None`: it is no p
 /// Whether the user is signed in, as the agent's own program says. `says`: `None` when it doesn't say, as an old one. `at`: when it was asked. `goes_on`: the sign-in is open.
 /// `look`: it became a yes, so an agent that refused or still does is to be asked again what it can do.
 #[derive(Default)]
-struct Signed { says: Option<bool>, asking: bool, at: Option<f64>, goes_on: bool, look: bool }
+struct Signed { says: Option<bool>, asking: bool, at: Option<f64>, goes_on: bool, look: bool, /** So many gave no answer. */ silent: u8 }
 
 /// What it keeps between two frames.
 #[derive(Default)]
@@ -165,9 +166,9 @@ impl State {
             News::Signed(agent, says) => {
                 let s = self.signed.entry(agent).or_default();
                 s.look |= says == Some(true) && s.says != says;
-                (s.says, s.asking) = (says, false);
+                (s.says, s.asking, s.silent) = (says, false, if says.is_some() { 0 } else { s.silent + 1 });
             }
-            News::SignIn(agent, Err(why)) => { self.signed_over(&agent); self.looks.insert(agent, Look::Failed(format!("No terminal could be opened: {why}."))); }
+            News::SignIn(agent, Err(why)) => { if let Some(s) = self.signed.get_mut(&agent) { s.goes_on = false; } self.looks.insert(agent, Look::Failed(format!("No terminal could be opened: {why}."))); }
         } }
         let dropped: Vec<_> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
         if here.page == Page::NewChat && !here.first && !dropped.is_empty() { self.attach(ctx, dropped); }
@@ -236,19 +237,19 @@ impl State {
         let says = s.says;
         if matches!(here.engine, Engine::Played(_)) || s.asking { return says; }
         if let Some(at) = s.at {
-            if says == Some(true) || !looks && !s.goes_on { return says; }
-            let left = at + if says.is_none() && !s.goes_on { LATER } else { AGAIN } - time;
+            if says == Some(true) || s.silent >= TRIES || !looks && !s.goes_on { return says; }
+            let left = at + if says.is_none() { LATER } else { AGAIN } - time;
             if left > 0.0 { ctx.request_repaint_after(Duration::from_secs_f64(left)); return says; }
         }
         s.at = Some(time);
-        let (agent, program) = (a.id.clone(), a.program.to_string_lossy().into_owned());
-        let asks = self.beside(ctx, move |tell| tell(News::Signed(agent, signed_in(&program))));
+        let (agent, program, sure) = (a.id.clone(), a.program.to_string_lossy().into_owned(), says.is_some());
+        let asks = self.beside(ctx, move |tell| tell(News::Signed(agent, signed_in(&program, sure))));
         if let Some(s) = self.signed.get_mut(&a.id) { s.asking = asks; }
         says
     }
 
     /// The sign-in is closed. It is asked about anew, but not while an older question is still out: its answer would come last.
-    fn signed_over(&mut self, agent: &AgentId) { if let Some(s) = self.signed.get_mut(agent) { (s.goes_on, s.at, s.says) = (false, None, None); } }
+    fn signed_over(&mut self, agent: &AgentId) { if let Some(s) = self.signed.get_mut(agent) { (s.goes_on, s.at, s.says, s.silent) = (false, None, None, 0); } }
 
     fn first(&mut self, ui: &mut Ui, here: &mut Here) {
         let known = here.known;
@@ -518,9 +519,11 @@ fn sign_in(a: &AgentLine) -> Option<&'static [&'static str]> {
 }
 
 /// Asks Claude's program. What else it says, such as the user's address, is let go of here. `None`: it doesn't say, or takes too long.
-fn signed_in(program: &str) -> Option<bool> {
-    let (_, said) = loaf_view::unseen(unseen(program, &["auth", "status"]), Instant::now() + Duration::from_secs(20), |all: &mut String, l| { all.push_str(l); all.push('\n'); }).ok()?;
-    says_signed_in(&said)
+/// `sure`: it answered before. Else its help is read first: an old one that doesn't know the words could take them for a message, and that costs tokens.
+fn signed_in(program: &str, sure: bool) -> Option<bool> {
+    let says = |args: &[&str]| Some(loaf_view::unseen(unseen(program, args), Instant::now() + Duration::from_secs(20), |all: &mut String, l| { all.push_str(l); all.push('\n'); }).ok()?.1);
+    if !sure && !says(&["--help"])?.lines().any(|l| l.split_whitespace().next() == Some("auth")) { return None; }
+    says_signed_in(&says(&["auth", "status"])?)
 }
 /// The user's shell may say something before it.
 fn says_signed_in(said: &str) -> Option<bool> { serde_json::Deserializer::from_str(&said[said.find('{')?..]).into_iter::<serde_json::Value>().next()?.ok()?.get("loggedIn")?.as_bool() }
@@ -532,12 +535,11 @@ fn unseen(program: &str, args: &[&str]) -> process::Command {
     if let Some(home) = dirs::home_dir().filter(|h| h.is_dir()) { c.current_dir(home); }
     c
 }
-/// Not with `-i`, as in the terminal: such a shell wants the terminal this program was started from, and stands still without it. One that finds no program
-/// this way gives no answer.
+/// With `-i`, as most installers write where their program is into a file that is read only then.
 #[cfg(unix)]
 fn unseen(program: &str, args: &[&str]) -> process::Command {
     let mut c = process::Command::new(std::env::var("SHELL").unwrap_or_else(|_| "sh".into()));
-    c.args(["-lc", &format!("{} {}", quoted(program), args.join(" "))]).current_dir(dirs::home_dir().filter(|h| h.is_dir()).unwrap_or_else(|| "/".into()));
+    c.args(["-ilc", &format!("{} {}", quoted(program), args.join(" "))]).current_dir(dirs::home_dir().filter(|h| h.is_dir()).unwrap_or_else(|| "/".into()));
     c
 }
 /// Not with a backslash: between single quotes that means something else to fish than to the others.
@@ -951,12 +953,24 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let program = dir.path().join(if cfg!(windows) { "claude it's.cmd" } else { "claude it's" });
         // Also when it ends with an error, as it does for somebody who isn't.
-        std::fs::write(&program, if cfg!(windows) { "@if \"%*\"==\"auth status\" echo {\"loggedIn\": false}\r\n@exit /b 1\r\n" } else { "#!/bin/sh\n[ \"$*\" = 'auth status' ] && echo '{\"loggedIn\": false}'\nexit 1\n" }).unwrap();
+        std::fs::write(&program, if cfg!(windows) { "@if \"%*\"==\"--help\" echo   auth   Sign in\r\n@if \"%*\"==\"auth status\" echo {\"loggedIn\": false}\r\n@exit /b 1\r\n" } else { "#!/bin/sh\n[ \"$*\" = --help ] && echo '  auth   Sign in'\n[ \"$*\" = 'auth status' ] && echo '{\"loggedIn\": false}'\nexit 1\n" }).unwrap();
         #[cfg(unix)]
         std::fs::set_permissions(&program, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
-        assert_eq!(signed_in(program.to_str().unwrap()), Some(false));
-        assert_eq!(signed_in(dir.path().join("gone").to_str().unwrap()), None);
+        assert_eq!([true, false].map(|sure| signed_in(program.to_str().unwrap(), sure)), [Some(false); 2]);
+        assert_eq!(signed_in(dir.path().join("gone").to_str().unwrap(), true), None);
+        // An old one is never told words it doesn't know.
+        let (old, told) = (dir.path().join(if cfg!(windows) { "old.cmd" } else { "old" }), dir.path().join("told"));
+        std::fs::write(&old, if cfg!(windows) { format!("@echo %*>>\"{}\"\r\n@echo {{\"loggedIn\": true}}\r\n", told.display()) } else { format!("#!/bin/sh\necho $* >> '{}'\necho '{{\"loggedIn\": true}}'\n", told.display()) }).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&old, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        assert_eq!(signed_in(old.to_str().unwrap(), false), None);
+        assert_eq!(std::fs::read_to_string(told).unwrap().trim(), "--help");
     }
+
+    /// By hand, on a PC with Claude Code. Costs no tokens.
+    #[test]
+    #[ignore = "it needs the real one"]
+    fn the_real_claude_says_whether_it_is_signed_in() { let began = Instant::now(); println!("{:?}, after {:?}", signed_in("claude", false).expect("no answer"), began.elapsed()); }
 
     #[test]
     fn only_what_an_agent_has_is_offered_and_never_more_is_allowed() {
