@@ -75,6 +75,7 @@ pub fn apply(ctx: &egui::Context) {
     ctx.set_theme(egui::Theme::Dark);
     // The text size is a setting of the user, kept by the engine.
     ctx.options_mut(|o| o.zoom_with_keyboard = false);
+    crate::controls::watch_clicks(ctx);
     ctx.style_mut_of(egui::Theme::Dark, |s| {
         s.text_styles = [
             (egui::TextStyle::Small, FontId::proportional(SMALL)),

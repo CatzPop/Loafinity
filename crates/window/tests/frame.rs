@@ -130,13 +130,14 @@ fn the_bar_renames_puts_away_and_deletes() {
     assert_eq!(open(&mut h), [chat(1).0], "on to the next");
 }
 
+fn click_at(h: &mut Harness, at: Pos2) {
+    for pressed in [true, false] { h.event(Event::PointerMoved(at)); h.event(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }); h.run_steps(1); }
+}
+fn deletes(h: &Harness) -> bool { told(h).iter().any(|c| matches!(c, Command::Delete { .. })) }
+
 /// "Delete" of the question comes to stand under "Delete" of the list.
 #[test]
 fn a_double_click_on_delete_only_asks() {
-    fn click_at(h: &mut Harness, at: Pos2) {
-        for pressed in [true, false] { h.event(Event::PointerMoved(at)); h.event(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }); h.run_steps(1); }
-    }
-    let deletes = |h: &Harness| told(h).iter().any(|c| matches!(c, Command::Delete { .. }));
     let mut h = scene("wants-to-run");
     click(&mut h, "More");
     let word = h.get_by_label("Delete").rect().left_center() + vec2(22.0, -3.0);
@@ -149,6 +150,16 @@ fn a_double_click_on_delete_only_asks() {
     h.run_steps(10);
     click_at(&mut h, word);
     assert!(deletes(&h), "who has had time to read it may click there");
+}
+
+#[test]
+fn a_key_answers_a_question_at_once() {
+    let mut h = scene("wants-to-run");
+    menu(&mut h, "Delete");
+    h.get_by_role_and_label(Role::Button, "Delete").focus();
+    h.run_steps(1);
+    press(&mut h, Modifiers::NONE, Key::Enter);
+    assert!(deletes(&h));
 }
 
 #[test]

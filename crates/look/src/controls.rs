@@ -27,6 +27,30 @@ pub fn button(ui: &mut Ui, kind: Kind, words: &str) -> Response {
 }
 
 /// A button in a place that is already kept free.
+/// The last two clicks of the mouse, the newest first: when and where.
+type Clicks = [Option<(f64, egui::Pos2)>; 2];
+fn clicks_id() -> Id { Id::new("the last clicks") }
+
+/// Keeps the last clicks for [`clicked_again`], also those on something that is gone in the next frame.
+pub(crate) fn watch_clicks(ctx: &egui::Context) {
+    ctx.on_begin_pass("clicks", std::sync::Arc::new(|ctx| {
+        let Some(click) = ctx.input(|i| i.pointer.primary_clicked().then(|| i.pointer.interact_pos().map(|p| (i.time, p))).flatten()) else { return };
+        ctx.data_mut(|d| {
+            let clicks = d.get_temp_mut_or_default::<Clicks>(clicks_id());
+            // A frame can be drawn twice.
+            if clicks[0].is_none_or(|c| c.0 != click.0) { *clicks = [Some(click), clicks[0]]; }
+        });
+    }));
+}
+
+/// Whether the click of this frame is the second half of a double click: the mouse clicked on that same spot just before. Never true for a key.
+pub(crate) fn clicked_again(ui: &Ui) -> bool {
+    // Longer than the slowest double click Windows lets one set, 0.9 seconds.
+    const SOON: f64 = 1.0;
+    if !ui.input(|i| i.pointer.primary_clicked()) { return false; }
+    matches!(ui.data(|d| d.get_temp::<Clicks>(clicks_id())), Some([Some(a), Some(b)]) if a.0 - b.0 < SOON && a.1.distance(b.1) < 8.0)
+}
+
 pub(crate) fn button_at(ui: &Ui, id: Id, rect: Rect, kind: Kind, words: &str) -> Response {
     paint_button(ui, rect, ui.interact(rect, id, Sense::click()), kind, words)
 }

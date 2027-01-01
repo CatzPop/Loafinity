@@ -912,6 +912,8 @@ mod tests {
             h.run_steps(2);
             h.get_by_label_contains("far can't be trusted: there is no such folder.");
             assert!(h.query_by_label_contains("Do you trust").is_none(), "the same question again, without a word");
+            // Not as the second half of a double click.
+            h.run_steps(10);
             let before = told(&h).len();
             click(&mut h, answer);
             let new = told(&h).split_off(before);

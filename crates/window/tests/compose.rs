@@ -328,6 +328,8 @@ mod system {
         std::fs::remove_dir(&extra).unwrap();
         click(&mut h, "I trust it");
         see(&mut h, "extra can't be trusted: there is no such folder.");
+        // Not as the second half of a double click: that takes more than a second.
+        h.run_steps(25);
         std::fs::create_dir(&extra).unwrap();
         click(&mut h, "Try again");
         until(&mut h, "it may work there", |h| h.state().known.chats.values().any(|c| c.folders.iter().any(|f| same(f, &extra))).then_some(()));

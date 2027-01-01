@@ -700,7 +700,7 @@ pub(crate) mod tests {
         // Another screen took the trust away meanwhile.
         answer(trust(&h), How::Done(Reply::Ok)); answer(asked(&h), no()); h.run_steps(3);
         h.get_by_label_contains("Do you trust the folder");
-        // The mouse still stands where it clicked: the question is there long enough to be read.
+        // Not as the second half of a double click.
         h.run_steps(10);
         click(&mut h, "Trust and start");
         answer(trust(&h), failed("the disk is full")); answer(asked(&h), no()); h.run_steps(3);
