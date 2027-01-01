@@ -97,6 +97,9 @@ pub enum Command {
     AddAgent { agent: AgentSetup, #[serde(default)] change: bool, #[serde(default)] keep: Vec<String> },
     /// Start it once and ask again what it can do, for example which models it has. Without a message, so it costs no tokens.
     AskAgent { agent: AgentId },
+    /// Ask its own program whether the user is signed in, where [`AgentLine::tells_sign_in`] says so; else it is refused. Costs no tokens. The answer stands in
+    /// [`AgentLine::signed_in`], and every screen is told that before this is answered.
+    AskSignIn { agent: AgentId },
     /// The agents of the public list, with how to start each. Fetched from the internet; nothing is installed or added.
     PublicAgents,
     /// Its chats stay. Refused while one of them runs.
@@ -146,6 +149,9 @@ const WITH_DOWNLOAD: Duration = Duration::from_secs(300);
 /// Whether this program downloads the agent when it isn't there.
 fn downloads(program: &Path) -> bool { program.file_stem().and_then(|p| p.to_str()).is_some_and(|p| ["npx", "uvx", "bunx", "pnpx"].iter().any(|d| p.eq_ignore_ascii_case(d))) }
 fn tells_within(program: &Path) -> Duration { if downloads(program) { WITH_DOWNLOAD } else { Duration::from_secs(45) } }
+
+/// Whether this program says by itself if the user is signed in: Claude's. Not one that only starts it, such as `npx`, because that may take the words otherwise.
+fn tells_sign_in(talk: Talk, program: &Path) -> bool { talk == Talk::Claude && program.file_stem().and_then(|p| p.to_str()).is_some_and(|p| p.eq_ignore_ascii_case("claude")) }
 
 /// When a message goes to an agent that is working.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -273,6 +279,8 @@ impl AgentSetup {
     pub fn may_download(&self) -> bool { downloads(&self.program) }
     /// How long it gets to tell what it can do.
     pub fn tells_within(&self) -> Duration { tells_within(&self.program) }
+    /// See [`Command::AskSignIn`].
+    pub fn tells_sign_in(&self) -> bool { tells_sign_in(self.talk, &self.program) }
 }
 
 /// An agent of the public list. Everything in it was written by strangers.
@@ -316,10 +324,16 @@ pub struct AgentLine {
     #[serde(default)] pub env_names: Vec<String>,
     /// Whether its program was found. `None`: not known yet.
     #[serde(default)] pub found: Option<bool>,
+    /// What its program said when it was last asked ([`Command::AskSignIn`]). `None`: it wasn't asked since the engine began, or didn't say.
+    #[serde(default)] pub signed_in: Option<bool>,
     /// Someone has tried it with real chats.
     #[serde(default)] pub tested: bool,
     #[serde(default)] pub abilities: Abilities,
     #[serde(default)] pub limits: Vec<Limit>,
+}
+impl AgentLine {
+    /// See [`Command::AskSignIn`].
+    pub fn tells_sign_in(&self) -> bool { tells_sign_in(self.talk, &self.program) }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -338,7 +352,7 @@ mod tests {
             let agent = AgentSetup { id: "x".into(), name: "X".into(), talk: Talk::Acp, program: program.into(), args: vec![], env: Env::default() };
             assert_eq!((agent.may_download(), agent.tells_within() > Duration::from_secs(120)), (long, long), "{program}");
             // Else the screen gives up before the engine can say why.
-            let line = AgentLine { id: "x".into(), name: "X".into(), talk: Talk::Acp, program: program.into(), args: vec![], env_names: vec![], found: None, tested: false, abilities: Abilities::default(), limits: vec![] };
+            let line = AgentLine { id: "x".into(), name: "X".into(), talk: Talk::Acp, program: program.into(), args: vec![], env_names: vec![], found: None, signed_in: None, tested: false, abilities: Abilities::default(), limits: vec![] };
             for c in [Command::AskAgent { agent: "x".into() }, Command::AddAgent { agent: agent.clone(), change: false, keep: vec![] }] {
                 let within = c.answer_within(std::slice::from_ref(&line));
                 // And one that isn't downloaded is not waited for so long.

@@ -14,6 +14,6 @@ mod view;
 pub use chat::{OpenChat, Writing};
 pub use client::{Client, NoEngine, default_pipe};
 pub use engine::Engine;
-pub use git::{GitLine, unseen};
+pub use git::GitLine;
 pub use known::{Asked, Group, How, Known, Link, List};
 pub use view::{Options, View};

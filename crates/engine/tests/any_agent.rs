@@ -2,7 +2,7 @@
 
 mod world;
 
-use loaf_core::{command::*, event::*, plugin::Model};
+use loaf_core::{command::*, event::*, plugin::{Env, Model}};
 use loaf_fake_agent::tally::What;
 use serde_json::json;
 use std::{io::{BufRead, BufReader, Write}, net::TcpListener};
@@ -287,6 +287,53 @@ fn an_agent_only_the_users_shell_knows_is_found_and_runs() {
         assert_eq!(std::fs::read_to_string(&asked).unwrap(), "asked\n", "once for each engine");
         w.kill_engine();
     }
+}
+
+/// By the program a chat would start, with its environment; on Mac and Linux also one that only the user's shell finds.
+#[tokio::test(flavor = "multi_thread")]
+async fn claude_is_asked_whether_the_user_is_signed_in() {
+    let mut w = World::asleep(Talk::Acp, json!({}));
+    let [bin, told, yes] = ["bin", "told", "yes"].map(|f| w.dir.path().join(f));
+    std::fs::create_dir(&bin).unwrap();
+    let write = |knows: bool| {
+        std::fs::remove_file(&told).ok();
+        let help = if knows { "  auth   Manage it" } else { "  other   Something" };
+        // It ends with an error, as Claude does for somebody who isn't signed in.
+        #[cfg(unix)]
+        system::script(&bin.join("claude"), &format!("echo \"$* $KEY\" >> '{}'\n[ \"$1\" = --help ] && echo '{help}' && exit 0\n[ -e '{}' ] && echo '{{\"loggedIn\": true}}' && exit 0\necho '{{'; echo '\"loggedIn\": false}}'; exit 1", told.display(), yes.display()));
+        #[cfg(windows)]
+        std::fs::write(bin.join("claude.cmd"), format!("@echo off\r\necho %* %KEY%>>\"{}\"\r\nif \"%1\"==\"--help\" echo {help}& exit /b 0\r\nif exist \"{}\" echo {{\"loggedIn\": true}}& exit /b 0\r\necho {{\r\necho \"loggedIn\": false}}\r\nexit /b 1\r\n", told.display(), yes.display())).unwrap();
+    };
+    let heard = || std::fs::read_to_string(&told).unwrap_or_default().lines().map(|l| l.trim().to_string()).collect::<Vec<_>>();
+    write(false);
+    let claude = AgentSetup { id: "claude".into(), name: "Claude".into(), talk: Talk::Claude, program: "claude".into(), args: vec!["--more".into()], env: Env([("KEY".to_string(), "made-up".to_string())].into()) };
+    w.store().write(|w| w.save_agent(&claude)).unwrap();
+    #[cfg(unix)]
+    {
+        let shell = w.dir.path().join("shell");
+        system::script(&shell, &format!("PATH='{}':$PATH; export PATH\neval \"$2\"", bin.display()));
+        w.env = vec![("PATH".into(), "/usr/bin:/bin".into()), ("SHELL".into(), shell.to_str().unwrap().into())];
+    }
+    #[cfg(windows)]
+    { w.env = vec![("PATH".into(), format!("{};{}", bin.display(), std::env::var("PATH").unwrap()))]; }
+    w.start_engine();
+    let mut s = Screen::new(&w, vec![]).await;
+    let ask = || Command::AskSignIn { agent: "claude".into() };
+    let says = |w: &World| w.loaf(&["agents"])["agents"].as_array().unwrap().iter().find(|a| a["id"] == "claude").unwrap()["signed_in"].clone();
+    assert_eq!(s.ask(Command::AskSignIn { agent: "fake".into() }).await, Err(Problem::CannotDo));
+    // An old one is never told words it doesn't know.
+    assert_eq!(s.ask(ask()).await, Ok(Reply::Ok));
+    assert_eq!((says(&w), heard()), (json!(null), vec!["--help made-up".to_string()]), "{}", w.log());
+    write(true);
+    assert_eq!(s.ask(ask()).await, Ok(Reply::Ok));
+    assert_eq!((says(&w), heard()), (json!(false), ["--help made-up", "auth status made-up"].map(String::from).to_vec()), "{}", w.log());
+    std::fs::write(&yes, "").unwrap();
+    assert_eq!(s.ask(ask()).await, Ok(Reply::Ok));
+    assert_eq!((says(&w), heard().len()), (json!(true), 3), "its help is known by now");
+    // Every screen hears of it before the answer.
+    assert!(s.told.iter().any(|m| matches!(m, FromEngine::Agent { agent } if agent.signed_in == Some(true))));
+    let left = || std::fs::read_dir(w.dir.path().join("data/ask")).unwrap().flatten().filter(|f| f.path().is_file()).count();
+    wait_for("nothing is left of them", || left() == 0);
 }
 
 #[cfg(unix)]

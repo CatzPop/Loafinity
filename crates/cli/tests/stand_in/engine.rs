@@ -176,7 +176,7 @@ impl State {
             }
             C::KeepSetting { name, value, .. } => { match value { Some(v) => self.settings.insert(name, v), None => self.settings.remove(&name) }; Reply::Ok }
             C::ScreenSettings { .. } => Reply::ScreenSettings { settings: self.settings.clone() },
-            C::TrustFolder { .. } | C::Unwatch { .. } | C::AskAgent { .. } | C::AddAgent { .. } | C::RemoveAgent { .. } | C::SetTested { .. } | C::Quit { .. } => Reply::Ok,
+            C::TrustFolder { .. } | C::Unwatch { .. } | C::AskAgent { .. } | C::AskSignIn { .. } | C::AddAgent { .. } | C::RemoveAgent { .. } | C::SetTested { .. } | C::Quit { .. } => Reply::Ok,
         })
     }
 }
@@ -185,7 +185,7 @@ impl Engine {
     pub fn start() -> Self {
         let mut e = Self { pipe: format!("loaf-test-{}", CommandId::new()), state: Arc::default(), serving: None, stop: Arc::default() };
         let model = Model { id: "small".into(), real: None, name: "Small".into(), about: String::new(), efforts: vec!["low".into()], costs_extra: false };
-        e.state().picture.agents.push(AgentLine { id: "fake".into(), name: "Fake".into(), talk: Talk::Acp, program: "fake.exe".into(), args: vec![], env_names: vec![], found: Some(true), tested: true, abilities: Abilities { models: vec![model], ..Default::default() }, limits: vec![] });
+        e.state().picture.agents.push(AgentLine { id: "fake".into(), name: "Fake".into(), talk: Talk::Acp, program: "fake.exe".into(), args: vec![], env_names: vec![], found: Some(true), signed_in: None, tested: true, abilities: Abilities { models: vec![model], ..Default::default() }, limits: vec![] });
         e.up();
         e
     }

@@ -42,7 +42,7 @@ impl Heart {
         }
         let result = match command {
             // Those that start an agent. The others may go on: what they ask of an agent that is ending is done, or answered, with its end.
-            Command::Start { .. } | Command::Send { .. } | Command::Settle { .. } | Command::Resume { .. } | Command::GoOn | Command::AddAgent { .. } | Command::AskAgent { .. } if self.quitting.is_some() => Err(failed(STOPPING)),
+            Command::Start { .. } | Command::Send { .. } | Command::Settle { .. } | Command::Resume { .. } | Command::GoOn | Command::AddAgent { .. } | Command::AskAgent { .. } | Command::AskSignIn { .. } if self.quitting.is_some() => Err(failed(STOPPING)),
             Command::Start { .. } | Command::TrustFolder { .. } | Command::AddProject { .. } if !folder_there => Err(Problem::NotThere { what: "folder".into() }),
             Command::Start { agent, folder, text, attachments, model, effort, permissions, folders } => {
                 let message = text.or_else(|| (!attachments.is_empty()).then(String::new)).map(|t| (t, attachments));
@@ -71,6 +71,7 @@ impl Heart {
             Command::AddImage { image } => self.add_image(id, &image),
             Command::AddAgent { agent, change, keep } => match self.add_agent(id, agent, change, keep) { Ok(()) => { self.asking.insert(id, vec![screen]); return } Err(e) => Err(e) },
             Command::AskAgent { agent } => match self.ask_agent(id, &agent) { Ok(()) => { self.asking.insert(id, vec![screen]); return } Err(e) => Err(e) },
+            Command::AskSignIn { agent } => match self.ask_sign_in(id, &agent) { Ok(()) => { self.asking.insert(id, vec![screen]); return } Err(e) => Err(e) },
             Command::PublicAgents => return self.public_agents(screen, id),
             Command::TrustFolder { folder } => self.trust(id, &folder),
             Command::AddProject { folder } => self.add_project(id, &folder),

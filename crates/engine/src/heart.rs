@@ -32,6 +32,8 @@ pub(crate) enum Msg {
     Again(RunId),
     /// What an agent said it can do, or why it didn't.
     Asked { id: CommandId, setup: Box<AgentSetup>, told: Result<Told, String>, what: For },
+    /// What an agent's own program said of the sign-in. `None`: it didn't say.
+    SignIn { id: CommandId, setup: Box<AgentSetup>, says: Option<bool> },
     /// Nothing is left of one that was asked, or (`false`) it may still run.
     AskOver(RunId, bool),
     /// The public list, for the screen that asked.
@@ -65,6 +67,8 @@ pub(crate) struct Heart {
     pub removed: HashSet<ProjectId>,
     /// Those not in it weren't looked for yet.
     pub found: HashMap<AgentId, bool>,
+    /// Whether the user is signed in, of those whose program said so.
+    pub signed: HashMap<AgentId, bool>,
     /// All that were there at the start were looked for.
     looked: bool,
     looking: bool,
@@ -124,7 +128,7 @@ pub(crate) async fn run(store: Store, options: Options, keeper: Result<Program, 
 
 impl Heart {
     pub(crate) fn new(store: Store, tx: Sender<Msg>, o: &Options, keeper: Result<Program, String>) -> Self {
-        Self { store, tx, folder: o.data.join("runs"), keeper, screens: HashMap::new(), runs: HashMap::new(), asking: HashMap::new(), lines: HashMap::new(), removed: HashSet::new(), found: HashMap::new(), looked: false, looking: false, news: HashSet::new(), want_agents: vec![], idle: o.idle, links: 0, quitting: None, stop_within: o.stop_within, asked: HashMap::new(), stop_asking: watch::Sender::new(false), version: o.version.clone() }
+        Self { store, tx, folder: o.data.join("runs"), keeper, screens: HashMap::new(), runs: HashMap::new(), asking: HashMap::new(), lines: HashMap::new(), removed: HashSet::new(), found: HashMap::new(), signed: HashMap::new(), looked: false, looking: false, news: HashSet::new(), want_agents: vec![], idle: o.idle, links: 0, quitting: None, stop_within: o.stop_within, asked: HashMap::new(), stop_asking: watch::Sender::new(false), version: o.version.clone() }
     }
 
     /// `true`: the engine is to end.
@@ -154,6 +158,7 @@ impl Heart {
             Msg::Again(run) => self.again(run),
             Msg::Asked { id, setup, told, what: For::Add { change, was } } => self.agent_asked(id, *setup, (change, was), told),
             Msg::Asked { id, setup, told, what: For::News } => self.agent_asked_again(id, &setup, told),
+            Msg::SignIn { id, setup, says } => self.sign_in_asked(id, &setup, says),
             Msg::AskOver(run, over) => self.ask_over(run, over),
             Msg::Public { screen, id, list } => self.tell(screen, FromEngine::Answer { id, result: list.map(|agents| Reply::PublicAgents { agents }).map_err(|text| Problem::Failed { text }) }),
             Msg::Found(found) => self.programs_found(found),
@@ -378,7 +383,7 @@ impl Heart {
 
     pub(crate) fn agents(&self) -> loaf_store::Result<Vec<AgentLine>> {
         Ok(self.store.agents()?.into_iter().map(|SavedAgent { setup: s, tested, abilities, limits }| AgentLine {
-            found: self.found.get(&s.id).copied(), id: s.id, name: s.name, talk: s.talk, program: s.program, args: s.args, env_names: s.env.0.into_keys().collect(), tested, abilities, limits,
+            found: self.found.get(&s.id).copied(), signed_in: self.signed.get(&s.id).copied(), id: s.id, name: s.name, talk: s.talk, program: s.program, args: s.args, env_names: s.env.0.into_keys().collect(), tested, abilities, limits,
         }).collect())
     }
     pub(crate) fn agent_changed(&mut self, agent: &AgentId) {

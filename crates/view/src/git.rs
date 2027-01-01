@@ -271,9 +271,9 @@ fn git<T: Default + Send + 'static>(folder: &Path, args: &[&str], until: Instant
     unseen(c, until, each)
 }
 
-/// Runs any program without a window and without an end: at `until` it is over, with all it started. Each line it prints goes to `each`. The `bool`: whether
+/// Runs it without a window and without an end: at `until` it is over, with all it started. Each line it prints goes to `each`. The `bool`: whether
 /// it ended well.
-pub fn unseen<T: Default + Send + 'static>(mut c: Command, until: Instant, each: fn(&mut T, &str)) -> io::Result<(bool, T)> {
+fn unseen<T: Default + Send + 'static>(mut c: Command, until: Instant, each: fn(&mut T, &str)) -> io::Result<(bool, T)> {
     c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
     apart(&mut c);
     let mut child = c.spawn()?;

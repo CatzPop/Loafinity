@@ -7,7 +7,7 @@ use crate::{commands::{STOPPING, failed, name}, heart::{Heart, Msg, mark_chats, 
 use loaf_core::{command::*, event::*, ids::*, keeper::*, plugin::*};
 use loaf_keeper::Program;
 use std::{collections::{BTreeMap, HashSet}, io, path::{Path, PathBuf}, time::{Duration, Instant}};
-use tokio::{sync::{mpsc::channel, watch}, task::JoinHandle, time::{sleep, timeout}};
+use tokio::{sync::{mpsc::{Receiver, Sender, channel}, watch}, task::JoinHandle, time::{sleep, timeout}};
 
 const END_WITHIN_MS: u64 = 2000;
 /// The known agents that were put in the list once. One the user has removed doesn't come back.
@@ -18,6 +18,9 @@ const REMOVED: &str = "removed_agents";
 const LATE: Duration = Duration::from_secs(5);
 /// So long it is tried to end an agent that was asked. Shorter than all chats get to stop.
 const END_TRIES: Duration = Duration::from_secs(20);
+
+/// So long its program gets to say whether the user is signed in. A screen waits a little longer for the answer.
+const SIGN_IN_WITHIN: Duration = Duration::from_secs(45);
 
 /// What a new agent said. `note`: what the user still has to do.
 pub(crate) struct Told { abilities: Abilities, note: Option<String> }
@@ -110,11 +113,50 @@ impl Heart {
                 Err(_) => Err(too_late(&setup)),
             };
             tx.send(Msg::Asked { id, setup: Box::new(setup), told, what }).await.ok();
-            // Until its keeper was reached, or can't come any more: one that is just being started would be missed by `end`, and run on.
-            if let Some(l) = line { l.await.ok(); }
-            let over = end(&folder, run).await;
-            tx.send(Msg::AskOver(run, over)).await.ok();
+            clean_up(&folder, run, line, &tx).await;
         });
+    }
+
+    /// Whether the user is signed in, as the agent's own program says: the one a chat would start, with its environment. Without the arguments of its chats.
+    pub(crate) fn ask_sign_in(&mut self, id: CommandId, agent: &AgentId) -> Result<(), Problem> {
+        let setup = self.store.agent(agent)?.ok_or_else(|| Problem::NotThere { what: "agent".into() })?.setup;
+        if !setup.tells_sign_in() { return Err(Problem::CannotDo); }
+        // Until it has answered once its help is read first: an old one that doesn't know the words could take them for a message, and that costs tokens.
+        let words: &[&[&str]] = if self.signed.contains_key(agent) { &[&["auth", "status"]] } else { &[&["--help"], &["auth", "status"]] };
+        let runs: Vec<_> = words.iter().map(|w| (RunId::new(), *w)).collect();
+        for (run, _) in &runs { self.asked.insert(*run, Asked { name: setup.name.clone(), left: false }); }
+        let (folder, keeper, tx, stop) = (self.asked_in(), self.keeper.clone(), self.tx.clone(), self.stop_asking.subscribe());
+        tokio::spawn(async move {
+            let until = Instant::now() + SIGN_IN_WITHIN;
+            let (mut says, mut goes_on) = (None, true);
+            for (run, words) in runs {
+                if !goes_on { tx.send(Msg::AskOver(run, true)).await.ok(); continue; }
+                let mut line = None;
+                let left = until.saturating_duration_since(Instant::now());
+                let said = timeout(left, all_it_says(&folder, run, keeper.clone(), &setup, words, left, stop.clone(), &mut line)).await.unwrap_or_else(|_| Err("it takes too long".into()));
+                let (folder, tx) = (folder.clone(), tx.clone());
+                tokio::spawn(async move { clean_up(&folder, run, line, &tx).await; });
+                match said {
+                    Ok(help) if words == ["--help"] => goes_on = help.lines().any(|l| l.split_whitespace().next() == Some("auth")),
+                    Ok(said) => says = says_signed_in(&said),
+                    Err(why) => { tracing::warn!("{} doesn't say whether the user is signed in: {why}", setup.name); goes_on = false; }
+                }
+            }
+            tx.send(Msg::SignIn { id, setup: Box::new(setup), says }).await.ok();
+        });
+        Ok(())
+    }
+
+    /// Only kept as long as the engine runs, so not saved with the command either: a screen may ask every few seconds.
+    pub(crate) fn sign_in_asked(&mut self, id: CommandId, setup: &AgentSetup, says: Option<bool>) {
+        match self.store.agent(&setup.id) {
+            Ok(Some(a)) if same_account(&a.setup, setup) => {}
+            Ok(_) => return self.answer(id, Err(failed("the agent was changed or removed meanwhile"))),
+            Err(e) => return self.answer(id, Err(e.into())),
+        }
+        let was = match says { Some(s) => self.signed.insert(setup.id.clone(), s), None => self.signed.remove(&setup.id) };
+        if was != says { self.agent_changed(&setup.id); }
+        self.answer(id, Ok(Reply::Ok));
     }
 
     fn end_asked(&mut self, run: RunId, name: String) {
@@ -153,7 +195,9 @@ impl Heart {
             Ok(t)
         });
         let Told { abilities, note } = match told { Ok(t) => t, Err(e) => return self.finish(id, Err(e)) };
-        let abilities = match self.store.agent(&setup.id) {
+        let old = self.store.agent(&setup.id);
+        let same = matches!(&old, Ok(Some(a)) if same_account(&a.setup, &setup));
+        let abilities = match old {
             Ok(Some(a)) if note.is_some() && same_program(&a.setup, &setup) => without_sign_in(abilities, a.abilities),
             Ok(Some(a)) if a.setup == setup => abilities.after(&a.abilities),
             _ => abilities,
@@ -161,6 +205,7 @@ impl Heart {
         let reply = Reply::AgentAdded { agent: setup.id.clone(), note };
         let saved = self.store.write(|w| { w.save_agent(&setup)?; w.set_abilities(&setup.id, &abilities)?; w.command_done(id, now(), &Ok(reply.clone()))?; mark_chats(w, &setup.id) });
         match saved { Ok(marked) => for c in marked { self.line_changed(c); }, Err(e) => return self.finish(id, Err(e.into())) }
+        if !same { self.signed.remove(&setup.id); }
         self.is_found(&setup.id);
         self.agent_changed(&setup.id);
         self.answer(id, Ok(reply));
@@ -202,6 +247,7 @@ impl Heart {
         if let Ok(Some(a)) = self.store.agent(agent) { removed.insert(agent.clone(), a.setup.talk); }
         self.done(id, |w| { w.remove_agent(agent)?; w.set_setting(REMOVED, &removed) })?;
         self.found.remove(agent);
+        self.signed.remove(agent);
         self.news.insert(agent.clone());
         self.tell_all(&FromEngine::AgentRemoved { agent: agent.clone() });
         Ok(Reply::Ok)
@@ -213,6 +259,9 @@ fn same_variable(a: &str, b: &str) -> bool { if cfg!(windows) { a.eq_ignore_asci
 
 /// With its arguments: of `npx` or `node` those say which agent it is.
 fn same_program(a: &AgentSetup, b: &AgentSetup) -> bool { a.talk == b.talk && a.program == b.program && a.args == b.args }
+
+/// Whether what its program said of the sign-in holds for both.
+fn same_account(a: &AgentSetup, b: &AgentSetup) -> bool { a.talk == b.talk && a.program == b.program && a.env == b.env }
 
 /// What an agent tells before the user has signed in, with what only an open chat shows as it was known before.
 fn without_sign_in(new: Abilities, old: Abilities) -> Abilities {
@@ -231,19 +280,67 @@ fn too_late(setup: &AgentSetup) -> String {
 fn log_of(folder: &Path, run: RunId) -> PathBuf { folder.join(format!("{run}.log")) }
 fn pipe_of(run: RunId) -> String { format!("loaf-keeper-{run}") }
 
-/// Starts it and goes on until it is ready for a message, or `stop` says true. `line`: gets the one to its keeper.
-async fn ask(folder: &Path, run: RunId, program: Result<Program, String>, setup: &AgentSetup, mut stop: watch::Receiver<bool>, line: &mut Option<JoinHandle<()>>) -> Result<Told, String> {
+/// Where they work.
+fn empty(folder: &Path) -> Result<PathBuf, String> {
     let cwd = folder.join("empty");
     loaf_keeper::make_folder(&cwd).map_err(|e| format!("{} can't be made: {e}", cwd.display()))?;
+    Ok(cwd)
+}
+/// Starts a keeper with this, and gives what it says.
+fn hold(folder: &Path, run: RunId, program: Result<Program, String>, launch: Launch, line: &mut Option<JoinHandle<()>>) -> Receiver<Msg> {
+    let log = log_of(folder, run);
+    let start = Start { program, file: log.with_extension("spec"), spec: KeeperSpec { run, chat: ChatId::new(), launch, log, pipe: pipe_of(run) }, fresh: true };
+    let (tx, rx) = channel(256);
+    *line = Some(tokio::spawn(link::follow(start, 1, 0, Duration::ZERO, tx)));
+    rx
+}
+async fn clean_up(folder: &Path, run: RunId, line: Option<JoinHandle<()>>, tx: &Sender<Msg>) {
+    // Until its keeper was reached, or can't come any more: one that is just being started would be missed by `end`, and run on.
+    if let Some(l) = line { l.await.ok(); }
+    let over = end(folder, run).await;
+    tx.send(Msg::AskOver(run, over)).await.ok();
+}
+
+/// Starts the agent's program with these words instead of its own, and gives all it prints until it ends. What else that says, such as the user's address,
+/// stands nowhere but in the log of this run, and goes with it. How it ends says nothing: Claude ends with an error for somebody who isn't signed in.
+#[expect(clippy::too_many_arguments, reason = "each is another thing")]
+async fn all_it_says(folder: &Path, run: RunId, program: Result<Program, String>, setup: &AgentSetup, words: &[&str], within: Duration, mut stop: watch::Receiver<bool>, line: &mut Option<JoinHandle<()>>) -> Result<String, String> {
+    if *stop.borrow() { return Err(STOPPING.into()); }
+    let launch = Launch { args: words.iter().map(|w| w.to_string()).collect(), ..setup.launch(empty(folder)?) };
+    let mut rx = hold(folder, run, program, launch, line);
+    let (mut to, mut all) = (None, String::new());
+    loop {
+        let m = tokio::select! { m = rx.recv() => m, _ = stop.wait_for(|s| *s), if to.is_some() => return Err(STOPPING.into()) };
+        match m {
+            Some(Msg::Keeper { says: Says::Up(t), .. }) => {
+                // Nothing is written to it. And it is over at some time, also when this engine is gone.
+                t.send(ToKeeper::End { wait_ms: within.as_millis() as u64 }).ok();
+                to = Some(t);
+            }
+            Some(Msg::Keeper { says: Says::Said(FromKeeper::Record { record }), .. }) => match record.what {
+                Said::In { line, .. } => { all.push_str(&line); all.push('\n'); }
+                Said::CouldNotStart { reason } => return Err(reason),
+                Said::Ended { .. } => return Ok(all),
+                _ => {}
+            },
+            Some(Msg::Keeper { says: Says::Gone(Some(why)), .. }) => return Err(why),
+            None | Some(Msg::Keeper { says: Says::Down | Says::Gone(None), .. }) => return Err("the program that holds it is gone".into()),
+            Some(_) => {}
+        }
+    }
+}
+/// Something else may stand before it.
+fn says_signed_in(said: &str) -> Option<bool> { serde_json::Deserializer::from_str(&said[said.find('{')?..]).into_iter::<serde_json::Value>().next()?.ok()?.get("loggedIn")?.as_bool() }
+
+/// Starts it and goes on until it is ready for a message, or `stop` says true. `line`: gets the one to its keeper.
+async fn ask(folder: &Path, run: RunId, program: Result<Program, String>, setup: &AgentSetup, mut stop: watch::Receiver<bool>, line: &mut Option<JoinHandle<()>>) -> Result<Told, String> {
+    let cwd = empty(folder)?;
     let spec = RunSpec {
         run, agent: setup.launch(cwd), resume: None, new_session: SessionId(uuid::Uuid::new_v4().to_string()), folders: vec![], model: None, effort: None, permissions: Permissions::default(), note: None,
         home: dirs::home_dir().ok_or("the system names no folder of the user")?,
     };
     let mut plugin = plugin_for(setup.talk, spec);
-    let log = log_of(folder, run);
-    let start = Start { program, file: log.with_extension("spec"), spec: KeeperSpec { run, chat: ChatId::new(), launch: plugin.launch(), log, pipe: pipe_of(run) }, fresh: true };
-    let (tx, mut rx) = channel(256);
-    *line = Some(tokio::spawn(link::follow(start, 1, 0, Duration::ZERO, tx)));
+    let mut rx = hold(folder, run, program, plugin.launch(), line);
     let (mut to, mut abilities, mut ready, mut last_error, mut warned) = (None, None, false, None, None);
     loop {
         // Not before its keeper is reached: then it can be ended at once.
@@ -418,6 +515,38 @@ mod tests {
         h.remove_agent(CommandId::new(), &"x".into()).unwrap();
         h.agent_asked(CommandId::new(), setup("x"), (true, Some(vec![])), told());
         assert!(!there(&h));
+    }
+
+    #[tokio::test]
+    async fn what_was_said_of_the_sign_in_goes_with_the_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let options = Options { data: dir.path().into(), pipe: String::new(), keeper: PathBuf::new(), idle: Duration::ZERO, keep_logs: Duration::ZERO, stop_within: Duration::ZERO, memory: 0, version: "1".into() };
+        let mut h = Heart::new(Store::open(dir.path().join("history.db")).unwrap(), channel(1).0, &options, Err("none".into()));
+        let claude = |key: &str| AgentSetup { talk: Talk::Claude, env: Env([("KEY".to_string(), key.to_string())].into()), ..setup("claude") };
+        let add = |h: &mut Heart, s: AgentSetup| h.agent_asked(CommandId::new(), s, (true, None), Ok(Told { abilities: Abilities::default(), note: None }));
+        let says = |h: &Heart| h.agents().unwrap()[0].signed_in;
+        add(&mut h, claude("a"));
+        assert_eq!(says(&h), None);
+        h.sign_in_asked(CommandId::new(), &claude("a"), Some(false));
+        assert_eq!(says(&h), Some(false));
+        add(&mut h, AgentSetup { name: "Y".into(), args: vec!["more".into()], ..claude("a") });
+        assert_eq!(says(&h), Some(false));
+        add(&mut h, claude("b"));
+        assert_eq!(says(&h), None);
+        // It was asked before the change.
+        h.sign_in_asked(CommandId::new(), &claude("a"), Some(true));
+        assert_eq!(says(&h), None);
+        h.sign_in_asked(CommandId::new(), &claude("b"), Some(true));
+        h.sign_in_asked(CommandId::new(), &claude("b"), None);
+        assert_eq!(says(&h), None, "it doesn't say any more");
+        assert!(matches!(h.ask_sign_in(CommandId::new(), &"y".into()), Err(Problem::NotThere { .. })));
+        add(&mut h, setup("claude"));
+        assert_eq!(h.ask_sign_in(CommandId::new(), &"x".into()), Err(Problem::CannotDo), "another way of talking");
+    }
+
+    #[test]
+    fn claude_says_whether_the_user_is_signed_in() {
+        assert_eq!(["Hi\n{\"loggedIn\": true,\n\"email\": \"a@b.example\"}\n", "{\"loggedIn\":false}", "{}", "unknown command", "{ no"].map(says_signed_in), [Some(true), Some(false), None, None, None]);
     }
 
     #[test]

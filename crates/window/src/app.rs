@@ -198,7 +198,7 @@ impl App {
         if let Engine::Real(v) = &self.engine { self.screens.compose.keep(&v.known(), &self.engine, None); }
         if let Engine::Real(v) = self.engine {
             // Nobody is left to read these answers, and an agent can take long.
-            for (id, _) in v.known().asked.iter().filter(|(_, a)| matches!(a.command, Command::AskAgent { .. } | Command::Search { .. })) { v.forget(*id); }
+            for (id, _) in v.known().asked.iter().filter(|(_, a)| matches!(a.command, Command::AskAgent { .. } | Command::AskSignIn { .. } | Command::Search { .. })) { v.forget(*id); }
             let gone = matches!(v.known().link, Link::Trouble { .. } | Link::Ended); v.finish(if gone { Duration::from_secs(1) } else { LAST_WORDS });
         }
     }

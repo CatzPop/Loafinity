@@ -69,7 +69,7 @@ fn agents(first: bool) -> Vec<AgentLine> {
         ("claude", "Claude", Talk::Claude, vec![model("opus", "Opus"), model("sonnet", "Sonnet"), model("haiku", "Haiku")], vec![limit("five_hour", 38.0, 2), limit("week", 21.0, 60)]),
         ("grok", "Grok", Talk::Acp, vec![model("grok-4.7", "Grok 4.7")], vec![limit("week", 12.0, 130)]),
     ].into_iter().map(|(id, name, talk, models, limits)| AgentLine {
-        id: id.into(), name: name.into(), talk, program: id.into(), args: vec![], env_names: vec![], found: Some(true), tested: true,
+        id: id.into(), name: name.into(), talk, program: id.into(), args: vec![], env_names: vec![], found: Some(true), signed_in: None, tested: true,
         abilities: Abilities { models, permissions: vec![Permissions::Auto, Permissions::EditsOk, Permissions::AskFirst, Permissions::PlanOnly], resume: true, joins_turn: true, send_now: talk == Talk::Claude, images: true, ..Abilities::default() },
         limits: if first { vec![] } else { limits },
     }).collect()
